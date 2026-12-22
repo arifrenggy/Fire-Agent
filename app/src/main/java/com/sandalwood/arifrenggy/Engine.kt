@@ -1,0 +1,265 @@
+package com.sandalwood.arifrenggy
+
+import android.content.Context
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
+
+object TarSafety {
+    fun isSafe(dest: File, name: String): Boolean =
+        File(dest, name).canonicalPath.startsWith(dest.canonicalPath + File.separator) ||
+            File(dest, name).canonicalPath == dest.canonicalPath
+}
+
+object Engine {
+    const val UBUNTU_URL =
+        "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
+    const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
+    const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg"
+
+    fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
+    fun installed(c: Context) = File(rootfs(c), "etc/os-release").exists()
+    fun nativeDir(c: Context) = c.applicationInfo.nativeLibraryDir
+    fun prootTmpDir(c: Context): File = File(c.cacheDir, "proot-tmp").apply { mkdirs() }
+
+    fun prootOk(c: Context): String = runCatching {
+        val pb = ProcessBuilder(File(nativeDir(c), "libproot.so").absolutePath, "--version")
+        pb.environment()["PROOT_LOADER"] = File(nativeDir(c), "libproot-loader.so").absolutePath
+        pb.environment()["PROOT_TMP_DIR"] = prootTmpDir(c).absolutePath
+        pb.redirectErrorStream(true)
+        val p = pb.start(); val out = p.inputStream.bufferedReader().readText(); p.waitFor()
+        out.lineSequence().firstOrNull() ?: "PRoot runs"
+    }.getOrElse { "PRoot not available: ${it.message}" }
+
+    fun basePackagesReady(c: Context): Boolean {
+        if (!installed(c)) return false
+        val root = rootfs(c)
+        return listOf("usr/bin/fish", "usr/bin/curl", "usr/bin/nano", "usr/bin/git",
+            "usr/bin/wget", "usr/bin/unzip", "usr/bin/zip", "usr/bin/ps", "usr/sbin/ip", "usr/bin/gpg")
+            .all { File(root, it).exists() }
+    }
+
+    fun installUbuntu(c: Context, onProgress: (String) -> Unit): Result<Unit> = runCatching {
+        val archive = File(c.cacheDir, "ubuntu-base.tar.gz")
+        onProgress("Mengunduh Ubuntu 24.04 ARM64 (sekitar 30 MB)…")
+        val conn = URL(UBUNTU_URL).openConnection() as HttpURLConnection
+        conn.connectTimeout = 30000; conn.readTimeout = 60000
+        val total = conn.contentLengthLong
+        conn.inputStream.use { input ->
+            FileOutputStream(archive).use { out ->
+                val buf = ByteArray(65536); var done = 0L; var lastPct = -1
+                while (true) {
+                    val n = input.read(buf); if (n < 0) break
+                    out.write(buf, 0, n); done += n
+                    if (total > 0) {
+                        val pct = (done * 100 / total).toInt()
+                        if (pct != lastPct && pct % 5 == 0) { lastPct = pct; onProgress("Mengunduh Ubuntu… $pct%") }
+                    }
+                }
+            }
+        }
+        onProgress("Memverifikasi SHA-256…")
+        val digest = MessageDigest.getInstance("SHA-256")
+        archive.inputStream().use { val buf = ByteArray(65536); while (true) { val n = it.read(buf); if (n < 0) break; digest.update(buf, 0, n) } }
+        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        check(sha == UBUNTU_SHA) { "Checksum tidak cocok, unduhan dibuang" }
+        onProgress("Mengekstrak Ubuntu…")
+        val staging = File(c.filesDir, "ubuntu.staging"); staging.deleteRecursively(); staging.mkdirs()
+        extractTarGz(archive, staging)
+        rootfs(c).deleteRecursively()
+        check(staging.renameTo(rootfs(c))) { "Ubuntu gagal dipindahkan ke tempatnya" }
+        prepareRootfs(c)
+        archive.delete()
+        onProgress("Memasang paket dasar (fish, curl, nano, git…)…")
+        check(ensureBasePackages(c, onProgress)) {
+            "Ubuntu terunduh, tetapi paket dasar gagal dipasang. Periksa koneksi lalu coba lagi; Ubuntu tidak diunduh ulang."
+        }
+        onProgress("Ubuntu terpasang")
+    }
+
+    fun ensureBasePackages(c: Context, onProgress: (String) -> Unit): Boolean {
+        if (basePackagesReady(c)) return true
+        val ok = runShell(c,
+            "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends $BASE_PACKAGES",
+            onProgress)
+        if (ok) prepareRootfs(c)
+        return ok && basePackagesReady(c)
+    }
+
+    fun runShell(c: Context, command: String, onLine: (String) -> Unit): Boolean = runCatching {
+        val p = shell(c, command)
+        p.inputStream.bufferedReader().forEachLine { onLine(it) }
+        p.waitFor() == 0
+    }.getOrElse { onLine("Error: ${it.message}"); false }
+
+    fun shell(c: Context, command: String, env: Map<String, String> = emptyMap()): Process {
+        prepareRootfs(c)
+        val binds = mutableListOf("-b", "/dev", "-b", "/proc", "-b", "/sys",
+            "-b", "${File(c.filesDir, "tmp").absolutePath}:/tmp")
+        val phone = android.os.Environment.getExternalStorageDirectory()
+        if (phone.canRead()) binds += listOf("-b", "${phone.absolutePath}:/root/phone")
+        val argv = listOf(File(nativeDir(c), "libproot.so").absolutePath,
+            "--link2symlink", "--kill-on-exit", "-r", rootfs(c).absolutePath, "-0") +
+            binds + listOf("-w", "/root/workspace", "/bin/sh", "-lc", command)
+        val pb = ProcessBuilder(argv)
+        val hostKeys = setOf("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "HOSTNAME")
+        for ((k, v) in env) {
+            val key = k.uppercase()
+            if (key in hostKeys || key.startsWith("LD_") || key.startsWith("PROOT_") ||
+                key.startsWith("DYLD_") || key.startsWith("ANDROID_")) continue
+            pb.environment()[k] = v
+        }
+        pb.environment()["PROOT_LOADER"] = File(nativeDir(c), "libproot-loader.so").absolutePath
+        pb.environment()["PROOT_TMP_DIR"] = prootTmpDir(c).absolutePath
+        pb.environment()["HOME"] = "/root"; pb.environment()["USER"] = "root"
+        pb.environment()["LOGNAME"] = "root"; pb.environment()["HOSTNAME"] = "sandalwood"
+        pb.environment()["PATH"] = "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        pb.environment()["TMPDIR"] = "/tmp"; pb.environment()["PYTHONUNBUFFERED"] = "1"
+        pb.redirectErrorStream(true)
+        return pb.start()
+    }
+
+    fun prepareRootfs(c: Context) {
+        val root = rootfs(c)
+        if (!File(root, "etc/os-release").exists()) return
+        listOf("tmp", "var/tmp", "root", "etc", "root/workspace",
+            "var/lib/dpkg", "var/lib/dpkg/updates", "var/lib/dpkg/info",
+            "var/lib/dpkg/triggers", "var/lib/apt/lists/partial",
+            "var/cache/apt/archives/partial", "var/log/apt",
+            "etc/apt/apt.conf.d", "etc/dpkg/dpkg.cfg.d", "usr/local").forEach {
+            val d = File(root, it); d.mkdirs()
+            d.setReadable(true, false); d.setWritable(true, false); d.setExecutable(true, false)
+        }
+        File(c.filesDir, "tmp").mkdirs(); prootTmpDir(c)
+        listOf("var/lib/dpkg/status", "var/lib/dpkg/status-old").forEach { rel ->
+            val f = File(root, rel)
+            if (java.nio.file.Files.isSymbolicLink(f.toPath()) && !f.exists()) f.delete()
+            if (f.exists()) { f.setReadable(true, false); f.setWritable(true, false) }
+        }
+        runCatching {
+            File(root, "etc/apt/apt.conf.d/99sandalwood").writeText(
+                "APT::Sandbox::User \"root\";\nAcquire::Languages \"none\";\n")
+            File(root, "etc/dpkg/dpkg.cfg.d/99sandalwood").writeText("force-unsafe-io\n")
+        }
+        val resolv = File(root, "etc/resolv.conf")
+        if (!resolv.exists() || resolv.readText().isBlank())
+            runCatching { resolv.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n") }
+        runCatching {
+            val hosts = File(root, "etc/hosts")
+            var text = if (hosts.exists()) hosts.readText() else ""
+            if (!Regex("(?m)^127\\.0\\.0\\.1\\s+.*\\blocalhost\\b").containsMatchIn(text)) {
+                if (text.isNotEmpty() && !text.endsWith("\n")) text += "\n"
+                text += "127.0.0.1 localhost sandalwood\n"
+            }
+            if (!Regex("(?m)^::1\\s+.*\\blocalhost\\b").containsMatchIn(text))
+                text += "::1 localhost ip6-localhost ip6-loopback\n"
+            hosts.writeText(text)
+            File(root, "etc/hostname").writeText("sandalwood\n")
+        }
+        // Android inherited GIDs need /etc/group entries or login shells warn.
+        runCatching {
+            val inherited = linkedSetOf<Int>()
+            File("/proc/self/status").readLines()
+                .filter { it.startsWith("Gid:") || it.startsWith("Groups:") }
+                .forEach { line -> line.substringAfter(':').trim().split(Regex("\\s+"))
+                    .mapNotNull { it.toIntOrNull() }.let { inherited.addAll(it) } }
+            val groupFile = File(root, "etc/group")
+            val existing = if (groupFile.exists()) groupFile.readText() else ""
+            val knownGids = mutableSetOf<Int>(); val knownNames = mutableSetOf<String>()
+            existing.lineSequence().forEach { line ->
+                val parts = line.split(':')
+                if (parts.size >= 3) { knownNames += parts[0]; parts[2].toIntOrNull()?.let { knownGids += it } }
+            }
+            val additions = inherited.filter { it > 0 && it !in knownGids }.map { gid ->
+                var name = when (gid) { 3003 -> "inet"; 9997 -> "everybody"; else -> "android_gid_$gid" }
+                if (name in knownNames) name = "android_gid_$gid"
+                knownNames += name; "$name:x:$gid:"
+            }
+            if (additions.isNotEmpty()) {
+                val prefix = if (existing.isEmpty() || existing.endsWith("\n")) existing else "$existing\n"
+                groupFile.writeText(prefix + additions.joinToString("\n") + "\n")
+            }
+        }
+        // Prompt always shows the full path, including / at the root.
+        runCatching {
+            val bashrc = File(root, "root/.bashrc")
+            val managed = """
+                # >>> Sandalwood Agent terminal >>>
+                export TERM=xterm-256color
+                export COLORTERM=truecolor
+                export PS1='\[\e[1;32m\]root@sandalwood\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]# '
+                if command -v dircolors >/dev/null 2>&1; then eval "$(dircolors -b)"; fi
+                alias ls='ls --color=auto'
+                alias ll='ls -alF --color=auto'
+                alias la='ls -A --color=auto'
+                alias grep='grep --color=auto'
+                # <<< Sandalwood Agent terminal <<<
+            """.trimIndent() + "\n"
+            val existing = if (bashrc.exists()) bashrc.readText() else ""
+            val cleaned = existing.replace(
+                Regex("(?s)# >>> Sandalwood Agent terminal >>>.*?# <<< Sandalwood Agent terminal <<<\n?"), "")
+            bashrc.writeText(cleaned.trimEnd() + if (cleaned.isBlank()) managed else "\n\n" + managed)
+            val profile = File(root, "root/.bash_profile")
+            val profileText = if (profile.exists()) profile.readText() else ""
+            if (!profileText.contains(".bashrc"))
+                profile.writeText(profileText.trimEnd() +
+                    if (profileText.isBlank()) "[ -f ~/.bashrc ] && . ~/.bashrc\n"
+                    else "\n[ -f ~/.bashrc ] && . ~/.bashrc\n")
+            val fishDir = File(root, "root/.config/fish"); fishDir.mkdirs()
+            File(fishDir, "config.fish").writeText("""
+                # Managed by Sandalwood Agent. User additions belong in
+                # ~/.config/fish/conf.d/ so updates keep them.
+                set -g fish_greeting
+                set -gx TERM xterm-256color
+                set -gx COLORTERM truecolor
+                function fish_prompt
+                    set_color --bold green; printf 'root@sandalwood'; set_color normal
+                    printf ':'; set_color --bold blue; printf '%s' (pwd); set_color normal
+                    printf '# '
+                end
+                alias ll='ls -alF --color=auto'
+                alias la='ls -A --color=auto'
+            """.trimIndent() + "\n")
+        }
+    }
+
+    private fun extractTarGz(archive: File, dest: File) {
+        GZIPInputStream(BufferedInputStream(archive.inputStream())).use { gz ->
+            val header = ByteArray(512)
+            while (true) {
+                var read = 0
+                while (read < 512) { val n = gz.read(header, read, 512 - read); if (n < 0) break; read += n }
+                if (read < 512) break
+                if (header.all { it == 0.toByte() }) break
+                fun str(off: Int, len: Int) = String(header, off, len).trim('\u0000', ' ')
+                var name = str(0, 100)
+                val prefix = str(345, 155); if (prefix.isNotEmpty()) name = "$prefix/$name"
+                val size = str(124, 12).toLongOrNull(8) ?: 0L
+                val type = header[156].toInt().toChar()
+                check(TarSafety.isSafe(dest, name)) { "Jalur tidak aman di arsip" }
+                val outFile = File(dest, name)
+                when (type) {
+                    '5' -> { outFile.mkdirs(); outFile.setReadable(true, false); outFile.setWritable(true, false); outFile.setExecutable(true, false) }
+                    '0', '\u0000' -> {
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { out ->
+                            var remaining = size; val buf = ByteArray(65536)
+                            while (remaining > 0) { val n = gz.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt()); if (n < 0) break; out.write(buf, 0, n); remaining -= n }
+                        }
+                        val mode = str(100, 8).toIntOrNull(8) ?: 420
+                        outFile.setExecutable(mode and 73 != 0, false)
+                        outFile.setReadable(true, false); outFile.setWritable(true, false)
+                    }
+                    '2' -> { outFile.parentFile?.mkdirs(); runCatching { java.nio.file.Files.createSymbolicLink(outFile.toPath(), java.nio.file.Paths.get(str(157, 100))) } }
+                    else -> { var remaining = size; val buf = ByteArray(65536); while (remaining > 0) { val n = gz.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt()); if (n < 0) break; remaining -= n } }
+                }
+                val pad = (512 - (size % 512)) % 512
+                var skipped = 0L; while (skipped < pad) { val n = gz.skip(pad - skipped); if (n <= 0) break; skipped += n }
+            }
+        }
+    }
+}

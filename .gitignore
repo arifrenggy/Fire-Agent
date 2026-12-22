@@ -1,0 +1,10 @@
+*.jks
+*.keystore
+.gradle/
+build/
+app/build/
+local.properties
+app/src/main/jniLibs/
+.env
+*.pem
+*.key

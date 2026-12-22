@@ -1,0 +1,80 @@
+name: Android release APK
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SANDALWOOD_CERT_SHA256: 7b1604672e97b7b2e09d120c5ad8fef6c875f8b2159e5f8bbeecd378c6b0aa5d
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - id: proot-cache
+        uses: actions/cache@v6
+        with:
+          path: app/src/main/jniLibs/arm64-v8a
+          key: ${{ runner.os }}-proot-${{ hashFiles('scripts/build-proot-android.sh') }}
+      - name: Ensure Android SDK pieces
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          MISSING=""
+          [ -d "$SDK_ROOT/platforms/android-35" ] || MISSING="$MISSING platforms;android-35"
+          [ -d "$SDK_ROOT/build-tools/35.0.0" ] || MISSING="$MISSING build-tools;35.0.0"
+          if [ "${{ steps.proot-cache.outputs.cache-hit }}" != "true" ] && [ ! -d "$SDK_ROOT/ndk/27.2.12479018" ]; then
+            MISSING="$MISSING ndk;27.2.12479018"
+          fi
+          if [ -n "$MISSING" ]; then
+            SDKMANAGER="$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | head -1)"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" $MISSING
+          fi
+      - name: Build PRoot and loader for arm64-v8a
+        if: steps.proot-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build-proot-android.sh
+      - run: gradle testDebugUnitTest --stacktrace
+      - name: Restore stable signing keystore
+        if: github.event_name != 'pull_request'
+        env:
+          SANDALWOOD_KEYSTORE_BASE64: ${{ secrets.SANDALWOOD_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$SANDALWOOD_KEYSTORE_BASE64" ]; then echo "No signing secret" >&2; exit 1; fi
+          echo "$SANDALWOOD_KEYSTORE_BASE64" | base64 -d > app/sandalwood.jks
+          chmod 600 app/sandalwood.jks
+      - name: Build release APK
+        if: github.event_name != 'pull_request'
+        env:
+          SANDALWOOD_KEYSTORE_PASSWORD: ${{ secrets.SANDALWOOD_KEYSTORE_PASSWORD }}
+          SANDALWOOD_KEY_ALIAS: ${{ secrets.SANDALWOOD_KEY_ALIAS }}
+          SANDALWOOD_KEY_PASSWORD: ${{ secrets.SANDALWOOD_KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
+      - name: Verify APK
+        if: github.event_name != 'pull_request'
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          ls -lh "$APK"
+          unzip -l "$APK" | grep -E 'lib/.*\.so'
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          OUT="$("$SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs "$APK")"
+          echo "$OUT" | grep -E 'Signer #1 certificate (DN|SHA-256)'
+          ACTUAL="$(echo "$OUT" | grep -oE 'Signer #1 certificate SHA-256 digest: [0-9a-f]+' | grep -oE '[0-9a-f]{64}')"
+          [ "$ACTUAL" = "$SANDALWOOD_CERT_SHA256" ] || { echo "Signing mismatch: $ACTUAL" >&2; exit 1; }
+      - name: Remove signing keystore
+        if: always()
+        run: rm -f app/sandalwood.jks
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with: { name: sandalwood-release-apk, path: app/build/outputs/apk/release/app-release.apk, if-no-files-found: error, retention-days: 30 }
