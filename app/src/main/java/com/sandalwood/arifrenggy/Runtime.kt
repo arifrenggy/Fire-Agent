@@ -72,6 +72,8 @@ object Runtime {
         val dir = File(Engine.rootfs(c), "root/.hermes"); dir.mkdirs()
         File(dir, "config.yaml").writeText(HermesConfig.yaml(model))
         File(dir, ".env").writeText("SANDALWOOD_ROUTER_KEY=$routerKey\n")
+        val ws = File(Engine.rootfs(c), "root/workspace"); ws.mkdirs()
+        File(ws, "AGENTS.md").writeText(SystemPrompt.TEXT)
     }
 
     fun askHermes(c: Context, prompt: String, approveDangerous: Boolean, onLine: (String) -> Unit): String {

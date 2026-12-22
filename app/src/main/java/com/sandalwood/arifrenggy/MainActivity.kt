@@ -259,9 +259,7 @@ fun ChatScreen(store: Store, ubuntu: Boolean, append: (String) -> Unit) {
             val history = session.messages.joinToString("\n\n") {
                 (if (it.role == "user") "Pengguna: " else "Agent: ") + it.text
             }
-            val prompt = "Kamu agent di Ubuntu di HP pengguna. Folder kerja /root/workspace. " +
-                "Penyimpanan HP ada di /root/phone bila izin diberikan. " +
-                "Perintah berbahaya butuh persetujuan pengguna; jangan jalankan tanpa izin.\n\n$history"
+            val prompt = SystemPrompt.TEXT + "\n\n" + history
             val answer = Runtime.askHermes(ctx, prompt, approve) { }
             val needsApproval = !approve && (answer.contains("approval", true) ||
                 answer.contains("denied", true) || answer.contains("persetujuan", true))
