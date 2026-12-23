@@ -47,15 +47,17 @@ gateway reports that honestly rather than pretending to route it.
 | Stop current run | Stop button in the composer |
 | New session | New chat button and drawer |
 | Session list / resume | Drawer saved chats with search |
-| Model picker | Pengaturan > Provider & Model, list read from the provider |
-| Provider setup | Pengaturan > Provider & Model, native form |
-| Approve / deny command | Approval card in chat with the full command |
+| Model picker | Small picker above the chat composer; only connected providers, then their models; primary and fallback sections |
+| Provider setup | Pengaturan > Provider, native form; account connection and connected status only |
+| Approve / deny command | Compact approval pop-up at the bottom of the screen (above the composer in Chat, also in Terminal/Settings); summary, Approve/Reject, Detail for the full command |
 | Terminal tool output | Collapsible tool cards in chat (collapsed by default; Command/Output copy is a redacted summary capped at 300/600 characters), full PTY in the Terminal opened from the chat three-dot menu |
 | Settings | Pengaturan from the drawer, the gear icon, or the chat three-dot menu; there are no bottom tabs |
 | Status | Pengaturan and the install popup |
 
-Only planned features are shown. There is no microphone button and no
-attachment button until those features are planned.
+Only planned features are shown. There is no microphone button. The
+attachment button in Chat copies up to 10 files (25 MB each) into
+`/root/workspace/uploads/<session-id>/` before the message is sent;
+a failed copy holds the message instead of claiming success.
 
 ## Bridge
 

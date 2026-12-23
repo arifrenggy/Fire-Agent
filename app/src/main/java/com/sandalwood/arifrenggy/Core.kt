@@ -86,6 +86,71 @@ enum class Provider(val id: String, val label: String, val needsKey: Boolean, va
         "Login akun Google lewat Terminal dengan perintah agy. Gateway belum bisa memakai tokennya, jadi model chat memakai provider lain dulu."),
 }
 
+/** Providers whose account is connected for chat. Antigravity's
+ *  Terminal login cannot serve chat models yet, so it never appears
+ *  in the chat model picker. */
+fun connectedChatProviders(hasKey: (String) -> Boolean): List<Provider> =
+    Provider.entries.filter { it.needsKey && hasKey(it.id) }
+
+/** Chat file uploads: bounded, copied into the Ubuntu workspace, and
+ *  referenced by path in the sent message so the agent can read them
+ *  with its file tools. */
+object Uploads {
+    const val MAX_FILES = 10
+    const val MAX_BYTES = 25L * 1024 * 1024
+
+    fun safeName(raw: String?): String {
+        val base = (raw ?: "").substringAfterLast('/').substringAfterLast('\\')
+        val cleaned = base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('.', '_', ' ')
+        val name = cleaned.ifBlank { "file" }
+        if (name.length <= 120) return name
+        val dot = name.lastIndexOf('.')
+        val ext = if (dot > 0 && name.length - dot <= 12) name.substring(dot) else ""
+        return name.take(120 - ext.length) + ext
+    }
+
+    fun uniqueName(existing: Set<String>, desired: String): String {
+        if (desired !in existing) return desired
+        val dot = desired.lastIndexOf('.')
+        val stem = if (dot > 0) desired.substring(0, dot) else desired
+        val ext = if (dot > 0) desired.substring(dot) else ""
+        var n = 1
+        while ("$stem ($n)$ext" in existing) n++
+        return "$stem ($n)$ext"
+    }
+
+    fun formatSize(bytes: Long): String = when {
+        bytes < 0 -> "ukuran tidak diketahui"
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
+        else -> "%.1f MB".format(bytes / (1024.0 * 1024))
+    }
+
+    fun validationError(count: Int, sizes: List<Long>): String? = when {
+        count > MAX_FILES ->
+            "Maksimal $MAX_FILES file sekali kirim. Hapus ${count - MAX_FILES} file dulu."
+        sizes.any { it > MAX_BYTES } ->
+            "Ada file lebih dari 25 MB. Hapus file itu dulu, pengiriman ditahan."
+        else -> null
+    }
+
+    fun messageWithAttachments(text: String, ubuntuPaths: List<String>): String {
+        if (ubuntuPaths.isEmpty()) return text
+        val body = text.ifBlank { "Tolong baca lampiran berikut." }
+        return body + "\n\n[Lampiran masuk ke workspace Ubuntu]\n" +
+            ubuntuPaths.joinToString("\n") { "- $it" }
+    }
+}
+
+/** One-or-two-line summary for the compact approval pop-up. The full
+ *  command stays available behind Detail; this never replaces it. */
+fun approvalSummary(command: String, maxChars: Int = 180): String {
+    val collapsed = command.trim().replace(Regex("\\s+"), " ")
+    if (collapsed.length <= maxChars) return collapsed
+    return collapsed.take(maxChars - 1).trimEnd() + "…"
+}
+
 /** Mirror of the engine's dangerous-command gate (engine.py). The
  *  engine is the enforcing side; this copy exists for UI/tests and
  *  must not drift narrower than the engine's. */

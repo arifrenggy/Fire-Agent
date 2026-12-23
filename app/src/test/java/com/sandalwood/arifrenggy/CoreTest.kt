@@ -56,6 +56,35 @@ class CoreTest {
             Provider.entries.map { it.id })
         assertFalse(Provider.Antigravity.needsKey)
     }
+    @Test fun modelPickerOnlyListsConnectedChatProviders() {
+        val connected = connectedChatProviders { it == "groq" || it == "antigravity" }
+        assertEquals(listOf("groq"), connected.map { it.id })
+        assertTrue(connectedChatProviders { false }.isEmpty())
+    }
+    @Test fun uploadNamesAreSafeUniqueAndBounded() {
+        assertEquals("laporan_akhir.pdf", Uploads.safeName("../../laporan akhir.pdf"))
+        assertEquals("file", Uploads.safeName("///"))
+        assertEquals("data (2).csv",
+            Uploads.uniqueName(setOf("data.csv", "data (1).csv"), "data.csv"))
+        assertNull(Uploads.validationError(10, listOf(Uploads.MAX_BYTES)))
+        assertNotNull(Uploads.validationError(11, emptyList()))
+        assertNotNull(Uploads.validationError(1, listOf(Uploads.MAX_BYTES + 1)))
+        assertEquals("1.5 MB", Uploads.formatSize(1536L * 1024))
+    }
+    @Test fun uploadMessageCarriesUbuntuPaths() {
+        val msg = Uploads.messageWithAttachments("",
+            listOf("/root/workspace/uploads/123/a.txt"))
+        assertTrue(msg.contains("Tolong baca lampiran"))
+        assertTrue(msg.contains("- /root/workspace/uploads/123/a.txt"))
+        assertEquals("halo", Uploads.messageWithAttachments("halo", emptyList()))
+    }
+    @Test fun approvalSummaryIsCompactButDetailStaysSeparate() {
+        assertEquals("rm -rf /root/workspace",
+            approvalSummary("  rm -rf\n  /root/workspace  "))
+        val long = approvalSummary("x".repeat(300))
+        assertEquals(180, long.length)
+        assertTrue(long.endsWith("…"))
+    }
     @Test fun writeIfChangedCreatesAndSkipsSameContent() {
         // The 10-second heartbeat re-sync relies on this: missing files
         // are created (parents included), identical content is left

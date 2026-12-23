@@ -18,12 +18,20 @@ done.
 - **One engine process.** Fire Engine runs inside Ubuntu through
   PRoot: the agent loop and the provider gateway in a single Python
   process. No second gateway process, no web dashboard.
-- **Provider and model on one page.** Groq, OpenRouter, and OpenCode are
-  set up in Pengaturan > Provider & Model with your own API key, stored
-  encrypted with Android Keystore. Connection status and the real model
-  list load automatically when the page opens; tap a model to save it,
-  search the list, and set a backup route for when the first provider
-  hits its limit. The switch is shown in chat, not hidden.
+- **Provider accounts in Settings, models in Chat.** Groq, OpenRouter,
+  and OpenCode are connected in Pengaturan > Provider with your own API
+  key, stored encrypted with Android Keystore; that page only connects
+  accounts and shows connected status. The primary and backup models
+  are picked from the small model picker above the chat composer, which
+  lists only connected providers and their real models. The choice is
+  saved and used by the next message, and a backup route can take over
+  when the first provider hits its limit.
+- **File attachments in Chat.** The attachment button picks up to 10
+  files (25 MB each). They show as chips with name and size before
+  sending, then copy into `/root/workspace/uploads/<session-id>/` in
+  Ubuntu so the agent can read them by path. If a copy fails or a file
+  is too large, sending is held with a clear message instead of
+  claiming the file was sent.
 - **No separate gateway.** Provider status, model listing, routing, and
   backup-route fallback are imitated natively in the app and engine.
   Nothing else is installed or started for them. Updating from 0.2.7 or
@@ -35,7 +43,10 @@ done.
   with `agy`; its Google login is not an API key, so chat models come
   from the gateway providers.
 - **Approval for dangerous commands.** Commands that can destroy work
-  stop at an approval card with the full command text. The decision is
+  stop at a compact approval pop-up at the bottom of the screen, above
+  the chat composer in Chat and still visible in Terminal/Settings,
+  with a short summary, Approve/Reject, and Detail for the full
+  command text. Chat stays readable behind it. The decision is
   signed with a key in the Android Keystore that never enters Ubuntu,
   so the agent cannot approve its own commands from its terminal.
   Writes outside the workspace and phone storage need approval too,
@@ -162,11 +173,11 @@ First run:
 1. Open the app. After the loading screen, the machine install popup runs
    on its own: Ubuntu, base tools, and the agent engine. Wait for the
    four steps to finish.
-2. Open **Pengaturan > Provider & Model**, pick Groq, OpenRouter, or
-   OpenCode, paste your API key, and save. Status and the model list
-   load automatically; tap a model to pick it. A backup provider and
-   model are optional.
-3. Go to **Chat** and give the agent a task.
+2. Open **Pengaturan > Provider**, pick Groq, OpenRouter, or OpenCode,
+   paste your API key, and save to connect the account.
+3. Go to **Chat**, pick the model from the picker above the composer
+   (a backup model is optional, in the same picker), and give the
+   agent a task.
 
 ## Honest limits
 

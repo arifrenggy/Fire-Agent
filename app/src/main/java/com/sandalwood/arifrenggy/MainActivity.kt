@@ -10,12 +10,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -91,7 +93,7 @@ enum class Page(val label: String, val glyph: String) {
     Chat("Chat", "●"), Terminal("Terminal", "›_"), Settings("Pengaturan", "⚙")
 }
 enum class SettingsPage(val label: String) {
-    Home("Pengaturan"), ProviderModel("Provider & Model"),
+    Home("Pengaturan"), ProviderModel("Provider"),
     AgentConfig("Agent & konfigurasi"),
     Files("File workspace"), AgentLog("Log agent"),
     ApprovalLog("Log persetujuan"),
@@ -207,32 +209,6 @@ fun App() {
             onRetry = { Installer.start(ctx) },
             onClose = { showInstall = false })
     }
-    // Approval is a global, non-dismissible dialog, not an inline card
-    // inside ChatScreen: the inline card could sit below the keyboard
-    // or on another page while the engine waits, so the user never
-    // saw the app_settings approval request. This shows on any page.
-    ChatRunState.approval?.let { (id, ap) ->
-        AlertDialog(
-            onDismissRequest = {},
-            title = { Text("Persetujuan diperlukan") },
-            text = { Text(ap.command) },
-            confirmButton = {
-                Button(onClick = {
-                    ChatRunState.lastDecidedApprovalId = ap.id
-                    ChatRunState.approval = null
-                    AgentService.clearApproval(ctx)
-                    thread { Runtime.approve(ctx, id, ap.id, true) }
-                }) { Text("Setujui") }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = {
-                    ChatRunState.lastDecidedApprovalId = ap.id
-                    ChatRunState.approval = null
-                    AgentService.clearApproval(ctx)
-                    thread { Runtime.approve(ctx, id, ap.id, false) }
-                }) { Text("Tolak") }
-            })
-    }
     fun newChat() {
         // Already on an untouched draft: stay there instead of stacking
         // empty sessions that bury the real chats in the drawer.
@@ -320,6 +296,7 @@ fun App() {
                 settingsPage = SettingsPage.Home
             else page = Page.Chat
         }
+        Box(Modifier.fillMaxSize()) {
         Scaffold(containerColor = Bg) { pad ->
             Column(Modifier.fillMaxSize().padding(pad)) {
                 when (page) {
@@ -361,6 +338,66 @@ fun App() {
                         onBackToChat = { page = Page.Chat },
                         onReinstall = { showInstall = true; Installer.start(ctx) })
                 }
+            }
+        }
+        // Compact approval pop-up, global so a request is never missed
+        // on Terminal/Settings, but not a modal dialog: the page behind
+        // it stays readable and scrollable. In Chat it sits above the
+        // model picker and composer.
+        ChatRunState.approval?.let { (id, ap) ->
+            ApprovalPopup(
+                command = ap.command,
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .padding(horizontal = 14.dp,
+                        vertical = if (page == Page.Chat) 132.dp else 24.dp),
+                onDecide = { approved ->
+                    ChatRunState.lastDecidedApprovalId = ap.id
+                    ChatRunState.approval = null
+                    AgentService.clearApproval(ctx)
+                    thread { Runtime.approve(ctx, id, ap.id, approved) }
+                })
+        }
+        }
+    }
+}
+
+/** Small approval pop-up: one-or-two-line summary, Setujui/Tolak, and
+ *  Detail for the full command or app_settings change. The signed
+ *  decision path, queue, and timeout are unchanged. */
+@Composable
+fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
+                  onDecide: (Boolean) -> Unit) {
+    var detail by remember(command) { mutableStateOf(false) }
+    Card(modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = DangerBg),
+        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)) {
+        Column(Modifier.padding(14.dp)) {
+            Text("Persetujuan diperlukan", fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(approvalSummary(command), color = Ink, fontSize = 13.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                fontFamily = FontFamily.Monospace)
+            if (detail) {
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth().heightIn(max = 180.dp)
+                    .clip(RoundedCornerShape(12.dp)).background(CardWhite)
+                    .verticalScroll(rememberScrollState()).padding(10.dp)) {
+                    SelectionContainer {
+                        Text(command, fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { detail = !detail }) {
+                    Text(if (detail) "Tutup detail" else "Detail")
+                }
+                Spacer(Modifier.weight(1f))
+                OutlinedButton(onClick = { onDecide(false) }) { Text("Tolak") }
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = { onDecide(true) }) { Text("Setujui") }
             }
         }
     }
@@ -533,7 +570,7 @@ data class TimelineItem(val id: String, val text: String = "",
 
 /** One tool call as a collapsible row, closed by default (Arif,
  *  2026-12-23, Base44 reference): the header shows status, name, and
- *  a one-line summary; tapping opens Command/Argumen and Output
+ *  a one-line summary; tapping opens Command/Argumen (ringkasan) and Output (ringkasan)
  *  boxes with copy buttons. Applies live and to saved sessions. */
 @Composable
 fun CollapsibleToolCallCard(call: Runtime.ToolCall) {
@@ -583,13 +620,13 @@ fun CollapsibleToolCallCard(call: Runtime.ToolCall) {
             Column(Modifier.padding(bottom = 10.dp)) {
                 if (call.summary.isNotBlank()) {
                     ToolDetailBox(
-                        if (call.name == "terminal") "Command" else "Argumen",
+                        if (call.name == "terminal") "Command (ringkasan)" else "Argumen (ringkasan)",
                         call.summary) { copy("command", call.summary) }
                 }
                 when {
                     call.result.isNotBlank() -> {
                         Spacer(Modifier.height(8.dp))
-                        ToolDetailBox("Output", call.result) {
+                        ToolDetailBox("Output (ringkasan)", call.result) {
                             copy("output", call.result)
                         }
                     }
@@ -635,6 +672,80 @@ fun ToolCallsCard(text: String) {
 @Composable
 fun LiveToolCallCard(call: Runtime.ToolCall) = CollapsibleToolCallCard(call)
 
+
+/** A file picked in chat, not yet copied into Ubuntu. */
+data class PendingAttachment(val uri: Uri, val name: String, val size: Long)
+
+fun queryAttachment(ctx: Context, uri: Uri): PendingAttachment {
+    var name = uri.lastPathSegment ?: "file"
+    var size = -1L
+    runCatching {
+        ctx.contentResolver.query(uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx))
+                    name = cursor.getString(nameIdx)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx))
+                    size = cursor.getLong(sizeIdx)
+            }
+        }
+    }
+    return PendingAttachment(uri, Uploads.safeName(name), size)
+}
+
+/** Copy picked files into /root/workspace/uploads/<session-id>/ inside
+ *  Ubuntu. Any failure deletes partial copies and returns failure, so
+ *  the message is held instead of claiming the file was sent. */
+fun copyAttachmentsToUbuntu(ctx: Context, sessionId: String,
+                            attachments: List<PendingAttachment>):
+        Result<List<String>> {
+    if (!Engine.installed(ctx))
+        return Result.failure(IllegalStateException(
+            "Ubuntu belum terpasang, lampiran belum bisa disalin."))
+    val dirName = Uploads.safeName(sessionId)
+    val dir = File(Engine.rootfs(ctx), "root/workspace/uploads/$dirName")
+    if (!dir.exists() && !dir.mkdirs())
+        return Result.failure(IllegalStateException(
+            "Folder lampiran di Ubuntu tidak bisa dibuat."))
+    val used = (dir.list()?.toSet() ?: emptySet()).toMutableSet()
+    val written = mutableListOf<File>()
+    val paths = mutableListOf<String>()
+    try {
+        for (attachment in attachments) {
+            val name = Uploads.uniqueName(used, attachment.name)
+            used += name
+            val dest = File(dir, name)
+            written += dest
+            val input = ctx.contentResolver.openInputStream(attachment.uri)
+                ?: throw IllegalStateException(
+                    "File ${attachment.name} tidak bisa dibaca.")
+            input.use { stream ->
+                dest.outputStream().use { out ->
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > Uploads.MAX_BYTES)
+                            throw IllegalStateException(
+                                "File ${attachment.name} lebih dari 25 MB.")
+                        out.write(buffer, 0, read)
+                    }
+                }
+            }
+            paths += "/root/workspace/uploads/$dirName/$name"
+        }
+        return Result.success(paths)
+    } catch (e: Exception) {
+        written.forEach { runCatching { it.delete() } }
+        return Result.failure(e)
+    }
+}
+
 @Composable
 fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
                engineReady: Boolean, onMenu: () -> Unit, onNewChat: () -> Unit,
@@ -652,7 +763,23 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     var timeline by ChatRunState::timeline
     var approval by ChatRunState::approval
     var requestId by ChatRunState::requestId
+    var attachments by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
+    var attachmentError by remember { mutableStateOf("") }
+    var copyingAttachments by remember { mutableStateOf(false) }
+    val attachLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            val picked = uris.map { queryAttachment(ctx, it) }
+            val merged = attachments + picked
+            attachmentError = Uploads.validationError(
+                merged.size, merged.map { it.size }) ?: ""
+            attachments = merged.take(Uploads.MAX_FILES)
+        }
+    }
     val current = sessions.firstOrNull { it.id == currentId }
+    LaunchedEffect(currentId) {
+        attachments = emptyList(); attachmentError = ""
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(current?.messages?.size, streaming, timeline.size) {
         val count = (current?.messages?.size ?: 0) + timeline.size
@@ -661,14 +788,16 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     fun send() {
         val session = current ?: return
         val text = input.trim()
-        if (text.isEmpty() || working || ChatRunState.backgroundWorking) return
+        val pending = attachments
+        if ((text.isEmpty() && pending.isEmpty()) || working ||
+                copyingAttachments || ChatRunState.backgroundWorking) return
+        val invalid = Uploads.validationError(
+            pending.size, pending.map { it.size })
+        if (invalid != null) { attachmentError = invalid; return }
         val background = store.backgroundMode
-        input = ""; notes = emptyList(); toolCalls = emptyList(); streaming = ""
+        notes = emptyList(); toolCalls = emptyList(); streaming = ""
         timeline = emptyList()
-        // Persist by session id against a fresh read, so this run can
-        // never overwrite sessions created while it is working.
-        val history = store.appendMessage(session.id, ChatMessage("user", text))
-        onSessionsChanged()
+        copyingAttachments = pending.isNotEmpty()
         if (background) {
             ChatRunState.backgroundWorking = true
             ChatRunState.backgroundSessionId = session.id
@@ -681,6 +810,28 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         val rid = java.util.UUID.randomUUID().toString()
         requestId = rid
         thread {
+            // Copy attachments first. If copying fails the message is
+            // held: input and chips stay, nothing is persisted as sent.
+            val copied = if (pending.isEmpty()) Result.success(emptyList<String>())
+                else copyAttachmentsToUbuntu(ctx, session.id, pending)
+            copyingAttachments = false
+            if (copied.isFailure) {
+                attachmentError = "Lampiran gagal disalin, pesan belum " +
+                    "terkirim: ${copied.exceptionOrNull()?.message}"
+                working = false
+                ChatRunState.sessionId = null
+                ChatRunState.backgroundWorking = false
+                ChatRunState.backgroundSessionId = null
+                return@thread
+            }
+            val sentText = Uploads.messageWithAttachments(
+                text, copied.getOrThrow())
+            input = ""; attachments = emptyList(); attachmentError = ""
+            // Persist by session id against a fresh read, so this run can
+            // never overwrite sessions created while it is working.
+            val history = store.appendMessage(
+                session.id, ChatMessage("user", sentText))
+            onSessionsChanged()
             val answer = StringBuilder()
             val collectedTools = mutableListOf<Runtime.ToolCall>()
             val segments = mutableListOf<TimelineItem>()
@@ -923,18 +1074,86 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     }
     var chatModel by remember { mutableStateOf(store.model) }
     var chatProvider by remember { mutableStateOf(store.provider) }
+    var pickerOpen by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { chatModel = store.model; chatProvider = store.provider }
-    if (!engineReady || chatModel.isBlank()) {
-        TextButton(onClick = onOpenSettings,
-            modifier = Modifier.padding(horizontal = 12.dp)) {
-            Text(if (!engineReady) "Mesin belum siap · lihat Pengaturan"
-                 else "Pilih provider dan model dulu di Pengaturan", color = Accent)
+    val connectedProviders = connectedChatProviders { store.hasKey(it) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (!engineReady) {
+            TextButton(onClick = onOpenSettings) {
+                Text("Mesin belum siap · lihat Pengaturan", color = Accent)
+            }
+        } else if (connectedProviders.isEmpty()) {
+            TextButton(onClick = onOpenSettings) {
+                Text("Belum ada provider terhubung · sambungkan di " +
+                    "Pengaturan Provider", color = Accent)
+            }
+        } else {
+            val label = Provider.entries
+                .firstOrNull { it.id == chatProvider }?.label ?: chatProvider
+            OutlinedButton(onClick = { pickerOpen = true },
+                shape = RoundedCornerShape(20.dp)) {
+                Text("▦ " + (if (chatModel.isBlank())
+                        "Pilih model" else "$chatModel · $label") + "  ▾",
+                    fontSize = 13.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
+            if (store.fallbackModel.isNotBlank())
+                Text("cadangan: ${store.fallbackModel}", color = Dim,
+                    fontSize = 12.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 10.dp).weight(1f))
         }
-    } else {
-        val label = Provider.entries.firstOrNull { it.id == chatProvider }?.label ?: chatProvider
-        Text("Model: $chatModel · $label", color = Dim, fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 22.dp))
     }
+    if (pickerOpen) {
+        ModelPickerSheet(store,
+            onDismiss = { pickerOpen = false },
+            onOpenProviderSettings = onOpenSettings,
+            onChanged = {
+                chatModel = store.model; chatProvider = store.provider
+            })
+    }
+    if (attachments.isNotEmpty()) {
+        Column(Modifier.fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            attachments.forEach { attachment ->
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                    .background(Bubble)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("▤", fontSize = 16.sp)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(attachment.name, fontSize = 14.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                        Text(Uploads.formatSize(attachment.size),
+                            color = Dim, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = {
+                        attachments = attachments - attachment
+                        attachmentError = Uploads.validationError(
+                            attachments.size,
+                            attachments.map { it.size }) ?: ""
+                    }, enabled = !copyingAttachments) { Text("Hapus") }
+                }
+            }
+            Text("Lampiran disalin ke /root/workspace/uploads/ saat " +
+                "pesan dikirim. Maksimal 10 file, 25 MB per file.",
+                color = Dim, fontSize = 12.sp)
+        }
+    }
+    if (attachmentError.isNotBlank())
+        Text(attachmentError, color = Color(0xFFB3261E), fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp))
+    if (copyingAttachments)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(14.dp), color = Dim,
+                strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+            Text("Menyalin lampiran ke Ubuntu…", color = Dim, fontSize = 12.sp)
+        }
     if (ChatRunState.backgroundWorking) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -949,6 +1168,11 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     }
     Row(Modifier.fillMaxWidth().padding(14.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        CircleButton("＋", "Lampirkan file") {
+            if (!working && !copyingAttachments)
+                attachLauncher.launch(arrayOf("*/*"))
+        }
+        Spacer(Modifier.width(10.dp))
         OutlinedTextField(input, { input = it },
             placeholder = { Text("Kirim pesan") },
             shape = RoundedCornerShape(30.dp),
@@ -963,12 +1187,182 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             }
         } else {
             Box(Modifier.size(52.dp).clip(CircleShape)
-                .background(if (input.isBlank()) Bubble else Ink)
-                .clickable(enabled = input.isNotBlank() && current != null) { send() }
+                .background(if (input.isBlank() && attachments.isEmpty()) Bubble else Ink)
+                .clickable(enabled = (input.isNotBlank() || attachments.isNotEmpty()) && current != null && !copyingAttachments) { send() }
                 .semantics { contentDescription = "Kirim" },
                 contentAlignment = Alignment.Center) {
                 Text("↑", fontSize = 22.sp,
-                    color = if (input.isBlank()) Dim else Color.White)
+                    color = if (input.isBlank() && attachments.isEmpty()) Dim else Color.White)
+            }
+        }
+    }
+}
+
+/** Model picker above the chat composer. Only connected providers are
+ *  listed, then their models; the saved choice is used by the next
+ *  message. Fallback is a separate section in the same picker. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
+                     onOpenProviderSettings: () -> Unit,
+                     onChanged: () -> Unit) {
+    val ctx = LocalContext.current
+    val connected = connectedChatProviders { store.hasKey(it) }
+    var fallbackMode by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf<String?>(null) }
+    var modelsByProvider by remember {
+        mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var loadingProvider by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    var manualModel by remember { mutableStateOf("") }
+
+    fun loadModels(provider: Provider) {
+        if (modelsByProvider.containsKey(provider.id)) return
+        loadingProvider = provider.id; error = ""
+        thread {
+            val r = Runtime.fetchModels(ctx, provider.id, store.apiKey(provider.id))
+            if (loadingProvider == provider.id) loadingProvider = null
+            r.fold(
+                { modelsByProvider = modelsByProvider + (provider.id to it) },
+                { error = "Daftar model ${provider.label} gagal dimuat: " +
+                    "${it.message}. Ketik nama model persisnya di bawah, " +
+                    "atau periksa koneksi di Pengaturan > Provider." })
+        }
+    }
+
+    fun choose(provider: Provider, model: String) {
+        val chosen = model.trim()
+        if (chosen.isEmpty()) return
+        if (fallbackMode) {
+            store.fallbackProvider = provider.id
+            store.fallbackModel = chosen
+        } else {
+            store.provider = provider.id
+            store.model = chosen
+        }
+        onChanged(); onDismiss()
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Bg) {
+        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 28.dp)
+            .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Pilih model", fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.CenterHorizontally))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !fallbackMode,
+                    onClick = { fallbackMode = false; query = "" },
+                    label = { Text("Model utama") })
+                FilterChip(selected = fallbackMode,
+                    onClick = { fallbackMode = true; query = "" },
+                    label = { Text("Model cadangan") })
+            }
+            Text(if (fallbackMode)
+                    "Cadangan dipakai bila provider utama kena batas. " +
+                        "Hanya provider terhubung yang tampil."
+                 else "Hanya provider terhubung yang tampil. Pilihan " +
+                        "tersimpan dan dipakai pesan berikutnya.",
+                color = Dim, fontSize = 13.sp)
+            if (connected.isEmpty()) {
+                Text("Belum ada provider terhubung.",
+                    fontWeight = FontWeight.SemiBold)
+                Text("Sambungkan akun Groq, OpenRouter, atau OpenCode " +
+                    "dulu di Pengaturan > Provider, lalu kembali ke sini " +
+                    "untuk memilih model.", color = Dim)
+                Button(onClick = { onDismiss(); onOpenProviderSettings() }) {
+                    Text("Buka Pengaturan Provider")
+                }
+            } else {
+                if (fallbackMode) {
+                    SettingsCard {
+                        SettingsRow(
+                            if (store.fallbackProvider.isEmpty()) "●" else "○",
+                            "Tanpa cadangan") {
+                            store.fallbackProvider = ""
+                            store.fallbackModel = ""
+                            onChanged(); onDismiss()
+                        }
+                    }
+                }
+                OutlinedTextField(query, { query = it },
+                    label = { Text("Cari model") }, singleLine = true,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth())
+                connected.forEach { provider ->
+                    val isCurrent = if (fallbackMode)
+                        store.fallbackProvider == provider.id
+                    else store.provider == provider.id
+                    val currentModel = if (fallbackMode) store.fallbackModel
+                        else store.model
+                    SettingsCard {
+                        SettingsRow(if (isCurrent) "●" else "○", provider.label,
+                            if (isCurrent && currentModel.isNotBlank())
+                                currentModel else "Terhubung · ketuk untuk model") {
+                            expanded = if (expanded == provider.id) null
+                                else provider.id
+                            if (expanded == provider.id) loadModels(provider)
+                        }
+                        if (expanded == provider.id) {
+                            if (loadingProvider == provider.id) {
+                                Row(Modifier.padding(20.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(
+                                        Modifier.size(18.dp), color = Dim,
+                                        strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("Memuat model ${provider.label}…",
+                                        color = Dim)
+                                }
+                            }
+                            val models = modelsByProvider[provider.id]
+                                .orEmpty()
+                                .filter { query.isBlank() ||
+                                    it.contains(query, true) }
+                            if (modelsByProvider.containsKey(provider.id) &&
+                                    models.isEmpty() &&
+                                    loadingProvider != provider.id)
+                                Text("Tidak ada model yang cocok.",
+                                    color = Dim,
+                                    modifier = Modifier.padding(
+                                        horizontal = 20.dp, vertical = 8.dp))
+                            models.take(60).forEach { model ->
+                                HorizontalDivider(color = Line,
+                                    modifier = Modifier.padding(start = 58.dp))
+                                SettingsRow(
+                                    if (isCurrent && model == currentModel)
+                                        "●" else "○", model) {
+                                    choose(provider, model)
+                                }
+                            }
+                            if (models.size > 60)
+                                Text("Menampilkan 60 pertama dari " +
+                                    "${models.size} model. Pakai pencarian " +
+                                    "untuk mempersempit.", color = Dim,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(
+                                        horizontal = 20.dp, vertical = 8.dp))
+                            Column(Modifier.padding(horizontal = 16.dp,
+                                vertical = 8.dp)) {
+                                OutlinedTextField(manualModel,
+                                    { manualModel = it },
+                                    label = { Text(
+                                        "Atau ketik nama model ${provider.label}") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier.fillMaxWidth())
+                                TextButton(
+                                    onClick = { choose(provider, manualModel) },
+                                    enabled = manualModel.isNotBlank()) {
+                                    Text("Pakai model ini")
+                                }
+                            }
+                        }
+                    }
+                }
+                if (error.isNotBlank())
+                    Text(error, color = Color(0xFFB3261E), fontSize = 13.sp)
             }
         }
     }
@@ -1011,7 +1405,7 @@ fun SessionSettingsSheet(store: Store, session: ChatSession,
                     onOpenWorkspace() }
                 HorizontalDivider(color = Line,
                     modifier = Modifier.padding(start = 58.dp))
-                SettingsRow("◉", "Profil",
+                SettingsRow("⚿", "Provider",
                     providerLabel + " · " +
                         store.model.ifBlank { "model belum dipilih" }) {
                     onOpenProfile() }
@@ -1087,23 +1481,18 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
                 Spacer(Modifier.height(10.dp))
                 Text("Fire Agent", fontSize = 22.sp,
                     fontWeight = FontWeight.SemiBold)
-                Text((Provider.entries.firstOrNull { it.id == store.provider }
-                    ?.label ?: store.provider) + " · " +
-                    store.model.ifBlank { "model belum dipilih" },
+                val connectedCount = connectedChatProviders {
+                    store.hasKey(it) }.size
+                Text(if (connectedCount == 0) "Belum ada provider terhubung"
+                     else "$connectedCount provider terhubung · model dipilih di Chat",
                     color = Dim, fontSize = 13.sp)
             }
             SettingsCard {
                 SettingsRow("◉", "Nama", "Fire Agent")
                 HorizontalDivider(color = Line,
                     modifier = Modifier.padding(start = 58.dp))
-                SettingsRow("▦", "Model",
-                    store.model.ifBlank { "belum dipilih" }) {
-                    onNavigate(SettingsPage.ProviderModel) }
-                HorizontalDivider(color = Line,
-                    modifier = Modifier.padding(start = 58.dp))
-                SettingsRow("⚿", "Providers",
-                    Provider.entries.firstOrNull { it.id == store.provider }
-                        ?.label ?: store.provider) {
+                SettingsRow("⚿", "Provider",
+                    "Sambungkan akun · model dipilih di atas kolom chat") {
                     onNavigate(SettingsPage.ProviderModel) }
             }
             Text("Integrasi", color = Dim, fontSize = 13.sp,
@@ -1118,10 +1507,8 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
                     })
             }
             SettingsCard {
-                val providerLabel = Provider.entries
-                    .firstOrNull { it.id == store.provider }?.label ?: store.provider
-                SettingsRow("⚿", "Provider & Model",
-                    providerLabel + " · " + store.model.ifBlank { "model belum dipilih" }) {
+                SettingsRow("⚿", "Provider",
+                    "Koneksi akun dan status terhubung") {
                     onNavigate(SettingsPage.ProviderModel) }
             }
             SettingsCard {
@@ -1185,7 +1572,7 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())
         .padding(bottom = 24.dp)) {
         when (page) {
-            SettingsPage.ProviderModel -> ProviderModelSettings(store)
+            SettingsPage.ProviderModel -> ProviderSettings(store)
             SettingsPage.AgentConfig -> AgentConfigSettings(store)
             SettingsPage.Files, SettingsPage.AgentLog,
             SettingsPage.ApprovalLog -> Unit
@@ -1214,7 +1601,7 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
                         "Popup install berjalan otomatis") { onReinstall() }
                 }
                 Text("Satu proses mesin di latar belakang. Provider dan " +
-                    "model diatur native di halaman Provider & Model; " +
+                    "akun provider disambungkan native di Pengaturan > Provider dan model dipilih di pemilih di atas kolom chat; " +
                     "tidak ada gateway terpisah yang dipasang atau dijalankan.",
                     color = Dim, modifier = Modifier.padding(20.dp))
             }
@@ -1794,170 +2181,105 @@ fun AgentConfigSettings(store: Store) {
 }
 
 /**
- * Provider and model on one page, status loaded automatically: opening
- * the page (or switching provider, or saving a key) checks the
- * connection and reads the model list without a separate test/read
- * button. Tapping a provider or a model saves it at once. The
- * provider/model behaviour is imitated natively; no separate gateway
- * process is installed or started.
+ * Provider settings only connect accounts and show connected status.
+ * Model selection (primary and fallback) lives in the model picker
+ * above the chat composer, from connected providers only. Tapping a
+ * provider here never changes the active provider or model.
  */
 @Composable
-fun ProviderModelSettings(store: Store) {
+fun ProviderSettings(store: Store) {
     val ctx = LocalContext.current
-    var selected by remember { mutableStateOf(store.provider) }
+    var selected by remember { mutableStateOf(
+        Provider.entries.firstOrNull { it.id == store.provider && it.needsKey }?.id
+            ?: Provider.Groq.id) }
     var keyText by remember { mutableStateOf("") }
-    var model by remember { mutableStateOf(store.model) }
-    var fallbackProvider by remember { mutableStateOf(store.fallbackProvider) }
-    var fallbackModel by remember { mutableStateOf(store.fallbackModel) }
-    var models by remember { mutableStateOf<List<String>>(emptyList()) }
-    var query by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
+    var refresh by remember { mutableStateOf(0) }
     val provider = Provider.entries.firstOrNull { it.id == selected } ?: Provider.Groq
 
-    fun autoLoad(providerId: String) {
+    fun checkConnection(providerId: String) {
         val p = Provider.entries.firstOrNull { it.id == providerId } ?: return
         if (!p.needsKey) {
-            models = emptyList(); loading = false
-            status = p.hint
-            return
+            loading = false; status = p.hint; return
         }
         if (!store.hasKey(p.id)) {
-            models = emptyList(); loading = false
-            status = "Belum ada API key ${p.label}. Tempel lalu simpan; " +
-                "status dan daftar model dimuat otomatis."
+            loading = false
+            status = "Belum terhubung. Tempel API key ${p.label} lalu simpan."
             return
         }
         loading = true
-        status = "Memuat status ${p.label}…"
+        status = "Memeriksa koneksi ${p.label}…"
         thread {
             val r = Runtime.fetchModels(ctx, p.id, store.apiKey(p.id))
-            // A slow answer for a provider the user already left must
-            // not overwrite the current provider's status.
             if (selected == p.id) {
-                models = r.getOrDefault(emptyList())
                 status = r.fold(
-                    { "Tersambung ke ${p.label}. ${it.size} model terbaca; ketuk untuk memilih." },
-                    { "Gagal tersambung ke ${p.label}: ${it.message}" })
+                    { "Terhubung ke ${p.label}. ${it.size} model tersedia " +
+                        "di pemilih model di atas kolom chat." },
+                    { "API key tersimpan, tetapi koneksi ${p.label} gagal: " +
+                        "${it.message}" })
                 loading = false
             }
         }
     }
 
-    LaunchedEffect(selected) { autoLoad(selected) }
-    Text("Provider", fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+    LaunchedEffect(selected) { checkConnection(selected) }
+    Text("Sambungkan akun provider di sini. Model utama dan model " +
+        "cadangan dipilih dari pemilih model di atas kolom chat.",
+        color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     SettingsCard {
         Provider.entries.forEachIndexed { i, p ->
-            if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+            if (i > 0) HorizontalDivider(color = Line,
+                modifier = Modifier.padding(start = 58.dp))
             SettingsRow(if (selected == p.id) "●" else "○", p.label,
                 when {
-                    !p.needsKey -> "Login lewat Terminal"
-                    store.hasKey(p.id) -> "API key tersimpan terenkripsi"
-                    else -> "Belum ada API key"
+                    !p.needsKey -> "Login lewat Terminal · bukan model chat"
+                    store.hasKey(p.id) -> "Terhubung · API key tersimpan terenkripsi"
+                    else -> "Belum terhubung"
                 }) {
                 if (selected != p.id) {
-                    selected = p.id; keyText = ""; query = ""
-                    // Tapping a provider saves it at once; a model from
-                    // the old provider must not ride along.
-                    if (store.provider != p.id) { store.provider = p.id; model = ""; store.model = "" }
+                    selected = p.id; keyText = ""
                 }
             }
         }
     }
+    // Read refresh so the connected labels above recompose after saving.
+    if (refresh < 0) Text("")
     Text(provider.hint, color = Dim,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     if (provider.needsKey) {
         OutlinedTextField(keyText, { keyText = it },
             label = { Text("API key ${provider.label}") },
-            placeholder = { Text(if (store.hasKey(provider.id)) "Sudah tersimpan, tempel untuk mengganti" else "Tempel API key") },
-            visualTransformation = PasswordVisualTransformation(), singleLine = true,
-            shape = RoundedCornerShape(18.dp),
+            placeholder = { Text(if (store.hasKey(provider.id))
+                "Sudah tersimpan, tempel untuk mengganti" else "Tempel API key") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true, shape = RoundedCornerShape(18.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(onClick = {
-                if (keyText.isNotBlank()) store.setApiKey(provider.id, keyText)
-                store.provider = provider.id; keyText = ""
-                autoLoad(provider.id)
-            }) { Text("Simpan API key") }
+                if (keyText.isNotBlank()) {
+                    store.setApiKey(provider.id, keyText)
+                    keyText = ""; refresh++
+                }
+                checkConnection(provider.id)
+            }) { Text("Simpan & sambungkan") }
             Spacer(Modifier.width(10.dp))
-            OutlinedButton(onClick = { autoLoad(provider.id) }) {
-                Text("Muat ulang status")
+            OutlinedButton(onClick = { checkConnection(provider.id) }) {
+                Text("Periksa koneksi")
             }
             if (loading) {
                 Spacer(Modifier.width(12.dp))
-                CircularProgressIndicator(Modifier.size(18.dp), color = Dim, strokeWidth = 2.dp)
+                CircularProgressIndicator(Modifier.size(18.dp), color = Dim,
+                    strokeWidth = 2.dp)
             }
         }
     }
     if (status.isNotBlank())
-        Text(status, color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-
-    if (provider.needsKey) {
-        Text("Model ${provider.label}", fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
-        OutlinedTextField(model, { model = it },
-            label = { Text("Model terpilih") },
-            placeholder = { Text("Ketuk model di bawah, atau ketik nama persisnya") },
-            singleLine = true, shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Button(onClick = {
-                store.provider = provider.id; store.model = model.trim()
-                store.fallbackProvider = fallbackProvider
-                store.fallbackModel = fallbackModel.trim()
-                status = "Model disimpan: ${model.trim()} · ${provider.label}. " +
-                    "Langsung dipakai di Chat."
-            }) { Text("Simpan model") }
-        }
-        if (models.isNotEmpty()) {
-            OutlinedTextField(query, { query = it },
-                label = { Text("Cari model") }, singleLine = true,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
-            val shown = models.filter { query.isBlank() || it.contains(query, true) }
-            Text("${shown.size} dari ${models.size} model" +
-                if (shown.size > 60) ", menampilkan 60 pertama" else "",
-                color = Dim, fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-            SettingsCard {
-                shown.take(60).forEachIndexed { i, m ->
-                    if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-                    SettingsRow(if (m == model) "●" else "○", m) {
-                        model = m
-                        store.provider = provider.id; store.model = m
-                        status = "Model dipilih dan tersimpan: $m · ${provider.label}. " +
-                            "Langsung dipakai di Chat."
-                    }
-                }
-            }
-        }
-        Text("Cadangan bila provider utama kena batas", fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
-        SettingsCard {
-            SettingsRow(if (fallbackProvider.isEmpty()) "●" else "○", "Tanpa cadangan") {
-                fallbackProvider = ""; fallbackModel = ""
-                store.fallbackProvider = ""; store.fallbackModel = ""
-                status = "Cadangan dimatikan dan tersimpan."
-            }
-            Provider.entries.filter { it.needsKey }.forEach { p ->
-                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-                SettingsRow(if (fallbackProvider == p.id) "●" else "○", p.label) {
-                    fallbackProvider = p.id; store.fallbackProvider = p.id
-                    status = "Provider cadangan ${p.label} tersimpan. " +
-                        "Isi model cadangan lalu ketuk Simpan model."
-                }
-            }
-        }
-        if (fallbackProvider.isNotEmpty())
-            OutlinedTextField(fallbackModel, { fallbackModel = it },
-                label = { Text("Model cadangan") }, singleLine = true,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
-    }
-
+        Text(status, color = Dim,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
     Text("API key disimpan terenkripsi dengan Android Keystore dan hanya " +
-        "diberikan ke mesin lokal saat chat berjalan.",
+        "diberikan ke mesin lokal saat chat berjalan. API key tidak " +
+        "tampil di chat atau log.",
         color = Dim, fontSize = 13.sp, modifier = Modifier.padding(20.dp))
 }
 

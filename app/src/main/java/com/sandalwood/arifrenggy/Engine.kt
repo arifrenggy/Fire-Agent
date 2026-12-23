@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.4.5"
+    const val ENGINE_VERSION = "0.4.6"
     @Volatile var installCancelled = false
 
     /** fire_engine package modules installed next to engine.py (0.4.3
@@ -350,6 +350,22 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Provider, model picker, upload, approval pop-up 0.4.6:
+          Pengaturan > Provider hanya menyambungkan akun dan
+          menampilkan status terhubung. Model utama dan model
+          cadangan dipilih dari pemilih kecil di atas kolom chat,
+          hanya dari provider yang sudah terhubung; Antigravity
+          tidak masuk pemilih chat. File bisa dilampirkan di chat
+          (maksimal 10 file, 25 MB per file), tampil sebagai chip
+          sebelum dikirim, lalu disalin ke
+          /root/workspace/uploads/<id-sesi>/ supaya agent bisa
+          membacanya; salinan gagal menahan pengiriman. Persetujuan
+          perintah berbahaya dan app_settings tampil sebagai
+          pop-up ringkas di bagian bawah layar dengan Detail untuk
+          perintah lengkap, bukan dialog besar. Label kartu tool
+          menjadi Command/Argumen (ringkasan) dan Output
+          (ringkasan): isinya ringkasan teredaksi, command maksimal
+          300 karakter dan output maksimal 600 karakter.
         - Kartu tool menyela teks 0.4.5: urutan chat mengikuti
           kejadian sebenarnya (teks, kartu tool, teks berikutnya),
           live maupun sesudah sesi dibuka lagi, termasuk hasil
@@ -363,8 +379,9 @@ object Engine {
         - Kartu command bisa dilipat 0.4.4: setiap tool call di chat
           (live maupun tersimpan di sesi) tampil sebagai baris
           tertutup berisi status, nama tool, dan ringkasan satu
-          baris; ketuk untuk membuka kotak Command/Argumen dan
-          Output lengkap dengan tombol salin, ketuk lagi untuk
+          baris; ketuk untuk membuka kotak Command/Argumen
+          (ringkasan) dan Output (ringkasan) dengan tombol salin,
+          ketuk lagi untuk
           menutup. Default selalu tertutup supaya chat tidak penuh
           command dan output panjang.
         - Refactor 0.4.3 dari analisis agent di dalam: engine.py yang
