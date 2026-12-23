@@ -351,6 +351,31 @@ object Runtime {
         }
     }
 
+    /** First approval the engine is still waiting on, or null.
+     *  Poll fallback so the dialog does not depend on one SSE event
+     *  reaching the UI; decisions still go through signed /approve. */
+    fun pendingApproval(c: Context): Pair<String, Approval>? = runCatching {
+        // Short timeouts: this runs on the heartbeat monitor thread
+        // every 2 seconds and must never stall it.
+        val conn = URL("http://127.0.0.1:$ENGINE_PORT/approvals")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 1200; conn.readTimeout = 1200
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("X-Sandalwood-Token", Store(c).bridgeToken)
+        conn.doOutput = true
+        conn.outputStream.use { it.write("{}".toByteArray()) }
+        if (conn.responseCode != 200) return null
+        val r = JSONObject(conn.inputStream.bufferedReader().readText())
+        val pending = r.optJSONArray("pending") ?: return null
+        if (pending.length() == 0) return null
+        val first = pending.getJSONObject(0)
+        val requestId = first.optString("requestId")
+        val id = first.optString("id")
+        if (requestId.isBlank() || id.isBlank()) return null
+        requestId to Approval(id, first.optString("command"))
+    }.getOrNull()
+
     @Volatile private var activeChat: HttpURLConnection? = null
     @Volatile private var activeRequestId: String = ""
     @Volatile private var stopRequested: String = ""
@@ -591,6 +616,20 @@ class AgentService : Service() {
                 var waited = 0L
                 while (desiredRunning && waited < waitSeconds * 1000) {
                     Thread.sleep(500); waited += 500
+                    // Approval dialog fallback: every 2 seconds ask
+                    // the engine what it is waiting on. The SSE event
+                    // normally sets the dialog first; this covers a
+                    // lost event or a dialog state that was cleared
+                    // while the engine still waits (up to 10 minutes).
+                    if (HeartbeatState.healthy && waited % 2000L == 0L) {
+                        val pending = Runtime.pendingApproval(this)
+                        if (pending != null &&
+                            ChatRunState.approval?.second?.id != pending.second.id &&
+                            ChatRunState.lastDecidedApprovalId != pending.second.id) {
+                            ChatRunState.approval = pending
+                            notifyApproval(this, pending.second.command)
+                        }
+                    }
                 }
             }
         }.apply { isDaemon = true; start() }

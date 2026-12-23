@@ -215,12 +215,14 @@ fun App() {
             text = { Text(ap.command) },
             confirmButton = {
                 Button(onClick = {
+                    ChatRunState.lastDecidedApprovalId = ap.id
                     ChatRunState.approval = null
                     thread { Runtime.approve(ctx, id, ap.id, true) }
                 }) { Text("Setujui") }
             },
             dismissButton = {
                 OutlinedButton(onClick = {
+                    ChatRunState.lastDecidedApprovalId = ap.id
                     ChatRunState.approval = null
                     thread { Runtime.approve(ctx, id, ap.id, false) }
                 }) { Text("Tolak") }
@@ -507,6 +509,9 @@ object ChatRunState {
     var streaming by mutableStateOf("")
     var notes by mutableStateOf<List<String>>(emptyList())
     var approval by mutableStateOf<Pair<String, Runtime.Approval>?>(null)
+    // Id the user just answered: the engine poll must not resurrect
+    // that dialog in the gap before the engine unregisters it.
+    @Volatile var lastDecidedApprovalId: String = ""
     var requestId by mutableStateOf("")
     var sessionId by mutableStateOf<String?>(null)
     var backgroundWorking by mutableStateOf(false)

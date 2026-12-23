@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -954,8 +954,18 @@ class Run:
                 except Exception:
                     pass
 
-    def begin_approval(self, approval_id):
+    def begin_approval(self, approval_id, description=""):
         self.approvals[approval_id] = [threading.Event(), False]
+        # Registry the app can poll (POST /approvals): the approval
+        # dialog must not depend on one SSE event reaching the UI.
+        # On the phone the card was reported missing while the run
+        # waited, with no way to tell whether the event was lost,
+        # the app was still on the old version, or the tool was
+        # never called. Polling closes the lost-event hole.
+        with _PENDING_LOCK:
+            PENDING_APPROVALS[approval_id] = {
+                "requestId": self.request_id, "id": approval_id,
+                "command": description, "since": int(time.time())}
 
     def wait_approval(self, approval_id):
         """Returns (approved, timed_out). Unknown ids count as timed out."""
@@ -964,6 +974,8 @@ class Run:
             return False, True
         decided = slot[0].wait(timeout=self.approval_timeout)
         self.approvals.pop(approval_id, None)
+        with _PENDING_LOCK:
+            PENDING_APPROVALS.pop(approval_id, None)
         if not decided:
             return False, True
         return slot[1], False
@@ -972,6 +984,11 @@ class Run:
         slot = self.approvals.get(approval_id)
         if slot:
             slot[1] = bool(approved)
+            # Leave the pending registry at once, so an app poll in
+            # the gap before wait_approval wakes cannot resurrect a
+            # dialog the user just answered.
+            with _PENDING_LOCK:
+                PENDING_APPROVALS.pop(approval_id, None)
             slot[0].set()
             return True
         return False
@@ -979,6 +996,14 @@ class Run:
 
 RUNS = {}
 BACKGROUND = {}
+PENDING_APPROVALS = {}
+_PENDING_LOCK = threading.Lock()
+
+
+def pending_approvals():
+    with _PENDING_LOCK:
+        return sorted(PENDING_APPROVALS.values(),
+                      key=lambda p: p["since"])
 
 
 def stream_completion(route, messages, emit, tools=None):
@@ -1067,7 +1092,7 @@ def ask_approval(run, emit, description):
     tool result text explaining the refusal to the model."""
     approval_id = uuid.uuid4().hex
     log_approval("diminta: " + description)
-    run.begin_approval(approval_id)
+    run.begin_approval(approval_id, description)
     emit({"type": "approval", "id": approval_id, "command": description})
     approved, timed_out = run.wait_approval(approval_id)
     if approved and not run.stopped.is_set():
@@ -1164,6 +1189,19 @@ SETTING_ALIASES = {
     "cacheTtl": "cacheTtlSeconds",
     "fallback_provider": "fallbackProvider",
     "fallback_model": "fallbackModel",
+    "background_mode": "backgroundMode",
+    "tool_timeout_seconds": "toolTimeoutSeconds",
+    "approval_timeout_seconds": "approvalTimeoutSeconds",
+    "provider_timeout_seconds": "providerTimeoutSeconds",
+    "maxStepsLimit": "maxSteps",
+    "cache_enabled": "cacheEnabled",
+    "cache_ttl_seconds": "cacheTtlSeconds",
+    "cache_ttl": "cacheTtlSeconds",
+    "cacheTTLSeconds": "cacheTtlSeconds",
+    "ttl_seconds": "cacheTtlSeconds",
+    "allow_commands": "allowCommands",
+    "deny_commands": "denyCommands",
+    "plugin_allow_hashes": "pluginAllowHashes",
 }
 
 
@@ -1207,7 +1245,14 @@ def run_app_settings(args, run, emit):
         return json.dumps(snapshot, ensure_ascii=False, indent=2)[:12000]
     if action == "set":
         key, value = normalize_setting(args.get("key", ""), args.get("value"))
+        # Log every attempt, valid or not: when a card is reported
+        # missing, agent.log must show whether this tool was called
+        # at all and with which key.
+        log_event("pengaturan", "app_settings set %s = %s" % (
+            key, json.dumps(value, ensure_ascii=False)[:200]))
         if key not in SETTING_KEYS:
+            log_event("pengaturan",
+                      "app_settings set ditolak, kunci tidak dikenal: %s" % key)
             return ("Pengaturan %r tidak bisa diubah dari agent. Kunci yang "
                     "boleh: %s. API key hanya diisi pengguna di Pengaturan."
                     % (key, ", ".join(SETTING_KEYS)))
@@ -1254,7 +1299,11 @@ def run_tool(name, args, run, emit):
     run.used_tools = True
     run.events.append("%s %s" % (name, args.get("command")
                                  or args.get("path") or args.get("key") or ""))
-    log_event("tool", "%s %s" % (name, args.get("command") or args.get("path") or ""))
+    log_event("tool", "%s %s" % (name, args.get("command")
+                                 or args.get("path")
+                                 or ("%s %s" % (args.get("action", ""),
+                                                args.get("key", "")))
+                                 .strip()))
     if name == "app_settings":
         return run_app_settings(args, run, emit)
     if name.startswith("plugin_"):
@@ -1471,6 +1520,11 @@ class Handler(BaseHTTPRequestHandler):
             run = RUNS.get(request_id)
             ok = bool(run and run.decide(approval_id, approved))
             self.send_json({"ok": ok})
+            return
+        if self.path == "/approvals":
+            # Poll fallback for the approval dialog: signed decisions
+            # still only arrive through /approve.
+            self.send_json({"ok": True, "pending": pending_approvals()})
             return
         if self.path == "/stop":
             run = RUNS.get(request.get("requestId", ""))

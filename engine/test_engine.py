@@ -184,6 +184,81 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(any(e["type"] == "note" for e in events))
 
 
+    def test_pending_approval_registry_and_endpoint(self):
+        # Dialog fallback: while a run waits, POST /approvals must
+        # list it with request id and command; after decide it must
+        # leave the registry at once so the app poll cannot
+        # resurrect an answered dialog.
+        engine.TOKEN = "token-uji"
+        run = engine.Run(request_id="req-9")
+        run.begin_approval("appr-9", "Ubah pengaturan aplikasi: cacheTtlSeconds = 7200")
+        engine.RUNS["req-9"] = run
+        server = ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def approvals(token):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=5)
+                conn.request("POST", "/approvals", body="{}",
+                             headers={"Content-Type": "application/json",
+                                      "X-Sandalwood-Token": token})
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                conn.close()
+                return response.status, payload
+            status, body = approvals("salah")
+            self.assertEqual(status, 401)
+            status, body = approvals("token-uji")
+            self.assertEqual(status, 200)
+            pending = [x for x in body["pending"] if x["id"] == "appr-9"]
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["requestId"], "req-9")
+            self.assertIn("cacheTtlSeconds", pending[0]["command"])
+            self.assertTrue(run.decide("appr-9", True))
+            self.assertEqual(
+                [x for x in engine.pending_approvals()
+                 if x["id"] == "appr-9"], [])
+            approved, timed_out = run.wait_approval("appr-9")
+            self.assertTrue(approved)
+            self.assertFalse(timed_out)
+        finally:
+            server.shutdown(); server.server_close()
+            engine.RUNS.pop("req-9", None)
+            with engine._PENDING_LOCK:
+                engine.PENDING_APPROVALS.pop("appr-9", None)
+
+    def test_app_settings_set_alias_emits_approval_and_logs(self):
+        # Snake-case key the model naturally tries must reach the
+        # approval card, and the attempt must land in agent.log so a
+        # missing card can be told apart from a tool never called.
+        with tempfile.TemporaryDirectory() as folder:
+            original = engine.LOG_PATH
+            engine.LOG_PATH = str(pathlib.Path(folder) / "agent.log")
+            try:
+                run = engine.Run(request_id="req-10")
+                events = []
+
+                def emit(event):
+                    events.append(event)
+                    if event["type"] == "approval":
+                        self.assertIn("cacheTtlSeconds", event["command"])
+                        run.decide(event["id"], True)
+
+                result = engine.run_tool(
+                    "app_settings",
+                    {"action": "set", "key": "cache_ttl_seconds",
+                     "value": 7200}, run, emit)
+                self.assertIn("Disetujui pengguna", result)
+                self.assertTrue(any(e["type"] == "approval" for e in events))
+                self.assertTrue(any(
+                    e["type"] == "settings_change"
+                    and e["key"] == "cacheTtlSeconds" for e in events))
+                log = pathlib.Path(engine.LOG_PATH).read_text()
+                self.assertIn("app_settings set cacheTtlSeconds", log)
+            finally:
+                engine.LOG_PATH = original
+
     def test_chat_stream_closes_after_done(self):
         # Regression: HTTP/1.1 keep-alive with no Content-Length left the
         # app reading forever after the answer, stop button stuck.
