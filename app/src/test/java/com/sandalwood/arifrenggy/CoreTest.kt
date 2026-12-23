@@ -318,4 +318,29 @@ class CoreTest {
         assertTrue(manifest.contains(
             "android.permission.ACCESS_NETWORK_STATE"))
     }
+
+    @Test fun savedToolCallsParseBackIntoCollapsibleRows() {
+        // Persisted tool cards render one collapsible row per call
+        // (default closed), so the saved text must parse back into
+        // name/summary/output per call, failures included.
+        val saved = Runtime.formatToolCalls(listOf(
+            Runtime.ToolCall("1", "terminal", "$ ls -la /root/workspace",
+                running = false, ok = true,
+                result = "total 82\nAGENTS.md"),
+            Runtime.ToolCall("2", "write_file", "/root/workspace/a.txt",
+                running = false, ok = false, result = "ditolak")))
+        val rows = Runtime.parseToolCalls(saved)
+        assertEquals(2, rows.size)
+        assertEquals("terminal", rows[0].name)
+        assertEquals("$ ls -la /root/workspace", rows[0].summary)
+        assertEquals("total 82\nAGENTS.md", rows[0].result)
+        assertTrue(rows[0].ok)
+        assertEquals("write_file", rows[1].name)
+        assertFalse(rows[1].ok)
+        assertEquals("ditolak", rows[1].result)
+        // Unparseable legacy text stays visible, never dropped.
+        val legacy = Runtime.parseToolCalls("catatan lama tanpa format")
+        assertEquals(1, legacy.size)
+        assertEquals("catatan lama tanpa format", legacy[0].summary)
+    }
 }

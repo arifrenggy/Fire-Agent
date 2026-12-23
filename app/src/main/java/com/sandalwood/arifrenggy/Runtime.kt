@@ -571,6 +571,42 @@ object Runtime {
                 else ""
         }
 
+    /** Inverse of [formatToolCalls]: persisted cards render as one
+     *  collapsible row per call again, not one open text blob. Lines
+     *  that do not parse stay visible as a plain entry. */
+    fun parseToolCalls(text: String): List<ToolCall> {
+        val calls = mutableListOf<ToolCall>()
+        var name = ""; var summary = ""; var ok = true; var running = false
+        val result = StringBuilder()
+        fun flush() {
+            if (name.isEmpty()) return
+            calls += ToolCall("saved-${calls.size}", name, summary,
+                running = running, ok = ok,
+                result = result.toString().trimEnd('\n'))
+            name = ""; summary = ""; result.setLength(0)
+        }
+        for (line in text.lines()) {
+            val head = Regex("^([✓✗…]) (\\S+)(?: (.*))?$").find(line)
+            when {
+                head != null -> {
+                    flush()
+                    running = head.groupValues[1] == "…"
+                    ok = head.groupValues[1] != "✗"
+                    name = head.groupValues[2]
+                    summary = head.groupValues[3]
+                }
+                line.startsWith("  ") && name.isNotEmpty() ->
+                    result.append(line.drop(2)).append('\n')
+                line.isNotBlank() -> {
+                    if (name.isEmpty()) { name = "tool"; summary = line }
+                    else result.append(line).append('\n')
+                }
+            }
+        }
+        flush()
+        return calls
+    }
+
     /** Streams one chat run. Callbacks run on the calling thread.
      *  requestId comes from the caller so Stop works from the first second. */
     fun chat(c: Context, store: Store, history: List<ChatMessage>, requestId: String,

@@ -17,6 +17,7 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -42,6 +43,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -521,29 +523,28 @@ object ChatRunState {
     var backgroundSessionId by mutableStateOf<String?>(null)
 }
 
-/** Persisted tool-call record: which tools really ran in a turn. */
+/** One tool call as a collapsible row, closed by default (Arif,
+ *  2026-12-23, Base44 reference): the header shows status, name, and
+ *  a one-line summary; tapping opens Command/Argumen and Output
+ *  boxes with copy buttons. Applies live and to saved sessions. */
 @Composable
-fun ToolCallsCard(text: String) {
-    Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-            .background(CardWhite).padding(horizontal = 14.dp, vertical = 10.dp)) {
-        Text("⚙ Tool calls", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-            color = Accent)
-        Spacer(Modifier.height(4.dp))
-        SelectionContainer {
-            Text(text, fontSize = 12.sp, lineHeight = 17.sp,
-                fontFamily = FontFamily.Monospace, color = Ink)
-        }
+fun CollapsibleToolCallCard(call: Runtime.ToolCall) {
+    var expanded by remember(call.id) { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    fun copy(label: String, value: String) {
+        (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            .setPrimaryClip(ClipData.newPlainText(label, value))
     }
-}
-
-/** One live tool call while the agent works: name, arguments, status. */
-@Composable
-fun LiveToolCallCard(call: Runtime.ToolCall) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-            .background(CardWhite).padding(horizontal = 14.dp, vertical = 10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+            .background(CardWhite).padding(horizontal = 14.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clickable { expanded = !expanded }
+                .semantics {
+                    contentDescription = (if (expanded) "Tutup" else "Buka") +
+                        " detail tool ${call.name}"
+                }) {
             if (call.running) {
                 CircularProgressIndicator(Modifier.size(14.dp), color = Accent,
                     strokeWidth = 2.dp)
@@ -556,25 +557,75 @@ fun LiveToolCallCard(call: Runtime.ToolCall) {
             Spacer(Modifier.width(8.dp))
             Text("⚙ ${call.name}", fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold)
+            if (call.summary.isNotBlank()) {
+                Spacer(Modifier.width(8.dp))
+                Text(call.summary, fontSize = 12.sp, color = Dim,
+                    fontFamily = FontFamily.Monospace, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f))
+            } else Spacer(Modifier.weight(1f))
             if (!call.running && call.durationMs > 0) {
                 Spacer(Modifier.width(8.dp))
                 Text("${call.durationMs} ms", fontSize = 11.sp, color = Dim)
             }
+            Spacer(Modifier.width(6.dp))
+            Text(if (expanded) "▾" else "▸", fontSize = 14.sp, color = Dim)
         }
-        if (call.summary.isNotBlank()) {
-            Spacer(Modifier.height(4.dp))
-            SelectionContainer {
-                Text(call.summary, fontSize = 12.sp, lineHeight = 17.sp,
-                    fontFamily = FontFamily.Monospace, color = Ink)
+        AnimatedVisibility(expanded) {
+            Column(Modifier.padding(bottom = 10.dp)) {
+                if (call.summary.isNotBlank()) {
+                    ToolDetailBox(
+                        if (call.name == "terminal") "Command" else "Argumen",
+                        call.summary) { copy("command", call.summary) }
+                }
+                when {
+                    call.result.isNotBlank() -> {
+                        Spacer(Modifier.height(8.dp))
+                        ToolDetailBox("Output", call.result) {
+                            copy("output", call.result)
+                        }
+                    }
+                    call.running -> {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Berjalan…", fontSize = 12.sp, color = Dim)
+                    }
+                }
             }
-        }
-        if (call.result.isNotBlank()) {
-            Spacer(Modifier.height(4.dp))
-            Text(call.result, fontSize = 12.sp, lineHeight = 17.sp,
-                color = Dim, maxLines = 6)
         }
     }
 }
+
+@Composable
+fun ToolDetailBox(label: String, value: String, onCopy: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 12.sp, color = Dim,
+            modifier = Modifier.weight(1f))
+        TextButton(onClick = onCopy,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+            Text("⧉ Salin", fontSize = 12.sp)
+        }
+    }
+    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+        .background(Bubble).padding(horizontal = 12.dp, vertical = 10.dp)) {
+        SelectionContainer {
+            Text(value, fontSize = 12.sp, lineHeight = 17.sp,
+                fontFamily = FontFamily.Monospace, color = Ink)
+        }
+    }
+}
+
+/** Persisted tool-call record: one collapsible row per call. */
+@Composable
+fun ToolCallsCard(text: String) {
+    val calls = remember(text) { Runtime.parseToolCalls(text) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        calls.forEach { CollapsibleToolCallCard(it) }
+    }
+}
+
+/** One live tool call while the agent works: same collapsible row. */
+@Composable
+fun LiveToolCallCard(call: Runtime.ToolCall) = CollapsibleToolCallCard(call)
 
 @Composable
 fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
