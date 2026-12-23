@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.9"
+VERSION = "0.3.0"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -35,13 +35,26 @@ PORT = 20129
 # is harmless.
 TOKEN = ""
 APPROVAL_PUBKEY = os.environ.get("SANDALWOOD_APPROVAL_PUBKEY", "")
-WORKSPACE = os.environ.get("SANDALWOOD_WORKSPACE", "/root/workspace")
+WORKSPACE = os.environ.get("FIRE_AGENT_WORKSPACE",
+    os.environ.get("SANDALWOOD_WORKSPACE", "/root/workspace"))
 PHONE = "/root/phone"
+# Fixed agent-facing paths the in-app agent asked for. The Android app
+# writes config.yaml/config.json, release_notes.md, and the version file;
+# the engine writes session records and the response cache. File tools
+# may read these paths but never rewrite them (path_policy below).
+FIRE_HOME = os.environ.get("FIRE_AGENT_HOME", "/root/.fire-agent")
+CONFIG_PATH = os.environ.get("FIRE_AGENT_CONFIG", FIRE_HOME + "/config.yaml")
+SESSION_DIR = os.environ.get("FIRE_AGENT_SESSION_DIR", FIRE_HOME + "/session")
+PLUGINS_DIR = os.environ.get("FIRE_AGENT_PLUGINS_DIR", FIRE_HOME + "/plugins")
+CACHE_PATH = os.environ.get("FIRE_AGENT_CACHE", FIRE_HOME + "/cache.json")
+RELEASE_NOTES_PATH = FIRE_HOME + "/release_notes.md"
+VERSION_FILE = os.environ.get("FIRE_AGENT_VERSION_FILE", "/etc/fire_agent_version")
 STARTED_AT = time.time()
 # Fixed, agent-readable debug log. It lives outside the workspace so the
 # file tools can read it but cannot rewrite it; the Android app shows the
 # same file in Pengaturan > Log agent. Secrets are redacted before write.
-LOG_PATH = os.environ.get("SANDALWOOD_LOG", "/root/.fire-agent/agent.log")
+LOG_PATH = os.environ.get("FIRE_AGENT_LOG",
+    os.environ.get("SANDALWOOD_LOG", "/root/.fire-agent/agent.log"))
 _LOG_LOCK = threading.Lock()
 _SECRET_PATTERNS = [
     (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s'\"]+"), r"\1[disembunyikan]"),
@@ -75,6 +88,207 @@ def log_event(event, detail=""):
                 f.write(line.rstrip() + "\n")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- config
+# config.yaml is a small YAML subset (sections, key: value, dash lists,
+# inline [a, b] lists) parsed with the standard library only. Precedence:
+# FIRE_AGENT_* environment > config.yaml > defaults. Permission allow/deny
+# lists and plugin hash allowlists are deliberately NOT read from this
+# file: the agent shares this Ubuntu, so a file it can reach must never
+# widen its own permissions. Those live in the Android app settings and
+# arrive per chat request; changing them needs the signed approval card.
+DEFAULT_CONFIG = {
+    "mode": "chat",
+    "working_directory": "/root/workspace",
+    "timeouts": {"tool_seconds": 180, "approval_seconds": 600,
+                 "provider_seconds": 120},
+    "agent": {"max_steps": 24},
+    "cache": {"enabled": True, "ttl_seconds": 3600, "max_entries": 100},
+    "plugins": {"enabled": True},
+}
+_CONFIG_LOCK = threading.Lock()
+
+
+def _yaml_scalar(text):
+    value = text.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1].strip()
+        return [_yaml_scalar(v) for v in inner.split(",")] if inner else []
+    low = value.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def parse_simple_yaml(text):
+    """Parse the config subset; unknown shapes are ignored, not fatal."""
+    root = {}
+    section = None
+    list_key = None
+    for raw in str(text or "").splitlines():
+        line = raw.split(" #", 1)[0].rstrip()
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if stripped.startswith("- ") or stripped == "-":
+            if section is not None and list_key:
+                target = root.setdefault(section, {})
+                if not isinstance(target.get(list_key), list):
+                    target[list_key] = []
+                target[list_key].append(_yaml_scalar(stripped[1:].strip()))
+            continue
+        if ":" not in stripped:
+            continue
+        key, _, value = stripped.partition(":")
+        key = key.strip()
+        value = value.strip()
+        if indent == 0:
+            if value == "":
+                section = key
+                root.setdefault(section, {})
+                list_key = None
+            else:
+                root[key] = _yaml_scalar(value)
+                section = None
+                list_key = key if isinstance(root[key], list) else None
+        elif section is not None:
+            target = root.setdefault(section, {})
+            if value == "":
+                target[key] = []
+                list_key = key
+            else:
+                target[key] = _yaml_scalar(value)
+                list_key = key if isinstance(target[key], list) else None
+    return root
+
+
+def _deep_merge(base, overlay):
+    out = dict(base)
+    for key, value in (overlay or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _clamp_int(value, default, low, high):
+    try:
+        return max(low, min(high, int(value)))
+    except Exception:
+        return default
+
+
+def _under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _valid_workdir(path):
+    resolved = os.path.realpath(str(path or "/root/workspace"))
+    if _under(resolved, "/root/workspace") or _under(resolved, PHONE):
+        return resolved
+    return "/root/workspace"
+
+
+def load_config(path=None, environ=None):
+    """Effective config from file + FIRE_AGENT_* environment, clamped."""
+    env = os.environ if environ is None else environ
+    file_values = {}
+    try:
+        with open(path or CONFIG_PATH, encoding="utf-8") as f:
+            file_values = parse_simple_yaml(f.read())
+    except Exception:
+        file_values = {}
+    # Never let the file widen permissions or plugin trust (see above).
+    file_values.pop("permissions", None)
+    if isinstance(file_values.get("plugins"), dict):
+        file_values["plugins"].pop("allow_hashes", None)
+    config = _deep_merge(DEFAULT_CONFIG, file_values)
+    # Flat aliases the generated config.yaml also carries for readability.
+    for flat, section, key in (
+            ("tool_timeout_seconds", "timeouts", "tool_seconds"),
+            ("approval_timeout_seconds", "timeouts", "approval_seconds"),
+            ("provider_timeout_seconds", "timeouts", "provider_seconds"),
+            ("max_steps", "agent", "max_steps"),
+            ("cache_enabled", "cache", "enabled"),
+            ("cache_ttl_seconds", "cache", "ttl_seconds")):
+        if flat in file_values:
+            config[section][key] = file_values[flat]
+    env_map = {
+        "FIRE_AGENT_MODE": ("mode", None),
+        "FIRE_AGENT_WORKSPACE": ("working_directory", None),
+        "FIRE_AGENT_WORKING_DIRECTORY": ("working_directory", None),
+        "FIRE_AGENT_TOOL_TIMEOUT": ("timeouts", "tool_seconds"),
+        "FIRE_AGENT_APPROVAL_TIMEOUT": ("timeouts", "approval_seconds"),
+        "FIRE_AGENT_PROVIDER_TIMEOUT": ("timeouts", "provider_seconds"),
+        "FIRE_AGENT_MAX_STEPS": ("agent", "max_steps"),
+        "FIRE_AGENT_CACHE_ENABLED": ("cache", "enabled"),
+        "FIRE_AGENT_CACHE_TTL": ("cache", "ttl_seconds"),
+    }
+    for name, (section, key) in env_map.items():
+        if name in env and str(env[name]).strip() != "":
+            value = _yaml_scalar(str(env[name]))
+            if key is None:
+                config[section] = value
+            else:
+                config[section][key] = value
+    config["mode"] = config.get("mode") if config.get("mode") in (
+        "chat", "background") else "chat"
+    config["working_directory"] = _valid_workdir(
+        config.get("working_directory"))
+    config["timeouts"]["tool_seconds"] = _clamp_int(
+        config["timeouts"].get("tool_seconds"), 180, 10, 3600)
+    config["timeouts"]["approval_seconds"] = _clamp_int(
+        config["timeouts"].get("approval_seconds"), 600, 30, 3600)
+    config["timeouts"]["provider_seconds"] = _clamp_int(
+        config["timeouts"].get("provider_seconds"), 120, 10, 600)
+    config["agent"]["max_steps"] = _clamp_int(
+        config["agent"].get("max_steps"), 24, 1, 100)
+    config["cache"]["enabled"] = bool(config["cache"].get("enabled", True))
+    config["cache"]["ttl_seconds"] = _clamp_int(
+        config["cache"].get("ttl_seconds"), 3600, 0, 86400)
+    config["cache"]["max_entries"] = _clamp_int(
+        config["cache"].get("max_entries"), 100, 0, 500)
+    config["plugins"]["enabled"] = bool(
+        config["plugins"].get("enabled", True))
+    return config
+
+
+CONFIG = load_config()
+
+
+def reload_config(source="manual"):
+    """Reload config.yaml without restarting (SIGUSR1 lands here)."""
+    global CONFIG
+    with _CONFIG_LOCK:
+        CONFIG = load_config()
+        current = CONFIG
+    log_event("config", "dimuat ulang (%s): mode=%s timeout tool=%ss "
+              "approval=%ss provider=%ss cache=%s" % (
+                  source, current["mode"],
+                  current["timeouts"]["tool_seconds"],
+                  current["timeouts"]["approval_seconds"],
+                  current["timeouts"]["provider_seconds"],
+                  current["cache"]["enabled"]))
+    return current
+
+
+def _sigusr1(_signum, _frame):
+    reload_config("SIGUSR1")
+
 
 
 def _b64url_decode(text):
@@ -208,15 +422,23 @@ def _under(path, root):
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
-def path_policy(path, write):
+AGENT_READABLE = (LOG_PATH, CONFIG_PATH, FIRE_HOME + "/config.json",
+                  RELEASE_NOTES_PATH, VERSION_FILE)
+
+
+def path_policy(path, write, workspace=None):
     """Returns 'allow', 'approval', or 'deny' for a file tool path."""
     resolved = _resolved(path)
-    if not write and resolved == _resolved(LOG_PATH):
+    if not write and (resolved in [_resolved(p) for p in AGENT_READABLE]
+                      or _under(resolved, _resolved(SESSION_DIR))
+                      or _under(resolved, _resolved(PLUGINS_DIR))):
         return "allow"
     if resolved in PROTECTED_FILES or any(
             _under(resolved, p) for p in PROTECTED_PREFIXES):
         return "deny"
-    if _under(resolved, _resolved(WORKSPACE)) or _under(resolved, PHONE):
+    if _under(resolved, _resolved(workspace or WORKSPACE)) \
+            or _under(resolved, _resolved(WORKSPACE)) \
+            or _under(resolved, PHONE):
         return "allow"
     if not write and _under(resolved, "/root"):
         return "allow"
@@ -229,7 +451,9 @@ class GatewayError(Exception):
         self.status = status
 
 
-def http_json(url, key, payload=None, timeout=120):
+def http_json(url, key, payload=None, timeout=None):
+    if timeout is None:
+        timeout = CONFIG["timeouts"]["provider_seconds"]
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
     req.add_header("Content-Type", "application/json")
@@ -256,6 +480,244 @@ def list_models(provider, key):
     return sorted({m.get("id", "") for m in data.get("data", []) if m.get("id")})
 
 
+# ------------------------------------------------------- app settings
+# The agent may read every app setting and change the writable ones, but
+# secrets are never part of it: API keys stay encrypted in Android
+# Keystore, the bridge token stays on stdin, and the approval private key
+# never enters Ubuntu. A change needs the same signed approval card as a
+# dangerous command; the Android app then applies and validates it.
+SETTING_KEYS = (
+    "provider", "model", "fallbackProvider", "fallbackModel",
+    "backgroundMode", "workingDirectory",
+    "toolTimeoutSeconds", "approvalTimeoutSeconds",
+    "providerTimeoutSeconds", "maxSteps",
+    "cacheEnabled", "cacheTtlSeconds",
+    "allowCommands", "denyCommands", "pluginAllowHashes",
+)
+SECRET_SETTING_WORDS = ("apikey", "api_key", "token", "password",
+                        "secret", "keystore", "bridge")
+
+
+def sanitize_settings(value):
+    """Drop anything secret-shaped from a settings snapshot, recursively.
+    hasKey booleans survive: knowing a key exists is not the key."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            low = str(key).lower().replace("-", "_")
+            if low != "haskey" and any(w in low for w in SECRET_SETTING_WORDS):
+                continue
+            if low == "key":
+                continue
+            out[key] = sanitize_settings(item)
+        return out
+    if isinstance(value, list):
+        return [sanitize_settings(v) for v in value]
+    return value
+
+
+def command_permission(command, settings):
+    """Granular command permission from app settings (authoritative).
+
+    Returns 'deny' (blocked outright), 'allow' (user allowlisted it, so
+    no approval card), or 'ask' (normal dangerous-command gate). Deny
+    always wins over allow. Patterns are regexes the user wrote in
+    Pengaturan; invalid ones are ignored, never treated as allow."""
+    settings = settings or {}
+    for pattern in settings.get("denyCommands") or []:
+        try:
+            if re.search(str(pattern), command or ""):
+                return "deny"
+        except re.error:
+            continue
+    for pattern in settings.get("allowCommands") or []:
+        try:
+            if re.search(str(pattern), command or ""):
+                return "allow"
+        except re.error:
+            continue
+    return "ask"
+
+
+# ---------------------------------------------------------------- plugins
+# Plugins are .py/.sh files in /root/.fire-agent/plugins. They are never
+# imported into the engine process (that would hand them the bridge
+# token); each runs as a subprocess with JSON on stdin/argv and a clean
+# FIRE_AGENT_* environment. Running one needs the approval card unless
+# the user allowlisted its exact SHA-256 in app settings, because the
+# agent could otherwise write a plugin and call it to skip the gate.
+def list_plugins():
+    found = []
+    try:
+        names = sorted(os.listdir(PLUGINS_DIR))
+    except Exception:
+        return found
+    for name in names:
+        if not (name.endswith(".py") or name.endswith(".sh")):
+            continue
+        path = os.path.join(PLUGINS_DIR, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        stem = re.sub(r"[^A-Za-z0-9_]+", "_", name.rsplit(".", 1)[0]).strip("_")
+        if not stem:
+            continue
+        try:
+            with open(path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            description = ""
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    text = line.strip().lstrip("#").strip()
+                    if text and not text.startswith("!"):
+                        description = text[:160]
+                        break
+        except Exception:
+            continue
+        found.append({"name": stem, "file": name, "path": path,
+                      "sha256": digest, "description": description})
+    return found
+
+
+def plugin_tools(config):
+    if not config.get("plugins", {}).get("enabled", True):
+        return []
+    tools = []
+    for plugin in list_plugins():
+        tools.append({"type": "function", "function": {
+            "name": "plugin_" + plugin["name"],
+            "description": ("Plugin %s (%s). %s Runs as a subprocess; "
+                            "JSON input." % (plugin["name"], plugin["file"],
+                                             plugin["description"])),
+            "parameters": {"type": "object", "properties": {
+                "input": {"type": "string",
+                          "description": "JSON string passed to the plugin"}},
+                "required": []}}})
+    return tools
+
+
+# ------------------------------------------------------------------ cache
+_CACHE_LOCK = threading.Lock()
+
+
+def _cache_key(routes, messages):
+    material = json.dumps({
+        "routes": [{"provider": r.get("provider"), "model": r.get("model")}
+                   for r in routes],
+        "messages": messages}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def cache_lookup(routes, messages, config):
+    cache = config.get("cache", {})
+    if not cache.get("enabled") or cache.get("ttl_seconds", 0) <= 0:
+        return None
+    if any(m.get("role") == "tool" for m in messages):
+        return None
+    key = _cache_key(routes, messages)
+    with _CACHE_LOCK:
+        try:
+            with open(CACHE_PATH, encoding="utf-8") as f:
+                entries = json.load(f)
+        except Exception:
+            return None
+        entry = entries.get(key) if isinstance(entries, dict) else None
+        if not entry:
+            return None
+        if time.time() - float(entry.get("time", 0)) > cache["ttl_seconds"]:
+            return None
+        return entry.get("text") or None
+
+
+def cache_store(routes, messages, text, config):
+    cache = config.get("cache", {})
+    if not cache.get("enabled") or not text or cache.get("max_entries", 0) <= 0:
+        return
+    if any(m.get("role") == "tool" for m in messages):
+        return
+    key = _cache_key(routes, messages)
+    with _CACHE_LOCK:
+        try:
+            with open(CACHE_PATH, encoding="utf-8") as f:
+                entries = json.load(f)
+            if not isinstance(entries, dict):
+                entries = {}
+        except Exception:
+            entries = {}
+        entries[key] = {"time": time.time(),
+                        "text": redact_log(text)[:20000]}
+        newest = sorted(entries.items(),
+                        key=lambda kv: kv[1].get("time", 0), reverse=True)
+        entries = dict(newest[:cache["max_entries"]])
+        try:
+            os.makedirs(os.path.dirname(CACHE_PATH) or ".", exist_ok=True)
+            tmp = CACHE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(entries, f, ensure_ascii=False)
+            os.replace(tmp, CACHE_PATH)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- session
+def _safe_session_id(session_id):
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(session_id or ""))[:80]
+    return clean.strip(".") or "tanpa-id"
+
+
+def _redact_value(value):
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    if isinstance(value, str):
+        return redact_log(value)
+    return value
+
+
+def save_session(run, request, status, final_text=""):
+    """Persist one run under /root/.fire-agent/session/<id>.json so the
+    agent can verify and resume it; the app drawer remains the UI copy.
+    Routes are stored without keys, events are redacted."""
+    try:
+        os.makedirs(SESSION_DIR, exist_ok=True)
+        session_id = _safe_session_id(run.session_id or request.get("sessionId"))
+        record = {
+            "id": session_id,
+            "requestId": run.request_id or request.get("requestId", ""),
+            "status": status,
+            "mode": run.config.get("mode", "chat"),
+            "updatedAt": int(time.time()),
+            "routes": [{"provider": r.get("provider"), "model": r.get("model")}
+                       for r in request.get("routes") or []],
+            "messages": _redact_value(sanitize_settings(
+                request.get("messages") or [])),
+            "finalText": redact_log(final_text or "")[:20000],
+            "events": [redact_log(e)[:500] for e in run.events[-50:]],
+        }
+        path = os.path.join(SESSION_DIR, session_id + ".json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        with open(os.path.join(SESSION_DIR, "current.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"sessionId": session_id, "status": status,
+                       "updatedAt": record["updatedAt"]}, f)
+        return path
+    except Exception:
+        return ""
+
+
+def load_session(session_id):
+    path = os.path.join(SESSION_DIR, _safe_session_id(session_id) + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+
 TOOLS = [
     {"type": "function", "function": {
         "name": "terminal",
@@ -273,15 +735,42 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "app_settings",
+        "description": ("Read all Fire Agent app settings (provider, model, "
+                        "fallback, mode, working directory, timeouts, cache, "
+                        "command permissions, paths, which providers have a "
+                        "key) or change one writable setting. API keys, "
+                        "tokens, and passwords are never readable or "
+                        "writable here; the user enters keys in Pengaturan. "
+                        "A change shows the user an approval card first."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["get", "set", "list_keys"]},
+            "key": {"type": "string"},
+            "value": {"description": "New value for action=set"}},
+            "required": ["action"]}}},
 ]
+
+
+def build_tools(config):
+    return TOOLS + plugin_tools(config)
 
 
 class Run:
     """One chat run: stop flag plus approval waits, keyed by request id."""
 
-    def __init__(self, approval_timeout=600):
+    def __init__(self, approval_timeout=None, config=None, settings=None,
+                 session_id="", request_id=""):
         self.stopped = threading.Event()
-        self.approval_timeout = approval_timeout
+        self.config = config or CONFIG
+        self.approval_timeout = approval_timeout if approval_timeout is not None \
+            else self.config["timeouts"]["approval_seconds"]
+        self.settings = settings or {}
+        self.session_id = session_id
+        self.request_id = request_id
+        self.workspace = self.config.get("working_directory", WORKSPACE)
+        self.events = []
+        self.used_tools = False
         self.approvals = {}  # approval id -> [Event, decision]
         self.process = None  # tool subprocess currently running, if any
 
@@ -326,9 +815,10 @@ class Run:
 
 
 RUNS = {}
+BACKGROUND = {}
 
 
-def stream_completion(route, messages, emit):
+def stream_completion(route, messages, emit, tools=None):
     """One provider call, streaming. Returns (text, tool_calls)."""
     provider, model, key = route["provider"], route["model"], route.get("key", "")
     info = PROVIDERS.get(provider)
@@ -336,7 +826,8 @@ def stream_completion(route, messages, emit):
         raise GatewayError(
             "Antigravity memakai login akun Google lewat Terminal (agy); "
             "gateway belum bisa memakai tokennya. Pilih Groq, OpenRouter, atau OpenCode.")
-    payload = {"model": model, "messages": messages, "tools": TOOLS, "stream": True}
+    payload = {"model": model, "messages": messages,
+               "tools": tools if tools is not None else TOOLS, "stream": True}
     text_parts = []
     tool_calls = {}
     with http_json(info["base"] + "/chat/completions", key, payload) as r:
@@ -373,7 +864,8 @@ def stream_completion(route, messages, emit):
     return "".join(text_parts), calls
 
 
-def gateway_chat(routes, messages, emit, transport=stream_completion):
+def gateway_chat(routes, messages, emit, transport=stream_completion,
+                 tools=None):
     """Try routes in order; fall back on rate limit / server / network errors.
 
     Fallback only before the first delta: once partial text has reached
@@ -389,7 +881,7 @@ def gateway_chat(routes, messages, emit, transport=stream_completion):
             emit(event)
 
         try:
-            return transport(route, messages, tracking_emit)
+            return transport(route, messages, tracking_emit, tools) if tools is not None else transport(route, messages, tracking_emit)
         except GatewayError as e:
             last = e
             retryable = e.status in (0, 408, 429) or e.status >= 500
@@ -429,45 +921,151 @@ def ask_approval(run, emit, description):
     return "Pengguna menolak. Jangan jalankan; jelaskan pilihan lain."
 
 
+def run_subprocess(argv, run, input_text=None, env_extra=None):
+    """Run one tool subprocess in the run workspace with the configured
+    timeout; Stop kills the whole process group."""
+    proc = None
+    timeout = run.config["timeouts"]["tool_seconds"]
+    try:
+        os.makedirs(run.workspace, exist_ok=True)
+        env = dict(os.environ)
+        env.update({
+            "FIRE_AGENT_MODE": run.config.get("mode", "chat"),
+            "FIRE_AGENT_WORKSPACE": run.workspace,
+            "FIRE_AGENT_CONFIG": CONFIG_PATH,
+            "FIRE_AGENT_SESSION_DIR": SESSION_DIR,
+            "FIRE_AGENT_PLUGINS_DIR": PLUGINS_DIR,
+            "FIRE_AGENT_LOG": LOG_PATH,
+            "FIRE_AGENT_VERSION": VERSION,
+        })
+        # Nothing secret rides into tool/plugin processes.
+        for name in list(env):
+            if any(w in name.upper() for w in
+                   ("TOKEN", "API_KEY", "PASSWORD", "SECRET")):
+                env.pop(name, None)
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.Popen(
+            argv, cwd=run.workspace, env=env,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, start_new_session=True)
+        run.process = proc
+        try:
+            out, _ = proc.communicate(input=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                proc.kill()
+            proc.communicate()
+            return "Perintah melewati batas %d detik dan dihentikan." % timeout
+        if run.stopped.is_set():
+            return "Dihentikan pengguna."
+        return ((out or "").strip()
+                or f"(selesai, kode keluar {proc.returncode})")[-8000:]
+    except Exception as e:
+        return f"Gagal menjalankan: {e}"
+    finally:
+        if run.process is proc:
+            run.process = None
+
+
+def run_app_settings(args, run, emit):
+    action = str(args.get("action", "get")).lower()
+    if action == "list_keys":
+        return json.dumps({"writableKeys": list(SETTING_KEYS),
+                           "note": "API key/token/password tidak bisa dibaca "
+                                   "atau diubah dari sini."},
+                          ensure_ascii=False)
+    if action == "get":
+        snapshot = sanitize_settings(run.settings or {})
+        snapshot["effectiveConfig"] = run.config
+        snapshot["paths"] = {
+            "config": CONFIG_PATH, "configJson": FIRE_HOME + "/config.json",
+            "sessionDir": SESSION_DIR, "pluginsDir": PLUGINS_DIR,
+            "log": LOG_PATH, "releaseNotes": RELEASE_NOTES_PATH,
+            "versionFile": VERSION_FILE, "workspace": run.workspace,
+            "phone": PHONE}
+        snapshot["plugins"] = [
+            {"name": p["name"], "file": p["file"], "sha256": p["sha256"]}
+            for p in list_plugins()]
+        snapshot["secrets"] = ("API key tersimpan terenkripsi di Android "
+                               "Keystore; yang terlihat hanya hasKey. Token "
+                               "jembatan dan kunci persetujuan tidak dibuka.")
+        return json.dumps(snapshot, ensure_ascii=False, indent=2)[:12000]
+    if action == "set":
+        key = str(args.get("key", ""))
+        if key not in SETTING_KEYS:
+            return ("Pengaturan %r tidak bisa diubah dari agent. Kunci yang "
+                    "boleh: %s. API key hanya diisi pengguna di Pengaturan."
+                    % (key, ", ".join(SETTING_KEYS)))
+        value = args.get("value")
+        shown = json.dumps(value, ensure_ascii=False)[:300]
+        emit({"type": "tool", "text": "Ubah pengaturan %s = %s" % (key, shown)})
+        refusal = ask_approval(
+            run, emit, "Ubah pengaturan aplikasi: %s = %s" % (key, shown))
+        if refusal:
+            return refusal
+        emit({"type": "settings_change", "key": key, "value": value})
+        log_event("pengaturan", "agent mengubah %s (disetujui pengguna)" % key)
+        return ("Disetujui pengguna dan dikirim ke aplikasi untuk "
+                "diterapkan: %s = %s. Berlaku penuh pada chat berikutnya."
+                % (key, shown))
+    return "Action tidak dikenal: " + action
+
+
+def run_plugin(stem, args, run, emit):
+    plugin = next((p for p in list_plugins() if p["name"] == stem), None)
+    if plugin is None:
+        return "Plugin tidak ditemukan: " + stem
+    raw_input = args.get("input", "")
+    if not isinstance(raw_input, str):
+        raw_input = json.dumps(raw_input, ensure_ascii=False)
+    emit({"type": "tool", "text": "Plugin %s (%s)" % (stem, plugin["file"])})
+    allowed = (run.settings or {}).get("pluginAllowHashes") or []
+    if plugin["sha256"] not in allowed:
+        refusal = ask_approval(
+            run, emit,
+            "Jalankan plugin %s (%s, sha256 %s…) dengan input: %s"
+            % (stem, plugin["file"], plugin["sha256"][:12],
+               raw_input[:200]))
+        if refusal:
+            return refusal
+    argv = (["python3", plugin["path"], raw_input]
+            if plugin["file"].endswith(".py")
+            else ["/bin/sh", plugin["path"], raw_input])
+    return run_subprocess(argv, run, input_text=raw_input,
+                          env_extra={"FIRE_AGENT_PLUGIN": stem})
+
+
+
 def run_tool(name, args, run, emit):
+    run.used_tools = True
+    run.events.append("%s %s" % (name, args.get("command")
+                                 or args.get("path") or args.get("key") or ""))
     log_event("tool", "%s %s" % (name, args.get("command") or args.get("path") or ""))
+    if name == "app_settings":
+        return run_app_settings(args, run, emit)
+    if name.startswith("plugin_"):
+        return run_plugin(name[len("plugin_"):], args, run, emit)
     if name == "terminal":
         command = args.get("command", "")
         emit({"type": "tool", "text": "$ " + command})
-        if is_dangerous(command):
+        permission = command_permission(command, run.settings)
+        if permission == "deny":
+            log_event("izin", "perintah ditolak daftar larangan: " + command)
+            return ("Perintah ini ada di daftar larangan pengguna "
+                    "(Pengaturan > Agent & konfigurasi) dan tidak dijalankan.")
+        if is_dangerous(command) and permission != "allow":
             refusal = ask_approval(run, emit, command)
             if refusal:
                 return refusal
-        proc = None
-        try:
-            os.makedirs(WORKSPACE, exist_ok=True)
-            proc = subprocess.Popen(
-                ["/bin/sh", "-lc", command], cwd=WORKSPACE,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, start_new_session=True)
-            run.process = proc
-            try:
-                out, _ = proc.communicate(timeout=180)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
-                proc.communicate()
-                return "Perintah melewati batas 180 detik dan dihentikan."
-            if run.stopped.is_set():
-                return "Dihentikan pengguna."
-            return ((out or "").strip()
-                    or f"(selesai, kode keluar {proc.returncode})")[-8000:]
-        except Exception as e:
-            return f"Gagal menjalankan: {e}"
-        finally:
-            if run.process is proc:
-                run.process = None
+        return run_subprocess(["/bin/sh", "-lc", command], run)
     if name == "read_file":
         path = args.get("path", "")
         emit({"type": "tool", "text": "Baca " + path})
-        policy = path_policy(path, write=False)
+        policy = path_policy(path, write=False, workspace=run.workspace)
         if policy == "deny":
             return ("Jalur terlindungi; membaca file ini ditolak. "
                     "Jelaskan ke pengguna bila file ini memang perlu.")
@@ -486,7 +1084,7 @@ def run_tool(name, args, run, emit):
         emit({"type": "tool", "text": "Tulis " + path})
         if len(content) > 1000000:
             return "Isi file melewati batas 1 MB; tulis bertahap atau lewat terminal."
-        policy = path_policy(path, write=True)
+        policy = path_policy(path, write=True, workspace=run.workspace)
         if policy == "deny":
             return ("Jalur terlindungi; menulis file ini ditolak, termasuk "
                     "kode mesin dan file startup shell. Pengguna bisa "
@@ -509,21 +1107,57 @@ def run_tool(name, args, run, emit):
 
 
 def agent_loop(request, run, emit):
+    """One chat/background run. Returns the final answer text."""
+    config = reload_config("chat")
+    run.config = config
+    run.settings = sanitize_settings(request.get("settings") or {})
+    run.session_id = request.get("sessionId") or run.session_id
+    run.request_id = request.get("requestId") or run.request_id
+    run.approval_timeout = config["timeouts"]["approval_seconds"]
+    # Mode from app settings wins for this run; config/env set the default.
+    if run.settings.get("backgroundMode") is True:
+        config = dict(config, mode="background")
+        run.config = config
+    run.workspace = _valid_workdir(
+        run.settings.get("workingDirectory") or config["working_directory"])
     routes = request.get("routes") or []
     if not routes:
         raise GatewayError("Belum ada provider dan model. Atur di Pengaturan dulu.")
-    log_event("chat", "mulai: " + ", ".join(
-        "%s/%s" % (r.get("provider", "?"), r.get("model", "?")) for r in routes))
+    log_event("chat", "mulai mode=%s: %s" % (config["mode"], ", ".join(
+        "%s/%s" % (r.get("provider", "?"), r.get("model", "?")) for r in routes)))
+    history = request.get("messages") or []
+    if not history and run.session_id:
+        saved = load_session(run.session_id)
+        if saved and saved.get("messages"):
+            history = saved["messages"]
+            emit({"type": "note",
+                  "text": "Sesi dipulihkan dari %s/%s.json."
+                          % (SESSION_DIR, _safe_session_id(run.session_id))})
     messages = [{"role": "system", "content": request.get("system", "")}]
-    messages += request.get("messages") or []
-    for _ in range(24):
+    messages += history
+    save_session(run, request, "berjalan")
+    cached = cache_lookup(routes, messages, config)
+    if cached:
+        emit({"type": "note",
+              "text": "Jawaban dari cache lokal (pertanyaan dan model sama)."})
+        emit({"type": "delta", "text": cached})
+        save_session(run, request, "selesai-cache", cached)
+        return cached
+    tools = build_tools(config)
+    final_text = ""
+    for _ in range(config["agent"]["max_steps"]):
         if run.stopped.is_set():
             emit({"type": "note", "text": "Dihentikan pengguna."})
-            return
-        text, calls = gateway_chat(routes, messages, emit)
+            save_session(run, request, "dihentikan", final_text)
+            return final_text
+        text, calls = gateway_chat(routes, messages, emit, tools=tools)
+        final_text = text or final_text
         if not calls:
             log_event("chat", "selesai")
-            return
+            if not run.used_tools:
+                cache_store(routes, messages, text, config)
+            save_session(run, request, "selesai", text)
+            return text
         messages.append({"role": "assistant", "content": text or None,
                          "tool_calls": [{"id": c["id"] or uuid.uuid4().hex,
                                          "type": "function",
@@ -533,7 +1167,8 @@ def agent_loop(request, run, emit):
         for c in calls:
             if run.stopped.is_set():
                 emit({"type": "note", "text": "Dihentikan pengguna."})
-                return
+                save_session(run, request, "dihentikan", final_text)
+                return final_text
             try:
                 args = json.loads(c["arguments"] or "{}")
             except ValueError:
@@ -543,7 +1178,8 @@ def agent_loop(request, run, emit):
                              "tool_call_id": c["id"] or "",
                              "content": result})
     emit({"type": "note", "text": "Batas langkah agent tercapai."})
-
+    save_session(run, request, "batas-langkah", final_text)
+    return final_text
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -576,7 +1212,14 @@ class Handler(BaseHTTPRequestHandler):
                             "uptimeSeconds": int(time.time() - STARTED_AT),
                             "activeRuns": len(RUNS),
                             "logPath": LOG_PATH,
-                            "workspace": WORKSPACE})
+                            "workspace": CONFIG["working_directory"],
+                            "mode": CONFIG["mode"],
+                            "configPath": CONFIG_PATH,
+                            "sessionDir": SESSION_DIR,
+                            "pluginsDir": PLUGINS_DIR,
+                            "plugins": [p["name"] for p in list_plugins()],
+                            "cacheEnabled": CONFIG["cache"]["enabled"],
+                            "timeouts": CONFIG["timeouts"]})
         else:
             self.send_json({"error": "tidak ditemukan"}, 404)
 
@@ -621,9 +1264,60 @@ class Handler(BaseHTTPRequestHandler):
                 run.stop()
             self.send_json({"ok": bool(run)})
             return
+        if self.path == "/reload-config":
+            config = reload_config("api")
+            self.send_json({"ok": True, "mode": config["mode"],
+                            "timeouts": config["timeouts"],
+                            "cacheEnabled": config["cache"]["enabled"]})
+            return
+        if self.path == "/session":
+            saved = load_session(request.get("sessionId", ""))
+            if saved is None:
+                self.send_json({"ok": False, "error": "sesi tidak ditemukan"}, 404)
+            else:
+                self.send_json({"ok": True, "session": saved})
+            return
+        if self.path == "/background":
+            # Dual mode: start the run in a thread and answer at once.
+            # Events land in the session record and the log; dangerous
+            # commands still wait for the signed approval card and time
+            # out safely when nobody answers.
+            request_id = request.get("requestId") or uuid.uuid4().hex
+            request["requestId"] = request_id
+            run = Run(session_id=request.get("sessionId", ""),
+                      request_id=request_id)
+            RUNS[request_id] = run
+            BACKGROUND[request_id] = {"status": "berjalan", "text": ""}
+
+            def work():
+                try:
+                    text = agent_loop(request, run, lambda e: None)
+                    BACKGROUND[request_id] = {
+                        "status": "dihentikan" if run.stopped.is_set()
+                        else "selesai", "text": text or ""}
+                except Exception as e:
+                    BACKGROUND[request_id] = {"status": "gagal",
+                                              "text": str(e)}
+                    save_session(run, request, "gagal", str(e))
+                finally:
+                    RUNS.pop(request_id, None)
+
+            threading.Thread(target=work, daemon=True).start()
+            self.send_json({"ok": True, "requestId": request_id,
+                            "sessionId": request.get("sessionId", "")})
+            return
+        if self.path == "/background/status":
+            state = BACKGROUND.get(request.get("requestId", ""))
+            if state is None:
+                self.send_json({"ok": False, "error": "tugas tidak ditemukan"}, 404)
+            else:
+                self.send_json({"ok": True, **state})
+            return
         if self.path == "/chat":
             request_id = request.get("requestId") or uuid.uuid4().hex
-            run = Run()
+            request["requestId"] = request_id
+            run = Run(session_id=request.get("sessionId", ""),
+                      request_id=request_id)
             RUNS[request_id] = run
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -648,9 +1342,11 @@ class Handler(BaseHTTPRequestHandler):
                 emit({"type": "done"})
             except GatewayError as e:
                 log_event("chat-error", str(e))
+                save_session(run, request, "gagal", str(e))
                 emit({"type": "error", "text": str(e)})
             except Exception as e:
                 log_event("mesin-error", str(e))
+                save_session(run, request, "gagal", str(e))
                 emit({"type": "error", "text": f"Mesin error: {e}"})
             finally:
                 RUNS.pop(request_id, None)
@@ -660,6 +1356,13 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(WORKSPACE, exist_ok=True)
+    for folder in (FIRE_HOME, SESSION_DIR, PLUGINS_DIR):
+        os.makedirs(folder, exist_ok=True)
+    reload_config("start")
+    try:
+        signal.signal(signal.SIGUSR1, _sigusr1)
+    except Exception:
+        pass
     if not sys.stdin.isatty():
         # First stdin line from the Android app is the bridge token.
         # It is consumed here and never stored in the environment, so

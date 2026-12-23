@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.2.9"
+    const val ENGINE_VERSION = "0.3.0"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -143,10 +143,9 @@ object Engine {
             File(dir, "engine.py").outputStream().use { input.copyTo(it) } }
         File(dir, "VERSION").writeText(ENGINE_VERSION + "\n")
         val ws = File(rootfs(c), "root/workspace"); ws.mkdirs()
-        // Agent-readable debug log at a fixed path. The engine writes
-        // it; file tools may read it but not rewrite it.
-        val logDir = File(rootfs(c), "root/.fire-agent"); logDir.mkdirs()
-        File(logDir, "agent.log").takeIf { !it.exists() }?.writeText("")
+        // Agent-facing files: config, session/plugins folders, log,
+        // release notes, version file.
+        syncAgentFiles(c, force = true)
         // Only seed AGENTS.md once: reinstalling the engine must not
         // erase the user's own edits to it (audit 16).
         File(ws, "AGENTS.md").takeIf { !it.exists() }
@@ -154,6 +153,90 @@ object Engine {
         onProgress("Mesin agent terpasang")
         engineReady(c)
     }.getOrElse { onProgress("Mesin gagal dipasang: ${it.message}"); false }
+
+
+    private fun sha256(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
+    /**
+     * Write the agent-facing files inside Ubuntu: config.yaml + config.json
+     * (every non-secret setting), truthful release_notes.md,
+     * /etc/fire_agent_version, and the session/plugins folders. A
+     * config.yaml the agent edited by hand is preserved unless force is
+     * set (settings saved in the app, or an approved agent change): the
+     * generated-hash header tells the two apart.
+     */
+    fun syncAgentFiles(c: Context, force: Boolean = false) {
+        if (!installed(c)) return
+        runCatching {
+            val store = Store(c)
+            val home = File(rootfs(c), "root/.fire-agent")
+            File(home, "session").mkdirs()
+            File(home, "plugins").mkdirs()
+            val body = AgentConfigYaml.build(store)
+            val yaml = File(home, "config.yaml")
+            val existing = if (yaml.exists()) yaml.readText() else ""
+            val header = Regex("(?m)^# generated-sha256: ([0-9a-f]{64})\n")
+                .find(existing)
+            val generatedIntact = header != null &&
+                sha256(existing.substring(header.range.last + 1)) ==
+                    header.groupValues[1]
+            if (force || existing.isBlank() || generatedIntact) {
+                yaml.writeText("# generated-sha256: ${sha256(body)}\n" + body)
+            }
+            File(home, "config.json").writeText(
+                store.settingsSnapshot().toString(2) + "\n")
+            File(home, "release_notes.md").writeText(releaseNotes())
+            File(rootfs(c), "etc/fire_agent_version").writeText(
+                "Fire Agent $ENGINE_VERSION\nengine $ENGINE_VERSION\n")
+            File(home, "plugins/README.md").takeIf { !it.exists() }
+                ?.writeText(pluginReadme())
+            File(home, "agent.log").takeIf { !it.exists() }?.writeText("")
+        }
+    }
+
+    private fun releaseNotes(): String = """
+        # Fire Agent - Release Notes
+
+        ## v$ENGINE_VERSION
+
+        - Heartbeat engine tiap 10 detik, restart otomatis bila crash.
+        - Config tetap di /root/.fire-agent/config.yaml dan config.json.
+        - Environment FIRE_AGENT_* di terminal dan proses tool/plugin.
+        - Sesi tersimpan di /root/.fire-agent/session/<id>.json,
+          penunjuk sesi terakhir di session/current.json.
+        - Log di /root/.fire-agent/agent.log (secret disembunyikan).
+        - Reload config tanpa restart: kirim SIGUSR1 ke proses engine,
+          atau simpan pengaturan di aplikasi.
+        - Timeout tool/persetujuan/provider dan batas langkah bisa diatur
+          di Pengaturan > Agent & konfigurasi.
+        - Mode chat dan mode latar belakang (dual mode).
+        - Cache jawaban model lokal untuk pertanyaan dan model yang sama.
+        - Plugin .py/.sh di /root/.fire-agent/plugins, jalan sebagai
+          subprocess sesudah persetujuan pengguna (lihat plugins/README.md).
+        - Tool app_settings: agent membaca semua pengaturan aplikasi dan
+          mengubah yang boleh diubah sesudah kartu persetujuan pengguna.
+          API key, token jembatan, dan kunci persetujuan tidak pernah
+          dibuka ke agent; yang terlihat hanya status hasKey.
+        - Izin perintah granular: daftar larangan (deny) selalu menang,
+          daftar izin (allow) melewati kartu persetujuan hanya untuk
+          perintah yang pengguna tulis sendiri di Pengaturan.
+        - Versi mesin di /etc/fire_agent_version.
+        """.trimIndent() + "\n"
+
+    private fun pluginReadme(): String = """
+        # Plugin Fire Agent
+
+        Taruh file .py atau .sh di folder ini. Plugin muncul sebagai tool
+        plugin_<nama> untuk agent, jalan sebagai subprocess (bukan diimpor
+        ke mesin), menerima JSON lewat stdin dan argv[1], folder kerja
+        workspace, environment FIRE_AGENT_* tanpa secret.
+
+        Menjalankan plugin meminta persetujuan pengguna dulu, kecuali
+        SHA-256 file-nya ada di pluginAllowHashes pada pengaturan aplikasi.
+        Baris komentar pertama file menjadi deskripsi tool.
+        """.trimIndent() + "\n"
 
     fun ensureBasePackages(c: Context, onProgress: (String) -> Unit): Boolean {
         if (basePackagesReady(c)) return true
@@ -203,7 +286,7 @@ object Engine {
         listOf("tmp", "var/tmp", "root", "etc", "root/workspace", "root/.fire-agent",
             "var/lib/dpkg", "var/lib/dpkg/updates", "var/lib/dpkg/info",
             "var/lib/dpkg/triggers", "var/lib/apt/lists/partial",
-            "var/cache/apt/archives/partial", "var/log/apt",
+            "var/cache/apt/archives/partial", "var/log/apt", "root/.fire-agent/session", "root/.fire-agent/plugins",
             "etc/apt/apt.conf.d", "etc/dpkg/dpkg.cfg.d", "usr/local").forEach {
             val d = File(root, it); d.mkdirs()
             d.setReadable(true, false); d.setWritable(true, false); d.setExecutable(true, false)

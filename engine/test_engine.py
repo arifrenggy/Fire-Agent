@@ -285,6 +285,222 @@ class EngineTest(unittest.TestCase):
         finally:
             server.shutdown(); server.server_close()
 
+    def test_config_yaml_env_and_clamps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "config.yaml"
+            path.write_text(
+                "mode: background\n"
+                "working_directory: /root/workspace/proyek\n"
+                "timeouts:\n  tool_seconds: 30\n  approval_seconds: 5\n"
+                "cache:\n  enabled: false\n  ttl_seconds: 60\n"
+                "permissions:\n  allow_commands:\n    - ^rm\n")
+            config = engine.load_config(str(path), {})
+            self.assertEqual(config["mode"], "background")
+            self.assertEqual(config["working_directory"],
+                             "/root/workspace/proyek")
+            self.assertEqual(config["timeouts"]["tool_seconds"], 30)
+            # Below the floor: clamped, never a 5-second approval.
+            self.assertEqual(config["timeouts"]["approval_seconds"], 30)
+            self.assertFalse(config["cache"]["enabled"])
+            # The file must never widen its own permissions.
+            self.assertNotIn("permissions", config)
+            env = engine.load_config(str(path), {
+                "FIRE_AGENT_MODE": "chat",
+                "FIRE_AGENT_TOOL_TIMEOUT": "99999",
+                "FIRE_AGENT_WORKSPACE": "/etc"})
+            self.assertEqual(env["mode"], "chat")
+            self.assertEqual(env["timeouts"]["tool_seconds"], 3600)
+            self.assertEqual(env["working_directory"], "/root/workspace")
+
+    def test_app_settings_get_redacts_and_set_needs_approval(self):
+        run = engine.Run(settings={
+            "provider": "openrouter", "model": "m",
+            "providers": [{"id": "openrouter", "hasKey": True,
+                           "apiKey": "rahasia", "key": "rahasia2"}],
+            "bridgeToken": "rahasia3"})
+        got = engine.run_tool("app_settings", {"action": "get"},
+                              run, lambda e: None)
+        self.assertIn("openrouter", got)
+        self.assertIn("hasKey", got)
+        self.assertNotIn("rahasia", got)
+        # Secrets are refused outright, no approval card can open them.
+        refused = engine.run_tool(
+            "app_settings", {"action": "set", "key": "apiKey", "value": "x"},
+            run, lambda e: None)
+        self.assertIn("tidak bisa diubah", refused)
+        events = []
+
+        def emit(event):
+            events.append(event)
+            if event["type"] == "approval":
+                run.decide(event["id"], True)
+
+        result = engine.run_tool(
+            "app_settings",
+            {"action": "set", "key": "toolTimeoutSeconds", "value": 60},
+            run, emit)
+        self.assertIn("Disetujui", result)
+        change = [e for e in events if e["type"] == "settings_change"]
+        self.assertEqual(change[0]["key"], "toolTimeoutSeconds")
+        self.assertEqual(change[0]["value"], 60)
+        # Rejected change emits nothing for the app to apply.
+        events.clear()
+        run2 = engine.Run()
+
+        def emit2(event):
+            events.append(event)
+            if event["type"] == "approval":
+                run2.decide(event["id"], False)
+
+        result = engine.run_tool(
+            "app_settings",
+            {"action": "set", "key": "backgroundMode", "value": True},
+            run2, emit2)
+        self.assertIn("menolak", result)
+        self.assertFalse(any(e["type"] == "settings_change" for e in events))
+
+    def test_command_permission_deny_wins_allow_skips_card(self):
+        settings = {"denyCommands": [r"^rm\b"],
+                    "allowCommands": [r"^git status$", r"^rm -rf /tmp/aman$"]}
+        self.assertEqual(engine.command_permission("rm -rf /tmp/aman", settings),
+                         "deny")
+        self.assertEqual(engine.command_permission("git status", settings),
+                         "allow")
+        self.assertEqual(engine.command_permission("ls", settings), "ask")
+        self.assertEqual(engine.command_permission(
+            "ls", {"allowCommands": ["[pola-rusak"]}), "ask")
+        run = engine.Run(settings=settings)
+        result = engine.run_tool("terminal", {"command": "rm -rf /tmp/aman"},
+                                 run, lambda e: None)
+        self.assertIn("daftar larangan", result)
+
+    def test_session_save_restore_and_agent_files_readable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = engine.SESSION_DIR
+            engine.SESSION_DIR = folder
+            try:
+                run = engine.Run(session_id="sesi-1", request_id="req-1")
+                request = {"sessionId": "sesi-1", "requestId": "req-1",
+                           "routes": [{"provider": "groq", "model": "m",
+                                       "key": "rahasia"}],
+                           "messages": [{"role": "user", "content": "halo"}]}
+                path = engine.save_session(run, request, "selesai", "jawaban")
+                self.assertTrue(pathlib.Path(path).exists())
+                saved = engine.load_session("sesi-1")
+                self.assertEqual(saved["finalText"], "jawaban")
+                self.assertNotIn("rahasia", json.dumps(saved))
+                current = json.loads(
+                    (pathlib.Path(folder) / "current.json").read_text())
+                self.assertEqual(current["sessionId"], "sesi-1")
+            finally:
+                engine.SESSION_DIR = original
+        for readable in ("/root/.fire-agent/config.yaml",
+                         "/root/.fire-agent/config.json",
+                         "/root/.fire-agent/release_notes.md",
+                         "/root/.fire-agent/session/sesi-1.json",
+                         "/root/.fire-agent/plugins/x.py",
+                         "/etc/fire_agent_version"):
+            self.assertEqual(engine.path_policy(readable, False), "allow",
+                             readable)
+            self.assertEqual(engine.path_policy(readable, True), "deny",
+                             readable)
+
+    def test_cache_hit_and_tool_answers_not_cached(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = engine.CACHE_PATH
+            engine.CACHE_PATH = str(pathlib.Path(folder) / "cache.json")
+            try:
+                config = engine.load_config("/tidak-ada.yaml", {})
+                routes = [{"provider": "groq", "model": "m", "key": "rahasia"}]
+                messages = [{"role": "user", "content": "halo"}]
+                self.assertIsNone(engine.cache_lookup(routes, messages, config))
+                engine.cache_store(routes, messages, "jawaban", config)
+                self.assertEqual(
+                    engine.cache_lookup(routes, messages, config), "jawaban")
+                self.assertNotIn(
+                    "rahasia", pathlib.Path(engine.CACHE_PATH).read_text())
+                tool_messages = messages + [{"role": "tool", "content": "x"}]
+                engine.cache_store(routes, tool_messages, "lain", config)
+                self.assertIsNone(
+                    engine.cache_lookup(routes, tool_messages, config))
+            finally:
+                engine.CACHE_PATH = original
+
+    def test_plugin_discovery_approval_and_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original_plugins = engine.PLUGINS_DIR
+            original_workspace = engine.WORKSPACE
+            engine.PLUGINS_DIR = folder
+            engine.WORKSPACE = folder
+            try:
+                plugin = pathlib.Path(folder) / "halo.py"
+                plugin.write_text(
+                    "# Sapa pengguna\nimport json, sys\n"
+                    "data = json.loads(sys.argv[1] or '{}')\n"
+                    "print('halo ' + data.get('nama', 'dunia'))\n")
+                found = engine.list_plugins()
+                self.assertEqual(found[0]["name"], "halo")
+                self.assertEqual(found[0]["description"], "Sapa pengguna")
+                config = engine.load_config("/tidak-ada.yaml", {})
+                names = [t["function"]["name"]
+                         for t in engine.build_tools(config)]
+                self.assertIn("plugin_halo", names)
+                self.assertIn("app_settings", names)
+                # Without approval the plugin does not run.
+                run = engine.Run()
+                run.workspace = folder
+                events = []
+
+                def emit(event):
+                    events.append(event)
+                    if event["type"] == "approval":
+                        run.decide(event["id"], False)
+
+                result = engine.run_tool(
+                    "plugin_halo", {"input": '{"nama": "Arif"}'}, run, emit)
+                self.assertIn("menolak", result)
+                # Allowlisted by exact hash: runs, JSON in, text out.
+                run2 = engine.Run(settings={
+                    "pluginAllowHashes": [found[0]["sha256"]]})
+                run2.workspace = folder
+                result = engine.run_tool(
+                    "plugin_halo", {"input": '{"nama": "Arif"}'}, run2,
+                    lambda e: None)
+                self.assertIn("halo Arif", result)
+            finally:
+                engine.PLUGINS_DIR = original_plugins
+                engine.WORKSPACE = original_workspace
+
+    def test_background_endpoint_runs_and_reports(self):
+        engine.TOKEN = "token-uji"
+        original = engine.agent_loop
+        engine.agent_loop = lambda request, run, emit: "selesai latar"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(path, body):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=5)
+                conn.request("POST", path, body=json.dumps(body),
+                             headers={"Content-Type": "application/json",
+                                      "X-Sandalwood-Token": "token-uji"})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+
+            status, started = post("/background", {"sessionId": "s1"})
+            self.assertEqual(status, 200)
+            for _ in range(50):
+                _, state = post("/background/status",
+                                {"requestId": started["requestId"]})
+                if state.get("status") == "selesai":
+                    break
+                threading.Event().wait(0.1)
+            self.assertEqual(state["text"], "selesai latar")
+        finally:
+            server.shutdown(); server.server_close()
+            engine.agent_loop = original
+
 
 if __name__ == "__main__":
     unittest.main()

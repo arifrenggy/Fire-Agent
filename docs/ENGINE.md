@@ -60,3 +60,41 @@ API keys are stored encrypted with Android Keystore in the app and
 sent to the engine in memory per chat; the engine does not write them to
 disk or logs. The port is localhost only; do not tunnel it to the public
 internet.
+
+## Agent-facing files and settings (0.3.0)
+
+The in-app agent asked for these from inside Ubuntu; they now exist and
+are written by the app (`Engine.syncAgentFiles`), not invented by the
+model:
+
+| Path | What |
+|---|---|
+| `/root/.fire-agent/config.yaml` / `config.json` | Every non-secret setting: mode, working directory, provider/model, fallback, timeouts, step limit, cache, command permissions, paths |
+| `/root/.fire-agent/session/<id>.json` + `current.json` | Saved run record per chat (routes without keys, redacted events), restored when a chat arrives with no history |
+| `/root/.fire-agent/plugins/` | `.py`/`.sh` plugins, run as subprocesses with JSON on stdin/argv, never imported into the engine |
+| `/root/.fire-agent/agent.log` | Redacted debug log, readable by the agent |
+| `/root/.fire-agent/release_notes.md` | Truthful release notes, rewritten by the app |
+| `/etc/fire_agent_version` | Engine version |
+
+`FIRE_AGENT_*` environment variables (mode, workspace, config/session/
+plugins/log paths, timeouts, cache) are set in the Terminal and in tool
+and plugin subprocesses, with secret-shaped variables stripped. Config
+precedence is environment > `config.yaml` > defaults, values clamped;
+saving Pengaturan > Agent & konfigurasi rewrites the file and sends the
+engine SIGUSR1 to reload without a restart. Permission allow/deny lists
+and plugin hash allowlists are never read from the config file — the
+agent shares this Ubuntu, so a file it can reach must not widen its own
+permissions. They live in app settings and arrive per chat request.
+
+The `app_settings` tool reads the full settings snapshot (providers
+carry `hasKey` only) and changes one writable key at a time through the
+signed approval card; the app validates and applies it, then rewrites
+config and reloads the engine. API keys, the bridge token, and the
+approval private key are not readable or writable through it.
+
+Dual mode: chat mode streams in the composer; background mode runs the
+task while the user moves around the app, with a stop control, approval
+card, and a done notification. The engine also exposes `POST
+/background` + `/background/status` and `POST /session` on the
+token-guarded localhost bridge. Answer cache: exact same messages and
+model, no tool use, bounded entries with a TTL, stored without keys.

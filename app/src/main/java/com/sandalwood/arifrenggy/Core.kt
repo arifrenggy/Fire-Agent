@@ -164,6 +164,137 @@ object ApprovalKey {
     }
 }
 
+/**
+ * Settings the in-app agent may read and (with the signed approval card)
+ * change. API keys, the bridge token, and the approval key are never in
+ * this list: the agent sees only whether a provider has a key.
+ */
+object AgentSettings {
+    val writableKeys = listOf(
+        "provider", "model", "fallbackProvider", "fallbackModel",
+        "backgroundMode", "workingDirectory",
+        "toolTimeoutSeconds", "approvalTimeoutSeconds",
+        "providerTimeoutSeconds", "maxSteps",
+        "cacheEnabled", "cacheTtlSeconds",
+        "allowCommands", "denyCommands", "pluginAllowHashes")
+
+    /** Validate and normalize one agent-requested change. Returns the
+     *  normalized string form, or throws with a user-readable reason. */
+    fun validate(key: String, raw: String): String {
+        val value = raw.trim()
+        fun intIn(range: IntRange): String {
+            val n = value.toIntOrNull()
+                ?: throw IllegalArgumentException("$key harus angka")
+            require(n in range) { "$key harus ${range.first}–${range.last}" }
+            return n.toString()
+        }
+        fun bool(): String = when (value.lowercase()) {
+            "true", "1", "ya" -> "true"
+            "false", "0", "tidak" -> "false"
+            else -> throw IllegalArgumentException("$key harus true/false")
+        }
+        fun model(allowBlank: Boolean): String {
+            if (value.isBlank()) {
+                require(allowBlank) { "$key tidak boleh kosong" }
+                return ""
+            }
+            require(value.length <= 160 &&
+                value.all { it.isLetterOrDigit() || it in "._:/-" }) {
+                "$key mengandung karakter tidak valid" }
+            return value
+        }
+        fun lines(): String {
+            val items = value.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            require(items.size <= 20) { "$key maksimal 20 baris" }
+            items.forEach {
+                require(it.length <= 200) { "Baris $key terlalu panjang" }
+                runCatching { Regex(it) }.getOrElse {
+                    throw IllegalArgumentException("Pola $key tidak valid: $it") }
+            }
+            return items.joinToString("\n")
+        }
+        return when (key) {
+            "provider" -> value.also {
+                require(Provider.entries.any { p -> p.id == it }) {
+                    "Provider tidak dikenal: $it" } }
+            "fallbackProvider" -> value.also {
+                require(it.isBlank() || Provider.entries.any { p -> p.id == it }) {
+                    "Provider cadangan tidak dikenal: $it" } }
+            "model" -> model(false)
+            "fallbackModel" -> model(true)
+            "backgroundMode", "cacheEnabled" -> bool()
+            "workingDirectory" -> value.also {
+                require((it == "/root/workspace" ||
+                    it.startsWith("/root/workspace/") ||
+                    it == "/root/phone" || it.startsWith("/root/phone/")) &&
+                    !it.contains("..") && it.length <= 200) {
+                    "Folder kerja harus di /root/workspace atau /root/phone" } }
+            "toolTimeoutSeconds" -> intIn(10..3600)
+            "approvalTimeoutSeconds" -> intIn(30..3600)
+            "providerTimeoutSeconds" -> intIn(10..600)
+            "maxSteps" -> intIn(1..100)
+            "cacheTtlSeconds" -> intIn(0..86400)
+            "allowCommands", "denyCommands" -> lines()
+            "pluginAllowHashes" -> value.lines().map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }.also { items ->
+                    require(items.size <= 20 &&
+                        items.all { it.matches(Regex("[0-9a-f]{64}")) }) {
+                        "pluginAllowHashes harus SHA-256 hex per baris" }
+                }.joinToString("\n")
+            else -> throw IllegalArgumentException(
+                "Pengaturan $key tidak bisa diubah agent. API key hanya " +
+                    "diisi pengguna di Pengaturan.")
+        }
+    }
+}
+
+/** Generated config.yaml body (without the generated-hash header). It
+ *  carries every non-secret setting so the agent can read its real
+ *  configuration from /root/.fire-agent/config.yaml. */
+object AgentConfigYaml {
+    private fun quoted(value: String): String =
+        "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    private fun listBlock(name: String, lines: String): String {
+        val items = lines.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (items.isEmpty()) return "  $name: []\n"
+        return "  $name:\n" + items.joinToString("") { "    - ${quoted(it)}\n" }
+    }
+    fun build(store: Store): String = buildString {
+        append("# Fire Agent config. Dibuat aplikasi dari Pengaturan.\n")
+        append("# Agent mengubah pengaturan lewat tool app_settings\n")
+        append("# (kartu persetujuan pengguna), bukan menulis file ini.\n")
+        append("# API key/token/password tidak pernah ada di file ini.\n")
+        append("version: ${quoted(Engine.ENGINE_VERSION)}\n")
+        append("mode: ${if (store.backgroundMode) "background" else "chat"}\n")
+        append("working_directory: ${quoted(store.workingDirectory)}\n")
+        append("provider: ${quoted(store.provider)}\n")
+        append("model: ${quoted(store.model)}\n")
+        append("fallback_provider: ${quoted(store.fallbackProvider)}\n")
+        append("fallback_model: ${quoted(store.fallbackModel)}\n")
+        append("timeouts:\n")
+        append("  tool_seconds: ${store.toolTimeoutSeconds}\n")
+        append("  approval_seconds: ${store.approvalTimeoutSeconds}\n")
+        append("  provider_seconds: ${store.providerTimeoutSeconds}\n")
+        append("agent:\n  max_steps: ${store.maxSteps}\n")
+        append("cache:\n")
+        append("  enabled: ${store.cacheEnabled}\n")
+        append("  ttl_seconds: ${store.cacheTtlSeconds}\n")
+        append("  max_entries: 100\n")
+        append("plugins:\n  enabled: true\n")
+        append("permissions:\n")
+        append(listBlock("allow_commands", store.allowCommands))
+        append(listBlock("deny_commands", store.denyCommands))
+        append("paths:\n")
+        append("  workspace: \"/root/workspace\"\n")
+        append("  phone: \"/root/phone\"\n")
+        append("  config: \"/root/.fire-agent/config.yaml\"\n")
+        append("  session_dir: \"/root/.fire-agent/session\"\n")
+        append("  plugins_dir: \"/root/.fire-agent/plugins\"\n")
+        append("  log: \"/root/.fire-agent/agent.log\"\n")
+    }
+}
+
+
 class Store(c: Context) {
     private val prefs = c.getSharedPreferences("sandalwood", Context.MODE_PRIVATE)
 
@@ -179,6 +310,42 @@ class Store(c: Context) {
     var fallbackModel: String
         get() = prefs.getString("fallbackModel", "") ?: ""
         set(v) = prefs.edit().putString("fallbackModel", v).apply()
+    var backgroundMode: Boolean
+        get() = prefs.getBoolean("backgroundMode", false)
+        set(v) = prefs.edit().putBoolean("backgroundMode", v).apply()
+    var workingDirectory: String
+        get() = prefs.getString("workingDirectory", "/root/workspace")
+            ?: "/root/workspace"
+        set(v) = prefs.edit().putString("workingDirectory", v).apply()
+    var toolTimeoutSeconds: Int
+        get() = prefs.getInt("toolTimeoutSeconds", 180)
+        set(v) = prefs.edit().putInt("toolTimeoutSeconds", v).apply()
+    var approvalTimeoutSeconds: Int
+        get() = prefs.getInt("approvalTimeoutSeconds", 600)
+        set(v) = prefs.edit().putInt("approvalTimeoutSeconds", v).apply()
+    var providerTimeoutSeconds: Int
+        get() = prefs.getInt("providerTimeoutSeconds", 120)
+        set(v) = prefs.edit().putInt("providerTimeoutSeconds", v).apply()
+    var maxSteps: Int
+        get() = prefs.getInt("maxSteps", 24)
+        set(v) = prefs.edit().putInt("maxSteps", v).apply()
+    var cacheEnabled: Boolean
+        get() = prefs.getBoolean("cacheEnabled", true)
+        set(v) = prefs.edit().putBoolean("cacheEnabled", v).apply()
+    var cacheTtlSeconds: Int
+        get() = prefs.getInt("cacheTtlSeconds", 3600)
+        set(v) = prefs.edit().putInt("cacheTtlSeconds", v).apply()
+    /** One regex per line. Deny always wins; allow skips the approval
+     *  card only for commands the user listed here. */
+    var allowCommands: String
+        get() = prefs.getString("allowCommands", "") ?: ""
+        set(v) = prefs.edit().putString("allowCommands", v).apply()
+    var denyCommands: String
+        get() = prefs.getString("denyCommands", "") ?: ""
+        set(v) = prefs.edit().putString("denyCommands", v).apply()
+    var pluginAllowHashes: String
+        get() = prefs.getString("pluginAllowHashes", "") ?: ""
+        set(v) = prefs.edit().putString("pluginAllowHashes", v).apply()
 
     /** One-time migration marker: versions up to 0.2.7 installed a
      *  separate 9Router process. It is removed once, on first start
@@ -226,6 +393,70 @@ class Store(c: Context) {
             prefs.edit().putString("bridgeTokenV2", token).remove("bridgeToken").apply()
             return token
         }
+
+    private fun linesJson(text: String): JSONArray =
+        JSONArray(text.lines().map { it.trim() }.filter { it.isNotEmpty() })
+
+    /** Every app setting the agent may see. Secrets are absent by
+     *  construction: providers carry hasKey only, never the key. */
+    fun settingsSnapshot(): JSONObject {
+        val providers = JSONArray()
+        Provider.entries.forEach { p ->
+            providers.put(JSONObject().put("id", p.id).put("label", p.label)
+                .put("needsKey", p.needsKey).put("hasKey", hasKey(p.id)))
+        }
+        return JSONObject()
+            .put("app", "Fire Agent").put("version", Engine.ENGINE_VERSION)
+            .put("provider", provider).put("model", model)
+            .put("fallbackProvider", fallbackProvider)
+            .put("fallbackModel", fallbackModel)
+            .put("providers", providers)
+            .put("backgroundMode", backgroundMode)
+            .put("mode", if (backgroundMode) "background" else "chat")
+            .put("workingDirectory", workingDirectory)
+            .put("toolTimeoutSeconds", toolTimeoutSeconds)
+            .put("approvalTimeoutSeconds", approvalTimeoutSeconds)
+            .put("providerTimeoutSeconds", providerTimeoutSeconds)
+            .put("maxSteps", maxSteps)
+            .put("cacheEnabled", cacheEnabled)
+            .put("cacheTtlSeconds", cacheTtlSeconds)
+            .put("allowCommands", linesJson(allowCommands))
+            .put("denyCommands", linesJson(denyCommands))
+            .put("pluginAllowHashes", linesJson(pluginAllowHashes))
+            .put("currentSessionId", currentSessionId)
+            .put("writableKeys", JSONArray(AgentSettings.writableKeys))
+    }
+
+    /** Apply one agent-requested setting after the user approved it on
+     *  the signed card. Validated here again: the engine is not trusted
+     *  to have checked. Returns a user-readable result. */
+    fun applyAgentSetting(key: String, value: Any?): String {
+        val raw = when (value) {
+            is JSONArray -> List(value.length()) { value.optString(it) }
+                .joinToString("\n")
+            null, JSONObject.NULL -> ""
+            else -> value.toString()
+        }
+        val normalized = AgentSettings.validate(key, raw)
+        when (key) {
+            "provider" -> { if (provider != normalized) model = ""; provider = normalized }
+            "model" -> model = normalized
+            "fallbackProvider" -> fallbackProvider = normalized
+            "fallbackModel" -> fallbackModel = normalized
+            "backgroundMode" -> backgroundMode = normalized == "true"
+            "workingDirectory" -> workingDirectory = normalized
+            "toolTimeoutSeconds" -> toolTimeoutSeconds = normalized.toInt()
+            "approvalTimeoutSeconds" -> approvalTimeoutSeconds = normalized.toInt()
+            "providerTimeoutSeconds" -> providerTimeoutSeconds = normalized.toInt()
+            "maxSteps" -> maxSteps = normalized.toInt()
+            "cacheEnabled" -> cacheEnabled = normalized == "true"
+            "cacheTtlSeconds" -> cacheTtlSeconds = normalized.toInt()
+            "allowCommands" -> allowCommands = normalized
+            "denyCommands" -> denyCommands = normalized
+            "pluginAllowHashes" -> pluginAllowHashes = normalized
+        }
+        return "Pengaturan diterapkan: $key = $normalized"
+    }
 
     /** Routes sent to the engine per chat; keys live in memory only there. */
     fun routes(): JSONArray {

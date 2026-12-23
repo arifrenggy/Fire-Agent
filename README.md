@@ -44,6 +44,23 @@ done.
   and restarts it automatically after a crash or an app update, with
   backoff if restarting keeps failing. The notification stop button
   stops the monitor too; it never restarts against your instruction.
+- **Agent configuration, sessions, and plugins.** Pengaturan >
+  Agent & konfigurasi holds dual mode (chat / background), working
+  directory, tool/approval/provider timeouts, step limit, local answer
+  cache, granular command permissions (deny list always wins, allow list
+  skips the approval card only for commands you listed), and plugin
+  hash allowlist. The same settings live in Ubuntu at
+  `/root/.fire-agent/config.yaml` (+ `config.json`), sessions in
+  `/root/.fire-agent/session/`, plugins (`.py`/`.sh`, subprocess, JSON
+  in) in `/root/.fire-agent/plugins/`, release notes in
+  `/root/.fire-agent/release_notes.md`, version in
+  `/etc/fire_agent_version`, and `FIRE_AGENT_*` environment variables
+  describe mode, paths, timeouts, and cache in the terminal and tool
+  processes. Saving settings reloads the engine with SIGUSR1, no
+  restart. The agent reads all app settings and changes writable ones
+  through its `app_settings` tool, only after your signed approval
+  card; API keys, the bridge token, and the approval key are never
+  opened to it, only whether a provider has a key.
 - **Workspace explorer and agent log.** Pengaturan > File workspace
   browses `/root/workspace` read-only, with text preview and copy path /
   copy contents; symlinks leaving the workspace are never opened.

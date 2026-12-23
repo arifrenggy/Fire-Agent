@@ -123,6 +123,30 @@ class CoreTest {
         }
     }
 
+    @Test fun agentSettingsValidation() {
+        assertEquals("openrouter",
+            AgentSettings.validate("provider", "openrouter"))
+        assertEquals("true", AgentSettings.validate("backgroundMode", "ya"))
+        assertEquals("60", AgentSettings.validate("toolTimeoutSeconds", "60"))
+        assertEquals("/root/workspace/proyek",
+            AgentSettings.validate("workingDirectory", "/root/workspace/proyek"))
+        assertEquals("^git status$",
+            AgentSettings.validate("allowCommands", "^git status$"))
+        // Secrets and escapes are refused, approval card or not.
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSettings.validate("apiKey", "rahasia") }
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSettings.validate("bridgeToken", "rahasia") }
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSettings.validate("workingDirectory", "/etc") }
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSettings.validate("toolTimeoutSeconds", "99999") }
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSettings.validate("denyCommands", "[pola-rusak") }
+        assertFalse(AgentSettings.writableKeys.any {
+            it.contains("key", true) && it != "pluginAllowHashes" })
+    }
+
     @Test fun logTailAndSizeFormatting() {
         val file = Files.createTempFile("fire-agent", ".log").toFile()
         try {

@@ -240,6 +240,7 @@ object Runtime {
                 onLine("Mesin belum terpasang"); return false
             }
         }
+        Engine.syncAgentFiles(c)
         return runCatching {
             val store = Store(c)
             // Only the public approval key travels through the
@@ -247,7 +248,14 @@ object Runtime {
             // by the engine at startup and never readable from
             // /proc/<pid>/environ by the agent's terminal.
             val p = Engine.shell(c, "exec python3 /root/sandalwood/engine.py",
-                mapOf("SANDALWOOD_APPROVAL_PUBKEY" to ApprovalKey.publicKeyBase64()))
+                mapOf(
+                    "SANDALWOOD_APPROVAL_PUBKEY" to ApprovalKey.publicKeyBase64(),
+                    "FIRE_AGENT_VERSION" to Engine.ENGINE_VERSION,
+                    "FIRE_AGENT_CONFIG" to "/root/.fire-agent/config.yaml",
+                    "FIRE_AGENT_SESSION_DIR" to "/root/.fire-agent/session",
+                    "FIRE_AGENT_PLUGINS_DIR" to "/root/.fire-agent/plugins",
+                    "FIRE_AGENT_LOG" to "/root/.fire-agent/agent.log",
+                ))
             engineProcess = p
             p.outputStream.use { it.write((store.bridgeToken + "\n").toByteArray()) }
             Thread { runCatching { p.inputStream.bufferedReader().forEachLine { } } }.start()
@@ -265,6 +273,17 @@ object Runtime {
         engineProcess = null
         runCatching {
             Engine.shell(c, "pkill -f '[e]ngine.py' || true")
+                .inputStream.bufferedReader().readText()
+        }
+    }
+
+    /** Settings saved in the app (or approved from the agent): rewrite
+     *  config.yaml and tell the running engine to reload it with
+     *  SIGUSR1, no restart needed. */
+    fun reloadConfig(c: Context) {
+        Engine.syncAgentFiles(c, force = true)
+        runCatching {
+            Engine.shell(c, "pkill -USR1 -f '[e]ngine.py' || true")
                 .inputStream.bufferedReader().readText()
         }
     }
@@ -322,8 +341,11 @@ object Runtime {
     /** Streams one chat run. Callbacks run on the calling thread.
      *  requestId comes from the caller so Stop works from the first second. */
     fun chat(c: Context, store: Store, history: List<ChatMessage>, requestId: String,
+             sessionId: String = "",
              onDelta: (String) -> Unit, onNote: (String) -> Unit,
-             onApproval: (String, Approval) -> Unit): Result<String> = runCatching {
+             onApproval: (String, Approval) -> Unit,
+             onSettingsChange: (String, Any?) -> Unit = { _, _ -> }
+    ): Result<String> = runCatching {
         if (!startEngine(c) { onNote(it) }) error("Mesin belum jalan. Periksa Pengaturan > Mesin.")
         val messages = JSONArray()
         history.forEach { m ->
@@ -332,7 +354,9 @@ object Runtime {
                 .put("content", m.text))
         }
         val body = JSONObject().put("requestId", requestId)
+            .put("sessionId", sessionId)
             .put("system", SystemPrompt.TEXT)
+            .put("settings", store.settingsSnapshot())
             .put("messages", messages).put("routes", store.routes())
         val conn = URL("http://127.0.0.1:$ENGINE_PORT/chat")
             .openConnection() as HttpURLConnection
@@ -363,6 +387,8 @@ object Runtime {
                         "note", "tool" -> onNote(event.optString("text"))
                         "approval" -> onApproval(requestId,
                             Approval(event.optString("id"), event.optString("command")))
+                        "settings_change" -> onSettingsChange(
+                            event.optString("key"), event.opt("value"))
                         "error" -> { failure = event.optString("text"); finished = true }
                         "done" -> finished = true
                     }

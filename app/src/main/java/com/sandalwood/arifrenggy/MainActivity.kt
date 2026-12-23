@@ -86,6 +86,7 @@ enum class Page(val label: String, val glyph: String) {
 }
 enum class SettingsPage(val label: String) {
     Home("Pengaturan"), ProviderModel("Provider & Model"),
+    AgentConfig("Agent & konfigurasi"),
     Files("File workspace"), AgentLog("Log agent"),
     Engine("Mesin"), Permissions("Izin"), About("Tentang")
 }
@@ -396,6 +397,8 @@ object ChatRunState {
     var approval by mutableStateOf<Pair<String, Runtime.Approval>?>(null)
     var requestId by mutableStateOf("")
     var sessionId by mutableStateOf<String?>(null)
+    var backgroundWorking by mutableStateOf(false)
+    var backgroundSessionId by mutableStateOf<String?>(null)
 }
 
 @Composable
@@ -417,14 +420,23 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     }
     fun send() {
         val session = current ?: return
-        val text = input.trim(); if (text.isEmpty() || working) return
+        val text = input.trim()
+        if (text.isEmpty() || working || ChatRunState.backgroundWorking) return
+        val background = store.backgroundMode
         input = ""; notes = emptyList(); streaming = ""
         // Persist by session id against a fresh read, so this run can
         // never overwrite sessions created while it is working.
         val history = store.appendMessage(session.id, ChatMessage("user", text))
         onSessionsChanged()
-        working = true
-        ChatRunState.sessionId = session.id
+        if (background) {
+            ChatRunState.backgroundWorking = true
+            ChatRunState.backgroundSessionId = session.id
+            notes = listOf("Tugas latar belakang berjalan; " +
+                "kamu bisa pindah halaman, kabar datang saat selesai.")
+        } else {
+            working = true
+            ChatRunState.sessionId = session.id
+        }
         val rid = java.util.UUID.randomUUID().toString()
         requestId = rid
         thread {
@@ -432,9 +444,19 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             try {
                 AgentService.start(ctx)
                 val result = Runtime.chat(ctx, store, history, rid,
-                    onDelta = { delta -> answer.append(delta); streaming = answer.toString() },
+                    sessionId = session.id,
+                    onDelta = { delta ->
+                        answer.append(delta)
+                        if (!background) streaming = answer.toString() },
                     onNote = { note -> notes = (notes + note).takeLast(6) },
-                    onApproval = { id, ap -> requestId = id; approval = id to ap })
+                    onApproval = { id, ap -> requestId = id; approval = id to ap },
+                    onSettingsChange = { key, value ->
+                        val applied = runCatching {
+                            store.applyAgentSetting(key, value)
+                        }.getOrElse { "Pengaturan ditolak aplikasi: ${it.message}" }
+                        notes = (notes + applied).takeLast(6)
+                        thread { Runtime.reloadConfig(ctx) }
+                    })
                 val finalText = when {
                     answer.isNotBlank() -> answer.toString()
                     result.isFailure -> "Gagal: ${result.exceptionOrNull()?.message}"
@@ -451,6 +473,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 // The send button always comes back, whatever happened.
                 streaming = ""; working = false; approval = null
                 ChatRunState.sessionId = null
+                ChatRunState.backgroundWorking = false
+                ChatRunState.backgroundSessionId = null
                 onSessionsChanged()
             }
         }
@@ -531,7 +555,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             shape = RoundedCornerShape(22.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
             Column(Modifier.padding(16.dp)) {
-                Text("Perintah berbahaya tertahan", fontWeight = FontWeight.SemiBold)
+                Text("Persetujuan diperlukan", fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
                 Text(ap.command, fontSize = 14.sp)
                 Spacer(Modifier.height(12.dp))
@@ -562,6 +586,18 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         val label = Provider.entries.firstOrNull { it.id == chatProvider }?.label ?: chatProvider
         Text("Model: $chatModel · $label", color = Dim, fontSize = 12.sp,
             modifier = Modifier.padding(horizontal = 22.dp))
+    }
+    if (ChatRunState.backgroundWorking) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(14.dp), color = Dim,
+                strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+            Text("Tugas latar belakang berjalan", color = Dim, fontSize = 12.sp,
+                modifier = Modifier.weight(1f))
+            TextButton(onClick = { thread { Runtime.stop(ctx, requestId) } }) {
+                Text("Berhenti") }
+        }
     }
     Row(Modifier.fillMaxWidth().padding(14.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -639,6 +675,11 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     onNavigate(SettingsPage.ProviderModel) }
             }
             SettingsCard {
+                SettingsRow("✦", "Agent & konfigurasi",
+                    "Mode, timeout, cache, izin perintah, plugin, config") {
+                    onNavigate(SettingsPage.AgentConfig) }
+            }
+            SettingsCard {
                 SettingsRow("▤", "File workspace",
                     "Lihat file hasil kerja agent di /root/workspace") {
                     onNavigate(SettingsPage.Files) }
@@ -674,6 +715,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         when (page) {
             SettingsPage.ProviderModel -> ProviderModelSettings(store)
+            SettingsPage.AgentConfig -> AgentConfigSettings(store)
             SettingsPage.Files, SettingsPage.AgentLog -> Unit
             SettingsPage.Engine -> {
                 SettingsCard {
@@ -742,6 +784,150 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
             }
             SettingsPage.Home -> Unit
         }
+    }
+}
+
+
+/**
+ * Agent & konfigurasi: everything the in-app agent asked for, in one
+ * place. Saving rewrites /root/.fire-agent/config.yaml and reloads the
+ * engine with SIGUSR1, no restart. The agent reads these settings with
+ * its app_settings tool and may change them only through the signed
+ * approval card; API keys are never shown to it.
+ */
+@Composable
+fun AgentConfigSettings(store: Store) {
+    val ctx = LocalContext.current
+    var background by remember { mutableStateOf(store.backgroundMode) }
+    var workdir by remember { mutableStateOf(store.workingDirectory) }
+    var toolTimeout by remember { mutableStateOf(store.toolTimeoutSeconds.toString()) }
+    var approvalTimeout by remember {
+        mutableStateOf(store.approvalTimeoutSeconds.toString()) }
+    var providerTimeout by remember {
+        mutableStateOf(store.providerTimeoutSeconds.toString()) }
+    var maxSteps by remember { mutableStateOf(store.maxSteps.toString()) }
+    var cache by remember { mutableStateOf(store.cacheEnabled) }
+    var cacheTtl by remember { mutableStateOf(store.cacheTtlSeconds.toString()) }
+    var allow by remember { mutableStateOf(store.allowCommands) }
+    var deny by remember { mutableStateOf(store.denyCommands) }
+    var pluginHashes by remember { mutableStateOf(store.pluginAllowHashes) }
+    var status by remember { mutableStateOf("") }
+    var plugins by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        plugins = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            Engine.syncAgentFiles(ctx)
+            val dir = File(Engine.rootfs(ctx), "root/.fire-agent/plugins")
+            (dir.listFiles()?.filter {
+                it.isFile && (it.name.endsWith(".py") || it.name.endsWith(".sh"))
+            }?.map { it.name }?.sorted()) ?: emptyList()
+        }
+    }
+    fun field(label: String, value: String, onChange: (String) -> Unit,
+              singleLine: Boolean = true, hint: String = ""): @Composable () -> Unit = {
+        OutlinedTextField(value, onChange, label = { Text(label) },
+            placeholder = { if (hint.isNotBlank()) Text(hint) },
+            singleLine = singleLine,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp))
+    }
+    SettingsCard {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Mode latar belakang", fontSize = 16.sp)
+                Text("Tugas jalan di latar belakang; kamu bisa pindah " +
+                    "halaman dan dikabari saat selesai. Mati = mode chat.",
+                    color = Dim, fontSize = 13.sp)
+            }
+            Switch(background, { background = it })
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Cache jawaban model", fontSize = 16.sp)
+                Text("Pertanyaan dan model yang sama dijawab dari cache " +
+                    "lokal, hemat data. Jawaban dengan tool tidak di-cache.",
+                    color = Dim, fontSize = 13.sp)
+            }
+            Switch(cache, { cache = it })
+        }
+    }
+    SettingsCard {
+        Spacer(Modifier.height(10.dp))
+        field("Folder kerja", workdir, { workdir = it },
+            hint = "/root/workspace")()
+        field("Timeout perintah (detik)", toolTimeout, { toolTimeout = it })()
+        field("Timeout persetujuan (detik)", approvalTimeout,
+            { approvalTimeout = it })()
+        field("Timeout provider (detik)", providerTimeout,
+            { providerTimeout = it })()
+        field("Batas langkah agent", maxSteps, { maxSteps = it })()
+        field("Umur cache (detik)", cacheTtl, { cacheTtl = it })()
+        Spacer(Modifier.height(10.dp))
+    }
+    SettingsCard {
+        Spacer(Modifier.height(10.dp))
+        Text("Izin perintah granular", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp))
+        Text("Satu pola regex per baris. Daftar larangan selalu menang " +
+            "dan perintahnya tidak dijalankan. Daftar izin melewati kartu " +
+            "persetujuan hanya untuk perintah yang kamu tulis di sini.",
+            color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        field("Daftar larangan (deny)", deny, { deny = it },
+            singleLine = false, hint = "contoh: ^rm\\s")()
+        field("Daftar izin (allow)", allow, { allow = it },
+            singleLine = false, hint = "contoh: ^git status$")()
+        field("SHA-256 plugin yang boleh jalan tanpa persetujuan",
+            pluginHashes, { pluginHashes = it }, singleLine = false)()
+        Spacer(Modifier.height(10.dp))
+    }
+    SettingsCard {
+        SettingsRow("▤", "Config agent",
+            "/root/.fire-agent/config.yaml dan config.json")
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("◷", "Sesi tersimpan",
+            "/root/.fire-agent/session/<id>.json")
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("✦", "Plugin",
+            if (plugins.isEmpty())
+                "Belum ada. Taruh .py/.sh di /root/.fire-agent/plugins"
+            else plugins.joinToString(", "))
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("⚿", "Akses agent ke pengaturan",
+            "Agent membaca semua pengaturan dan mengubahnya hanya " +
+                "sesudah kartu persetujuanmu. API key tidak pernah dibuka.")
+    }
+    if (status.isNotBlank())
+        Text(status, color = Dim,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+    Button(onClick = {
+        status = runCatching {
+            store.backgroundMode = background
+            store.workingDirectory =
+                AgentSettings.validate("workingDirectory", workdir)
+            store.toolTimeoutSeconds =
+                AgentSettings.validate("toolTimeoutSeconds", toolTimeout).toInt()
+            store.approvalTimeoutSeconds = AgentSettings.validate(
+                "approvalTimeoutSeconds", approvalTimeout).toInt()
+            store.providerTimeoutSeconds = AgentSettings.validate(
+                "providerTimeoutSeconds", providerTimeout).toInt()
+            store.maxSteps =
+                AgentSettings.validate("maxSteps", maxSteps).toInt()
+            store.cacheEnabled = cache
+            store.cacheTtlSeconds =
+                AgentSettings.validate("cacheTtlSeconds", cacheTtl).toInt()
+            store.allowCommands =
+                AgentSettings.validate("allowCommands", allow)
+            store.denyCommands =
+                AgentSettings.validate("denyCommands", deny)
+            store.pluginAllowHashes =
+                AgentSettings.validate("pluginAllowHashes", pluginHashes)
+            thread { Runtime.reloadConfig(ctx) }
+            "Tersimpan. config.yaml ditulis ulang dan mesin memuatnya " +
+                "tanpa restart (SIGUSR1)."
+        }.getOrElse { "Tidak tersimpan: ${it.message}" }
+    }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+        Text("Simpan konfigurasi")
     }
 }
 
@@ -960,11 +1146,26 @@ class TerminalHost private constructor(private val ctx: Context) :
         if (phone.canRead()) { binds += listOf("-b", "${phone.absolutePath}:/root/phone") }
         val argv = (listOf(proot, "--link2symlink", "--kill-on-exit", "-r", root, "-0") +
             binds + listOf("-w", "/root/workspace", shell, "-l")).toTypedArray()
+        val store = Store(ctx)
+        Engine.syncAgentFiles(ctx)
         val env = arrayOf(
             "PROOT_LOADER=${File(Engine.nativeDir(ctx), "libproot-loader.so").absolutePath}",
             "PROOT_TMP_DIR=${Engine.prootTmpDir(ctx).absolutePath}",
             "HOME=/root", "USER=root", "LOGNAME=root", "HOSTNAME=sandalwood",
             "TERM=xterm-256color", "COLORTERM=truecolor", "TMPDIR=/tmp",
+            "FIRE_AGENT_VERSION=${Engine.ENGINE_VERSION}",
+            "FIRE_AGENT_MODE=${if (store.backgroundMode) "background" else "chat"}",
+            "FIRE_AGENT_WORKSPACE=${store.workingDirectory}",
+            "FIRE_AGENT_CONFIG=/root/.fire-agent/config.yaml",
+            "FIRE_AGENT_SESSION_DIR=/root/.fire-agent/session",
+            "FIRE_AGENT_PLUGINS_DIR=/root/.fire-agent/plugins",
+            "FIRE_AGENT_LOG=/root/.fire-agent/agent.log",
+            "FIRE_AGENT_TOOL_TIMEOUT=${store.toolTimeoutSeconds}",
+            "FIRE_AGENT_APPROVAL_TIMEOUT=${store.approvalTimeoutSeconds}",
+            "FIRE_AGENT_PROVIDER_TIMEOUT=${store.providerTimeoutSeconds}",
+            "FIRE_AGENT_MAX_STEPS=${store.maxSteps}",
+            "FIRE_AGENT_CACHE_ENABLED=${store.cacheEnabled}",
+            "FIRE_AGENT_CACHE_TTL=${store.cacheTtlSeconds}",
             "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         session = TerminalSession(proot, ctx.filesDir.absolutePath, argv, env, 2000, this)
     }
