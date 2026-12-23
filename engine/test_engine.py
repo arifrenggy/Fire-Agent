@@ -97,6 +97,7 @@ class EngineTest(unittest.TestCase):
         engine.WORKSPACE = tempfile.mkdtemp()
         self.addCleanup(setattr, engine, "WORKSPACE", original_workspace)
         run = engine.Run()
+        run.workspace = engine.WORKSPACE
         result = {}
 
         def work():
