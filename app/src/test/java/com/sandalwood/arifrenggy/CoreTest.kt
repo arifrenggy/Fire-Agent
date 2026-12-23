@@ -173,7 +173,7 @@ class CoreTest {
             assertEquals(listOf("halo.py", "waktu.sh"),
                 Engine.installExamplePlugins(home))
             val halo = File(home, "plugins/halo.py")
-            assertTrue(halo.readText().contains("plugin contoh"))
+            assertTrue(halo.readText().contains("Plugin contoh"))
             assertTrue(File(home, "plugins/waktu.sh").exists())
             // Deleting an example is respected: the 10-second re-sync
             // must not resurrect it.
