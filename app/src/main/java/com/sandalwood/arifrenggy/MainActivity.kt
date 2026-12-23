@@ -327,7 +327,25 @@ fun App() {
                         onMenu = { scope.launch { drawer.open() } },
                         onNewChat = { newChat() },
                         onOpenSettings = { page = Page.Settings; settingsPage = SettingsPage.ProviderModel },
-                        onSessionsChanged = { sessions = store.loadSessions() })
+                        onSessionsChanged = { sessions = store.loadSessions() },
+                        onOpenTerminal = { page = Page.Terminal },
+                        onOpenAgentConfig = { page = Page.Settings
+                            settingsPage = SettingsPage.AgentConfig },
+                        onRenameSession = { id, title ->
+                            sessions.firstOrNull { it.id == id }?.title = title
+                            store.saveSessions(sessions)
+                            sessions = store.loadSessions() },
+                        onDeleteSession = { id ->
+                            sessions = sessions.filter { it.id != id }
+                                .toMutableList()
+                            if (sessions.isEmpty()) {
+                                val first = ChatSession(
+                                    System.currentTimeMillis().toString(),
+                                    "Chat baru")
+                                sessions = mutableListOf(first)
+                            }
+                            currentId = sessions.first().id
+                            store.saveSessions(sessions) })
                     Page.Terminal -> {
                         AppTopBar("Terminal") { scope.launch { drawer.open() } }
                         if (Engine.installed(ctx)) TerminalScreen()
@@ -498,7 +516,10 @@ object ChatRunState {
 @Composable
 fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
                engineReady: Boolean, onMenu: () -> Unit, onNewChat: () -> Unit,
-               onOpenSettings: () -> Unit, onSessionsChanged: () -> Unit) {
+               onOpenSettings: () -> Unit, onSessionsChanged: () -> Unit,
+               onOpenTerminal: () -> Unit = {}, onOpenAgentConfig: () -> Unit = {},
+               onRenameSession: (String, String) -> Unit = { _, _ -> },
+               onDeleteSession: (String) -> Unit = {}) {
     val ctx = LocalContext.current
     var input by remember { mutableStateOf("") }
     var working by ChatRunState::working
@@ -591,7 +612,51 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 color = if (HeartbeatState.healthy) Color(0xFF2E7D32) else Dim)
         }
         Spacer(Modifier.weight(1f))
-        CircleButton("✎", "Obrolan baru", onNewChat)
+        var menuOpen by remember { mutableStateOf(false) }
+        var sessionSettingsOpen by remember { mutableStateOf(false) }
+        Box {
+            CircleButton("⋯", "Menu obrolan") { menuOpen = true }
+            DropdownMenu(expanded = menuOpen,
+                onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(text = { Text("Pengaturan sesi") },
+                    onClick = { menuOpen = false; sessionSettingsOpen = true })
+                DropdownMenuItem(text = { Text("Terminal") },
+                    onClick = { menuOpen = false; onOpenTerminal() })
+                DropdownMenuItem(text = { Text("Obrolan baru") },
+                    onClick = { menuOpen = false; onNewChat() })
+                DropdownMenuItem(text = { Text("Ekspor obrolan") },
+                    enabled = current?.messages?.isNotEmpty() == true,
+                    onClick = {
+                        menuOpen = false
+                        current?.let { session ->
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/markdown"
+                                putExtra(Intent.EXTRA_SUBJECT, session.title)
+                                putExtra(Intent.EXTRA_TEXT,
+                                    Sessions.exportMarkdown(session))
+                            }
+                            ctx.startActivity(Intent.createChooser(
+                                send, "Ekspor obrolan"))
+                        }
+                    })
+                DropdownMenuItem(
+                    text = { Text("Hapus obrolan", color = Color(0xFFB3261E)) },
+                    enabled = current != null && !working,
+                    onClick = {
+                        menuOpen = false
+                        current?.let { onDeleteSession(it.id) }
+                    })
+            }
+        }
+        if (sessionSettingsOpen && current != null) {
+            SessionSettingsSheet(store, current,
+                onDismiss = { sessionSettingsOpen = false },
+                onRename = { onRenameSession(current.id, it) },
+                onOpenWorkspace = { sessionSettingsOpen = false
+                    onOpenAgentConfig() },
+                onOpenProfile = { sessionSettingsOpen = false
+                    onOpenSettings() })
+        }
     }
     if (current == null) {
         Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
@@ -644,7 +709,11 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     Text("Agent bekerja…", color = Dim)
                 }
             }
-            items(if (ChatRunState.sessionId == current.id) notes else emptyList()) { note -> Text(note, color = Dim, fontSize = 13.sp) }
+            items(if (ChatRunState.sessionId == current.id &&
+                    store.showToolCalls &&
+                    (!store.foldFinishedTurns || working ||
+                        ChatRunState.backgroundWorking)) notes
+                else emptyList()) { note -> Text(note, color = Dim, fontSize = 13.sp) }
         }
     }
     var chatModel by remember { mutableStateOf(store.model) }
@@ -700,6 +769,80 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     }
 }
 
+/** Hermes-style session settings sheet: title, workspace, profile,
+ *  and display toggles that really control the chat notes. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SessionSettingsSheet(store: Store, session: ChatSession,
+                         onDismiss: () -> Unit, onRename: (String) -> Unit,
+                         onOpenWorkspace: () -> Unit,
+                         onOpenProfile: () -> Unit) {
+    var title by remember(session.id) { mutableStateOf(session.title) }
+    var showTools by remember { mutableStateOf(store.showToolCalls) }
+    var fold by remember { mutableStateOf(store.foldFinishedTurns) }
+    val providerLabel = Provider.entries
+        .firstOrNull { it.id == store.provider }?.label ?: store.provider
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Bg) {
+        Column(Modifier.padding(horizontal = 16.dp)
+            .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Pengaturan sesi", fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.CenterHorizontally))
+            SettingsCard {
+                Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+                    Text("Judul", color = Dim, fontSize = 13.sp)
+                    OutlinedTextField(title, { title = it },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth())
+                    TextButton(onClick = {
+                        if (title.isNotBlank()) onRename(title.trim())
+                    }) { Text("Simpan judul") }
+                }
+                HorizontalDivider(color = Line,
+                    modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("⌂", "Workspace", store.workingDirectory) {
+                    onOpenWorkspace() }
+                HorizontalDivider(color = Line,
+                    modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("◉", "Profil",
+                    providerLabel + " · " +
+                        store.model.ifBlank { "model belum dipilih" }) {
+                    onOpenProfile() }
+            }
+            Text("Tampilkan di obrolan ini", color = Dim, fontSize = 13.sp,
+                modifier = Modifier.padding(start = 8.dp))
+            SettingsCard {
+                Row(Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Tool calls", fontSize = 16.sp)
+                        Text("Catatan tool yang dipakai agent di antara pesan.",
+                            color = Dim, fontSize = 13.sp)
+                    }
+                    Switch(checked = showTools, onCheckedChange = {
+                        showTools = it; store.showToolCalls = it })
+                }
+                HorizontalDivider(color = Line,
+                    modifier = Modifier.padding(start = 58.dp))
+                Row(Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Lipat giliran selesai", fontSize = 16.sp)
+                        Text("Catatan tool disembunyikan sesudah agent menjawab.",
+                            color = Dim, fontSize = 13.sp)
+                    }
+                    Switch(checked = fold, onCheckedChange = {
+                        fold = it; store.foldFinishedTurns = it })
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -732,6 +875,33 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
     if (page == SettingsPage.Home) {
         AppTopBar("Pengaturan", onMenu)
         Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                FireLogo(76.dp)
+                Spacer(Modifier.height(10.dp))
+                Text("Fire Agent", fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold)
+                Text((Provider.entries.firstOrNull { it.id == store.provider }
+                    ?.label ?: store.provider) + " · " +
+                    store.model.ifBlank { "model belum dipilih" },
+                    color = Dim, fontSize = 13.sp)
+            }
+            SettingsCard {
+                SettingsRow("◉", "Nama", "Fire Agent")
+                HorizontalDivider(color = Line,
+                    modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("▦", "Model",
+                    store.model.ifBlank { "belum dipilih" }) {
+                    onNavigate(SettingsPage.ProviderModel) }
+                HorizontalDivider(color = Line,
+                    modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("⚿", "Providers",
+                    Provider.entries.firstOrNull { it.id == store.provider }
+                        ?.label ?: store.provider) {
+                    onNavigate(SettingsPage.ProviderModel) }
+            }
+            Text("Integrasi", color = Dim, fontSize = 13.sp,
+                modifier = Modifier.padding(start = 24.dp, top = 10.dp))
             SettingsCard {
                 SettingsRow(if (HeartbeatState.healthy) "●" else "○", "Mesin agent",
                     when {
@@ -753,6 +923,8 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     "Mode, timeout, cache, izin perintah, plugin, config") {
                     onNavigate(SettingsPage.AgentConfig) }
             }
+            Text("Kerja", color = Dim, fontSize = 13.sp,
+                modifier = Modifier.padding(start = 24.dp, top = 10.dp))
             SettingsCard {
                 SettingsRow("▤", "File workspace",
                     "Lihat file hasil kerja agent di /root/workspace") {
@@ -766,6 +938,8 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     "Diminta, disetujui, ditolak, waktu habis") {
                     onNavigate(SettingsPage.ApprovalLog) }
             }
+            Text("Agent", color = Dim, fontSize = 13.sp,
+                modifier = Modifier.padding(start = 24.dp, top = 10.dp))
             SettingsCard {
                 SettingsRow("▣", "Mesin", "Ubuntu, status, pasang ulang") {
                     onNavigate(SettingsPage.Engine) }

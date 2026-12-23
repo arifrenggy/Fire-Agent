@@ -375,6 +375,15 @@ class Store(c: Context) {
     var denyCommands: String
         get() = prefs.getString("denyCommands", "") ?: ""
         set(v) = prefs.edit().putString("denyCommands", v).apply()
+    /** Session display toggles (Hermes-style session settings sheet):
+     *  show tool-call notes in chat, and fold them away once a turn
+     *  finishes instead of leaving them under the answer. */
+    var showToolCalls: Boolean
+        get() = prefs.getBoolean("showToolCalls", true)
+        set(v) = prefs.edit().putBoolean("showToolCalls", v).apply()
+    var foldFinishedTurns: Boolean
+        get() = prefs.getBoolean("foldFinishedTurns", true)
+        set(v) = prefs.edit().putBoolean("foldFinishedTurns", v).apply()
     var pluginAllowHashes: String
         get() = prefs.getString("pluginAllowHashes", "") ?: ""
         set(v) = prefs.edit().putString("pluginAllowHashes", v).apply()
