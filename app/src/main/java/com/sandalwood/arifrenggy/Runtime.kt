@@ -87,8 +87,9 @@ object Installer {
         if (state.running) return
         appCtx = c.applicationContext
         AgentService.start(c)
-        // Keep restored step states; each step is marked again as it runs.
-        update(state.copy(running = true, error = null, done = false))
+        // Start from fresh steps: each one is re-checked against the disk, so
+        // ticks from an earlier run are never shown before they are verified.
+        update(InstallState(running = true))
         thread = Thread {
             try {
                 if (!Engine.installed(c)) {
