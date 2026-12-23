@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -48,6 +48,7 @@ SESSION_DIR = os.environ.get("FIRE_AGENT_SESSION_DIR", FIRE_HOME + "/session")
 PLUGINS_DIR = os.environ.get("FIRE_AGENT_PLUGINS_DIR", FIRE_HOME + "/plugins")
 CACHE_PATH = os.environ.get("FIRE_AGENT_CACHE", FIRE_HOME + "/cache.json")
 RELEASE_NOTES_PATH = FIRE_HOME + "/release_notes.md"
+HEARTBEAT_PATH = FIRE_HOME + "/heartbeat.json"
 VERSION_FILE = os.environ.get("FIRE_AGENT_VERSION_FILE", "/etc/fire_agent_version")
 STARTED_AT = time.time()
 # Fixed, agent-readable debug log. It lives outside the workspace so the
@@ -423,7 +424,8 @@ def _under(path, root):
 
 
 AGENT_READABLE = (LOG_PATH, CONFIG_PATH, FIRE_HOME + "/config.json",
-                  RELEASE_NOTES_PATH, VERSION_FILE)
+                  RELEASE_NOTES_PATH, VERSION_FILE, HEARTBEAT_PATH,
+                  CACHE_PATH)
 
 
 def path_policy(path, write, workspace=None):
@@ -654,8 +656,8 @@ def cache_store(routes, messages, text, config):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(entries, f, ensure_ascii=False)
             os.replace(tmp, CACHE_PATH)
-        except Exception:
-            pass
+        except Exception as e:
+            log_event("cache", "gagal menyimpan cache: %s" % e)
 
 
 # ---------------------------------------------------------------- session
@@ -704,7 +706,8 @@ def save_session(run, request, status, final_text=""):
             json.dump({"sessionId": session_id, "status": status,
                        "updatedAt": record["updatedAt"]}, f)
         return path
-    except Exception:
+    except Exception as e:
+        log_event("sesi", "gagal menyimpan sesi: %s" % e)
         return ""
 
 
@@ -715,6 +718,144 @@ def load_session(session_id):
             return json.load(f)
     except Exception:
         return None
+
+
+def _write_if_changed(path, text):
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return True
+    except Exception:
+        pass
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        log_event("sinkron", "gagal menulis %s: %s" % (path, e))
+        return False
+
+
+def write_heartbeat(active_runs=0):
+    """Verifiable pulse inside Ubuntu: the Android heartbeat monitor is
+    invisible from here, so the engine leaves a timestamped file the
+    agent can check instead of guessing from the process list."""
+    payload = {
+        "version": VERSION, "pid": os.getpid(),
+        "uptimeSeconds": int(time.time() - STARTED_AT),
+        "activeRuns": active_runs, "updatedAt": int(time.time()),
+    }
+    return _write_if_changed(
+        HEARTBEAT_PATH, json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def ensure_agent_files():
+    """Self-heal the agent-facing files from inside Ubuntu.
+
+    The Android app is the primary writer (config from Pengaturan), but
+    its sync used to fail silently and never retry while the engine
+    stayed up, so verification found folders without files. The engine
+    now guarantees the pieces it owns: folders, cache file, version
+    file, heartbeat, and a session pointer. config.yaml/config.json
+    are mirrored per chat from the settings snapshot (below)."""
+    for folder in (FIRE_HOME, SESSION_DIR, PLUGINS_DIR):
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception as e:
+            log_event("sinkron", "gagal membuat %s: %s" % (folder, e))
+    if not os.path.exists(CACHE_PATH):
+        _write_if_changed(CACHE_PATH, "{}\n")
+    _write_if_changed(VERSION_FILE,
+                      "Fire Agent %s\nengine %s\n" % (VERSION, VERSION))
+    if not os.path.exists(os.path.join(SESSION_DIR, "current.json")):
+        _write_if_changed(
+            os.path.join(SESSION_DIR, "current.json"),
+            json.dumps({"sessionId": "", "status": "belum ada sesi",
+                        "updatedAt": int(time.time())}) + "\n")
+    write_heartbeat()
+
+
+def _yaml_quoted(value):
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def build_config_yaml(settings, config):
+    """Mirror of the Android AgentConfigYaml body, so a chat can repair
+    a missing config.yaml even if the app-side sync failed. The
+    generated-sha256 header format matches the app's, so its
+    hand-edited-file detection keeps working either way."""
+    settings = settings or {}
+
+    def lines(name, values):
+        items = [str(v).strip() for v in values or [] if str(v).strip()]
+        if not items:
+            return "  %s: []\n" % name
+        return "  %s:\n" % name + "".join(
+            "    - %s\n" % _yaml_quoted(i) for i in items)
+
+    body = (
+        "# Fire Agent config. Dibuat aplikasi dari Pengaturan.\n"
+        "# Agent mengubah pengaturan lewat tool app_settings\n"
+        "# (kartu persetujuan pengguna), bukan menulis file ini.\n"
+        "# API key/token/password tidak pernah ada di file ini.\n"
+        "version: %s\n" % _yaml_quoted(VERSION)
+        + "mode: %s\n" % config.get("mode", "chat")
+        + "working_directory: %s\n" % _yaml_quoted(
+            settings.get("workingDirectory")
+            or config.get("working_directory", "/root/workspace"))
+        + "provider: %s\n" % _yaml_quoted(settings.get("provider", ""))
+        + "model: %s\n" % _yaml_quoted(settings.get("model", ""))
+        + "fallback_provider: %s\n" % _yaml_quoted(
+            settings.get("fallbackProvider", ""))
+        + "fallback_model: %s\n" % _yaml_quoted(
+            settings.get("fallbackModel", ""))
+        + "timeouts:\n"
+        + "  tool_seconds: %s\n" % config["timeouts"]["tool_seconds"]
+        + "  approval_seconds: %s\n" % config["timeouts"]["approval_seconds"]
+        + "  provider_seconds: %s\n" % config["timeouts"]["provider_seconds"]
+        + "agent:\n  max_steps: %s\n" % config["agent"]["max_steps"]
+        + "cache:\n"
+        + "  enabled: %s\n" % str(config["cache"]["enabled"]).lower()
+        + "  ttl_seconds: %s\n" % config["cache"]["ttl_seconds"]
+        + "  max_entries: %s\n" % config["cache"]["max_entries"]
+        + "plugins:\n  enabled: true\n"
+        + "permissions:\n"
+        + lines("allow_commands", settings.get("allowCommands"))
+        + lines("deny_commands", settings.get("denyCommands"))
+        + "paths:\n"
+        + '  workspace: "/root/workspace"\n'
+        + '  phone: "/root/phone"\n'
+        + '  config: "/root/.fire-agent/config.yaml"\n'
+        + '  session_dir: "/root/.fire-agent/session"\n'
+        + '  plugins_dir: "/root/.fire-agent/plugins"\n'
+        + '  log: "/root/.fire-agent/agent.log"\n')
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    return "# generated-sha256: %s\n" % digest + body
+
+
+def sync_config_mirror(settings, config):
+    """Write config.json + config.yaml from the chat settings snapshot
+    when they are missing or stale. A hand-edited config.yaml (no valid
+    generated header) is preserved, same rule as the Android sync."""
+    if not settings:
+        return
+    clean = sanitize_settings(settings)
+    _write_if_changed(FIRE_HOME + "/config.json",
+                      json.dumps(clean, ensure_ascii=False, indent=2) + "\n")
+    generated = build_config_yaml(clean, config)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            existing = f.read()
+    except Exception:
+        existing = ""
+    header = re.match(r"# generated-sha256: ([0-9a-f]{64})\n", existing)
+    intact = bool(header) and hashlib.sha256(
+        existing[header.end():].encode()).hexdigest() == header.group(1)
+    if not existing.strip() or intact:
+        _write_if_changed(CONFIG_PATH, generated)
 
 
 
@@ -740,7 +881,15 @@ TOOLS = [
         "description": ("Read all Fire Agent app settings (provider, model, "
                         "fallback, mode, working directory, timeouts, cache, "
                         "command permissions, paths, which providers have a "
-                        "key) or change one writable setting. API keys, "
+                        "key) or change one writable setting. Writable keys "
+                        "for action=set: provider, model, fallbackProvider, "
+                        "fallbackModel, backgroundMode, workingDirectory, "
+                        "toolTimeoutSeconds, approvalTimeoutSeconds, "
+                        "providerTimeoutSeconds, maxSteps, cacheEnabled, "
+                        "cacheTtlSeconds, allowCommands, denyCommands, "
+                        "pluginAllowHashes. action=list_keys returns that "
+                        "writableKeys list; action=get returns values plus "
+                        "providers with hasKey. API keys, "
                         "tokens, and passwords are never readable or "
                         "writable here; the user enters keys in Pengaturan. "
                         "A change shows the user an approval card first."),
@@ -931,12 +1080,27 @@ def run_subprocess(argv, run, input_text=None, env_extra=None):
         env = dict(os.environ)
         env.update({
             "FIRE_AGENT_MODE": run.config.get("mode", "chat"),
+            "FIRE_AGENT_HOME": FIRE_HOME,
             "FIRE_AGENT_WORKSPACE": run.workspace,
+            "FIRE_AGENT_WORKING_DIRECTORY": run.workspace,
             "FIRE_AGENT_CONFIG": CONFIG_PATH,
             "FIRE_AGENT_SESSION_DIR": SESSION_DIR,
             "FIRE_AGENT_PLUGINS_DIR": PLUGINS_DIR,
+            "FIRE_AGENT_CACHE": CACHE_PATH,
             "FIRE_AGENT_LOG": LOG_PATH,
             "FIRE_AGENT_VERSION": VERSION,
+            "FIRE_AGENT_VERSION_FILE": VERSION_FILE,
+            "FIRE_AGENT_TOOL_TIMEOUT":
+                str(run.config["timeouts"]["tool_seconds"]),
+            "FIRE_AGENT_APPROVAL_TIMEOUT":
+                str(run.config["timeouts"]["approval_seconds"]),
+            "FIRE_AGENT_PROVIDER_TIMEOUT":
+                str(run.config["timeouts"]["provider_seconds"]),
+            "FIRE_AGENT_MAX_STEPS": str(run.config["agent"]["max_steps"]),
+            "FIRE_AGENT_CACHE_ENABLED":
+                str(run.config["cache"]["enabled"]).lower(),
+            "FIRE_AGENT_CACHE_TTL":
+                str(run.config["cache"]["ttl_seconds"]),
         })
         # Nothing secret rides into tool/plugin processes.
         for name in list(env):
@@ -971,6 +1135,38 @@ def run_subprocess(argv, run, input_text=None, env_extra=None):
             run.process = None
 
 
+SETTING_ALIASES = {
+    "mode": "backgroundMode",
+    "background": "backgroundMode",
+    "working_directory": "workingDirectory",
+    "workdir": "workingDirectory",
+    "timeout": "toolTimeoutSeconds",
+    "toolTimeout": "toolTimeoutSeconds",
+    "tool_timeout": "toolTimeoutSeconds",
+    "approvalTimeout": "approvalTimeoutSeconds",
+    "providerTimeout": "providerTimeoutSeconds",
+    "max_steps": "maxSteps",
+    "cache": "cacheEnabled",
+    "cacheTtl": "cacheTtlSeconds",
+    "fallback_provider": "fallbackProvider",
+    "fallback_model": "fallbackModel",
+}
+
+
+def normalize_setting(key, value):
+    """Map the names an agent naturally tries onto the real writable
+    keys. Returns (key, value); unknown keys pass through so the error
+    message can list the real ones."""
+    key = SETTING_ALIASES.get(str(key or ""), str(key or ""))
+    if key == "backgroundMode" and isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("background", "latar belakang", "latar"):
+            value = True
+        elif low in ("chat", "foreground", "depan"):
+            value = False
+    return key, value
+
+
 def run_app_settings(args, run, emit):
     action = str(args.get("action", "get")).lower()
     if action == "list_keys":
@@ -984,6 +1180,7 @@ def run_app_settings(args, run, emit):
         snapshot["paths"] = {
             "config": CONFIG_PATH, "configJson": FIRE_HOME + "/config.json",
             "sessionDir": SESSION_DIR, "pluginsDir": PLUGINS_DIR,
+            "cache": CACHE_PATH, "heartbeat": HEARTBEAT_PATH,
             "log": LOG_PATH, "releaseNotes": RELEASE_NOTES_PATH,
             "versionFile": VERSION_FILE, "workspace": run.workspace,
             "phone": PHONE}
@@ -995,12 +1192,11 @@ def run_app_settings(args, run, emit):
                                "jembatan dan kunci persetujuan tidak dibuka.")
         return json.dumps(snapshot, ensure_ascii=False, indent=2)[:12000]
     if action == "set":
-        key = str(args.get("key", ""))
+        key, value = normalize_setting(args.get("key", ""), args.get("value"))
         if key not in SETTING_KEYS:
             return ("Pengaturan %r tidak bisa diubah dari agent. Kunci yang "
                     "boleh: %s. API key hanya diisi pengguna di Pengaturan."
                     % (key, ", ".join(SETTING_KEYS)))
-        value = args.get("value")
         shown = json.dumps(value, ensure_ascii=False)[:300]
         emit({"type": "tool", "text": "Ubah pengaturan %s = %s" % (key, shown)})
         refusal = ask_approval(
@@ -1108,6 +1304,7 @@ def run_tool(name, args, run, emit):
 
 def agent_loop(request, run, emit):
     """One chat/background run. Returns the final answer text."""
+    ensure_agent_files()
     config = reload_config("chat")
     run.config = config
     run.settings = sanitize_settings(request.get("settings") or {})
@@ -1120,6 +1317,10 @@ def agent_loop(request, run, emit):
         run.config = config
     run.workspace = _valid_workdir(
         run.settings.get("workingDirectory") or config["working_directory"])
+    # Repair config.yaml/config.json from the snapshot the app sent, so
+    # they exist even if the app-side sync failed before this chat.
+    sync_config_mirror(run.settings, config)
+    write_heartbeat(len(RUNS))
     routes = request.get("routes") or []
     if not routes:
         raise GatewayError("Belum ada provider dan model. Atur di Pengaturan dulu.")
@@ -1356,9 +1557,15 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(WORKSPACE, exist_ok=True)
-    for folder in (FIRE_HOME, SESSION_DIR, PLUGINS_DIR):
-        os.makedirs(folder, exist_ok=True)
+    ensure_agent_files()
     reload_config("start")
+
+    def _heartbeat_loop():
+        while True:
+            time.sleep(10)
+            write_heartbeat(len(RUNS))
+
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
     try:
         signal.signal(signal.SIGUSR1, _sigusr1)
     except Exception:

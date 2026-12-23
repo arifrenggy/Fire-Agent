@@ -502,6 +502,115 @@ class EngineTest(unittest.TestCase):
             server.shutdown(); server.server_close()
             engine.agent_loop = original
 
+    def test_ensure_agent_files_and_config_mirror_self_heal(self):
+        # Regression: verification found folders without files because a
+        # once-failed app sync never retried. The engine now guarantees
+        # its own files and mirrors config from the chat snapshot.
+        with tempfile.TemporaryDirectory() as folder:
+            home = pathlib.Path(folder)
+            names = ("FIRE_HOME", "SESSION_DIR", "PLUGINS_DIR", "CACHE_PATH",
+                     "CONFIG_PATH", "HEARTBEAT_PATH", "VERSION_FILE",
+                     "LOG_PATH")
+            original = {n: getattr(engine, n) for n in names}
+            engine.FIRE_HOME = str(home)
+            engine.SESSION_DIR = str(home / "session")
+            engine.PLUGINS_DIR = str(home / "plugins")
+            engine.CACHE_PATH = str(home / "cache.json")
+            engine.CONFIG_PATH = str(home / "config.yaml")
+            engine.HEARTBEAT_PATH = str(home / "heartbeat.json")
+            engine.VERSION_FILE = str(home / "fire_agent_version")
+            engine.LOG_PATH = str(home / "agent.log")
+            try:
+                engine.ensure_agent_files()
+                for rel in ("session", "plugins", "cache.json",
+                            "heartbeat.json", "fire_agent_version",
+                            "session/current.json"):
+                    self.assertTrue((home / rel).exists(), rel)
+                heartbeat = json.loads(
+                    (home / "heartbeat.json").read_text())
+                self.assertEqual(heartbeat["version"], engine.VERSION)
+                self.assertIn("updatedAt", heartbeat)
+                settings = {"provider": "openrouter", "model": "m1",
+                            "workingDirectory": "/root/workspace",
+                            "allowCommands": [], "denyCommands": [],
+                            "apiKey": "rahasia"}
+                config = engine.load_config("/tidak-ada.yaml", {})
+                engine.sync_config_mirror(settings, config)
+                yaml = (home / "config.yaml").read_text()
+                self.assertIn('provider: "openrouter"', yaml)
+                self.assertIn('model: "m1"', yaml)
+                self.assertTrue(yaml.startswith("# generated-sha256: "))
+                mirror = (home / "config.json").read_text()
+                self.assertIn("openrouter", mirror)
+                self.assertNotIn("rahasia", yaml + mirror)
+                # Hand-edited config.yaml is preserved, not overwritten.
+                (home / "config.yaml").write_text("mode: background\n")
+                engine.sync_config_mirror(settings, config)
+                self.assertEqual((home / "config.yaml").read_text(),
+                                 "mode: background\n")
+                # Generated config round-trips through the yaml parser.
+                generated = engine.build_config_yaml(settings, config)
+                (home / "config.yaml").write_text(generated)
+                loaded = engine.load_config(str(home / "config.yaml"), {})
+                self.assertEqual(loaded["mode"], config["mode"])
+                self.assertEqual(loaded["timeouts"]["tool_seconds"],
+                                 config["timeouts"]["tool_seconds"])
+            finally:
+                for n, v in original.items():
+                    setattr(engine, n, v)
+
+    def test_tool_env_carries_fire_agent_vars(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = engine.WORKSPACE
+            engine.WORKSPACE = folder
+            try:
+                run = engine.Run()
+                run.workspace = folder
+                out = engine.run_tool(
+                    "terminal", {"command": "env | grep -c FIRE_AGENT_"},
+                    run, lambda e: None)
+                self.assertGreaterEqual(int(out.strip()), 14)
+                out = engine.run_tool(
+                    "terminal",
+                    {"command": "printf '%s %s %s' \"$FIRE_AGENT_MODE\" "
+                                "\"$FIRE_AGENT_TOOL_TIMEOUT\" "
+                                "\"$FIRE_AGENT_CACHE\""},
+                    run, lambda e: None)
+                self.assertIn("chat", out)
+                self.assertIn("180", out)
+                self.assertIn("cache.json", out)
+            finally:
+                engine.WORKSPACE = original
+
+    def test_app_settings_aliases_and_list_keys(self):
+        self.assertEqual(engine.normalize_setting("mode", "background"),
+                         ("backgroundMode", True))
+        self.assertEqual(engine.normalize_setting("mode", "chat"),
+                         ("backgroundMode", False))
+        self.assertEqual(engine.normalize_setting("timeout", 60),
+                         ("toolTimeoutSeconds", 60))
+        run = engine.Run()
+        listed = json.loads(engine.run_tool(
+            "app_settings", {"action": "list_keys"}, run, lambda e: None))
+        self.assertIn("toolTimeoutSeconds", listed["writableKeys"])
+        self.assertIn("backgroundMode", listed["writableKeys"])
+        events = []
+
+        def emit(event):
+            events.append(event)
+            if event["type"] == "approval":
+                run.decide(event["id"], True)
+
+        result = engine.run_tool(
+            "app_settings",
+            {"action": "set", "key": "mode", "value": "background"},
+            run, emit)
+        self.assertIn("Disetujui", result)
+        change = [e for e in events if e["type"] == "settings_change"]
+        self.assertEqual(change[0]["key"], "backgroundMode")
+        self.assertEqual(change[0]["value"], True)
+
+
 
 if __name__ == "__main__":
     unittest.main()

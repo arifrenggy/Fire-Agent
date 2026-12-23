@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.3.0"
+    const val ENGINE_VERSION = "0.3.1"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -159,21 +159,51 @@ object Engine {
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it) }
 
+    /** Write only when the content differs, so the heartbeat monitor
+     *  can re-sync every 10 seconds without wearing storage or moving
+     *  mtimes the agent might check. */
+    fun writeIfChanged(file: File, text: String): Boolean {
+        if (runCatching { file.readText() }.getOrNull() == text) return true
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(file)) {
+            file.writeText(text)
+            tmp.delete()
+        }
+        return file.readText() == text
+    }
+
     /**
      * Write the agent-facing files inside Ubuntu: config.yaml + config.json
      * (every non-secret setting), truthful release_notes.md,
-     * /etc/fire_agent_version, and the session/plugins folders. A
-     * config.yaml the agent edited by hand is preserved unless force is
-     * set (settings saved in the app, or an approved agent change): the
-     * generated-hash header tells the two apart.
+     * /etc/fire_agent_version, heartbeat/cache/session pointers, and the
+     * session/plugins folders. A config.yaml the agent edited by hand is
+     * preserved unless force is set (settings saved in the app, or an
+     * approved agent change): the generated-hash header tells them apart.
+     *
+     * Each file is attempted independently and failures are returned and
+     * logged, never swallowed: the old single runCatching meant one
+     * failure silently skipped every remaining file, and because
+     * startEngine returned early while the engine answered, the sync
+     * never retried — verification then found folders without files.
+     * Returns the list of failures (empty when everything is in place).
      */
-    fun syncAgentFiles(c: Context, force: Boolean = false) {
-        if (!installed(c)) return
-        runCatching {
-            val store = Store(c)
-            val home = File(rootfs(c), "root/.fire-agent")
-            File(home, "session").mkdirs()
-            File(home, "plugins").mkdirs()
+    fun syncAgentFiles(c: Context, force: Boolean = false): List<String> {
+        if (!installed(c)) return listOf("Ubuntu belum terpasang")
+        val failures = mutableListOf<String>()
+        fun attempt(label: String, block: () -> Unit) {
+            runCatching(block).onFailure {
+                failures += "$label: ${it.message ?: it.javaClass.simpleName}"
+            }
+        }
+        val store = Store(c)
+        val home = File(rootfs(c), "root/.fire-agent")
+        attempt("folder sesi") { check(File(home, "session").mkdirs() ||
+            File(home, "session").isDirectory) { "gagal dibuat" } }
+        attempt("folder plugin") { check(File(home, "plugins").mkdirs() ||
+            File(home, "plugins").isDirectory) { "gagal dibuat" } }
+        attempt("config.yaml") {
             val body = AgentConfigYaml.build(store)
             val yaml = File(home, "config.yaml")
             val existing = if (yaml.exists()) yaml.readText() else ""
@@ -183,17 +213,59 @@ object Engine {
                 sha256(existing.substring(header.range.last + 1)) ==
                     header.groupValues[1]
             if (force || existing.isBlank() || generatedIntact) {
-                yaml.writeText("# generated-sha256: ${sha256(body)}\n" + body)
+                check(writeIfChanged(yaml,
+                    "# generated-sha256: ${sha256(body)}\n" + body)) {
+                    "isi tidak sama sesudah ditulis" }
             }
-            File(home, "config.json").writeText(
-                store.settingsSnapshot().toString(2) + "\n")
-            File(home, "release_notes.md").writeText(releaseNotes())
-            File(rootfs(c), "etc/fire_agent_version").writeText(
-                "Fire Agent $ENGINE_VERSION\nengine $ENGINE_VERSION\n")
-            File(home, "plugins/README.md").takeIf { !it.exists() }
-                ?.writeText(pluginReadme())
-            File(home, "agent.log").takeIf { !it.exists() }?.writeText("")
         }
+        attempt("config.json") {
+            check(writeIfChanged(File(home, "config.json"),
+                store.settingsSnapshot().toString(2) + "\n")) {
+                "isi tidak sama sesudah ditulis" }
+        }
+        attempt("release_notes.md") {
+            check(writeIfChanged(File(home, "release_notes.md"),
+                releaseNotes())) { "isi tidak sama sesudah ditulis" }
+        }
+        attempt("fire_agent_version") {
+            check(writeIfChanged(File(rootfs(c), "etc/fire_agent_version"),
+                "Fire Agent $ENGINE_VERSION\nengine $ENGINE_VERSION\n")) {
+                "isi tidak sama sesudah ditulis" }
+        }
+        attempt("cache.json") {
+            val cache = File(home, "cache.json")
+            if (!cache.exists()) check(writeIfChanged(cache, "{}\n")) {
+                "gagal dibuat" }
+        }
+        attempt("session/current.json") {
+            val pointer = File(home, "session/current.json")
+            if (!pointer.exists()) {
+                val id = store.currentSessionId
+                check(writeIfChanged(pointer,
+                    "{\"sessionId\":\"$id\",\"status\":" +
+                        "\"belum ada sesi\",\"updatedAt\":0}\n")) {
+                    "gagal dibuat" }
+            }
+        }
+        attempt("plugins/README.md") {
+            val readme = File(home, "plugins/README.md")
+            if (!readme.exists()) check(writeIfChanged(readme,
+                pluginReadme())) { "gagal dibuat" }
+        }
+        attempt("agent.log") {
+            val log = File(home, "agent.log")
+            if (!log.exists()) check(writeIfChanged(log, "")) {
+                "gagal dibuat" }
+        }
+        if (failures.isNotEmpty()) {
+            // Leave the evidence where the agent and the log viewer can
+            // read it instead of failing silently again.
+            runCatching {
+                File(home, "agent.log").appendText(
+                    "sinkron gagal: ${failures.joinToString("; ")}\n")
+            }
+        }
+        return failures
     }
 
     private fun releaseNotes(): String = """
@@ -202,6 +274,9 @@ object Engine {
         ## v$ENGINE_VERSION
 
         - Heartbeat engine tiap 10 detik, restart otomatis bila crash.
+          Buktinya di /root/.fire-agent/heartbeat.json (diperbarui mesin
+          tiap 10 detik); monitornya sendiri ada di aplikasi Android,
+          jadi tidak terlihat sebagai proses terpisah di Ubuntu.
         - Config tetap di /root/.fire-agent/config.yaml dan config.json.
         - Environment FIRE_AGENT_* di terminal dan proses tool/plugin.
         - Sesi tersimpan di /root/.fire-agent/session/<id>.json,
@@ -212,7 +287,9 @@ object Engine {
         - Timeout tool/persetujuan/provider dan batas langkah bisa diatur
           di Pengaturan > Agent & konfigurasi.
         - Mode chat dan mode latar belakang (dual mode).
-        - Cache jawaban model lokal untuk pertanyaan dan model yang sama.
+        - Cache jawaban model lokal di file /root/.fire-agent/cache.json
+          (bukan folder) untuk pertanyaan dan model yang sama; jawaban
+          yang memakai tool tidak di-cache.
         - Plugin .py/.sh di /root/.fire-agent/plugins, jalan sebagai
           subprocess sesudah persetujuan pengguna (lihat plugins/README.md).
         - Tool app_settings: agent membaca semua pengaturan aplikasi dan
@@ -223,6 +300,11 @@ object Engine {
           daftar izin (allow) melewati kartu persetujuan hanya untuk
           perintah yang pengguna tulis sendiri di Pengaturan.
         - Versi mesin di /etc/fire_agent_version.
+        - Folder plugins kosong itu normal bila belum ada plugin; isinya
+          hanya README.md sampai pengguna/agent menambah .py/.sh.
+        - Verifikasi environment: jalankan `env | grep FIRE_AGENT` lewat
+          tool terminal; variabelnya ada di proses tool/plugin dan
+          terminal aplikasi, bukan di shell lain di luar keduanya.
         """.trimIndent() + "\n"
 
     private fun pluginReadme(): String = """

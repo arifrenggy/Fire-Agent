@@ -220,6 +220,15 @@ object Runtime {
     // for the engine at once; only one start/restart may run at a time.
     @Synchronized
     fun startEngine(c: Context, onLine: (String) -> Unit): Boolean {
+        // Sync first, even when the engine already answers: returning
+        // early here is why a once-failed sync never retried and the
+        // agent found folders without config/session/cache files.
+        if (Engine.installed(c)) {
+            val failures = Engine.syncAgentFiles(c)
+            if (failures.isNotEmpty())
+                onLine("Sinkron file agent gagal: " +
+                    failures.joinToString("; "))
+        }
         val answering = engineVersion()
         if (answering == Engine.ENGINE_VERSION) return true
         if (answering != null) {
@@ -251,10 +260,28 @@ object Runtime {
                 mapOf(
                     "SANDALWOOD_APPROVAL_PUBKEY" to ApprovalKey.publicKeyBase64(),
                     "FIRE_AGENT_VERSION" to Engine.ENGINE_VERSION,
+                    "FIRE_AGENT_MODE" to
+                        if (store.backgroundMode) "background" else "chat",
+                    "FIRE_AGENT_HOME" to "/root/.fire-agent",
+                    "FIRE_AGENT_WORKSPACE" to store.workingDirectory,
+                    "FIRE_AGENT_WORKING_DIRECTORY" to store.workingDirectory,
                     "FIRE_AGENT_CONFIG" to "/root/.fire-agent/config.yaml",
                     "FIRE_AGENT_SESSION_DIR" to "/root/.fire-agent/session",
                     "FIRE_AGENT_PLUGINS_DIR" to "/root/.fire-agent/plugins",
+                    "FIRE_AGENT_CACHE" to "/root/.fire-agent/cache.json",
                     "FIRE_AGENT_LOG" to "/root/.fire-agent/agent.log",
+                    "FIRE_AGENT_VERSION_FILE" to "/etc/fire_agent_version",
+                    "FIRE_AGENT_TOOL_TIMEOUT" to
+                        store.toolTimeoutSeconds.toString(),
+                    "FIRE_AGENT_APPROVAL_TIMEOUT" to
+                        store.approvalTimeoutSeconds.toString(),
+                    "FIRE_AGENT_PROVIDER_TIMEOUT" to
+                        store.providerTimeoutSeconds.toString(),
+                    "FIRE_AGENT_MAX_STEPS" to store.maxSteps.toString(),
+                    "FIRE_AGENT_CACHE_ENABLED" to
+                        store.cacheEnabled.toString(),
+                    "FIRE_AGENT_CACHE_TTL" to
+                        store.cacheTtlSeconds.toString(),
                 ))
             engineProcess = p
             p.outputStream.use { it.write((store.bridgeToken + "\n").toByteArray()) }
@@ -280,12 +307,13 @@ object Runtime {
     /** Settings saved in the app (or approved from the agent): rewrite
      *  config.yaml and tell the running engine to reload it with
      *  SIGUSR1, no restart needed. */
-    fun reloadConfig(c: Context) {
-        Engine.syncAgentFiles(c, force = true)
+    fun reloadConfig(c: Context): List<String> {
+        val failures = Engine.syncAgentFiles(c, force = true)
         runCatching {
             Engine.shell(c, "pkill -USR1 -f '[e]ngine.py' || true")
                 .inputStream.bufferedReader().readText()
         }
+        return failures
     }
 
     private fun post(c: Context, path: String, body: JSONObject): JSONObject {
@@ -521,6 +549,10 @@ class AgentService : Service() {
                     HeartbeatState.status = "belum terpasang"
                     failures = 0
                 } else {
+                    // Self-heal agent files every cycle: a deleted or
+                    // once-failed config/session/cache file reappears
+                    // within 10 seconds instead of never.
+                    Engine.syncAgentFiles(this)
                     val health = Runtime.engineHealth()
                     HeartbeatState.checked(health)
                     if (HeartbeatState.healthy) {

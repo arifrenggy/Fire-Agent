@@ -96,6 +96,7 @@ fun App() {
     val ctx = LocalContext.current
     val store = remember { Store(ctx) }
     var loading by remember { mutableStateOf(true) }
+    var loadingStatus by remember { mutableStateOf("Menyiapkan data…") }
     var page by remember { mutableStateOf(Page.Chat) }
     var settingsPage by remember { mutableStateOf(SettingsPage.Home) }
     var install by remember { mutableStateOf(Installer.restore(ctx)) }
@@ -123,9 +124,47 @@ fun App() {
         onDispose { Installer.listener = null }
     }
     LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(900)
+        // Preload and sync app data behind the loading screen, so the
+        // first chat already sees saved sessions and Ubuntu already
+        // holds the current config/session/cache files. Bounded: a
+        // slow sync never traps the user on this screen — the
+        // heartbeat monitor keeps retrying every 10 seconds.
+        val startedAt = System.currentTimeMillis()
+        loadingStatus = "Memuat obrolan tersimpan…"
+        val loaded = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO) { store.loadSessions() }
+        if (loaded.isNotEmpty()) {
+            sessions = loaded
+            if (sessions.none { it.id == currentId })
+                currentId = sessions.firstOrNull {
+                    it.id == store.currentSessionId }?.id
+                    ?: sessions.firstOrNull()?.id
+        }
+        var syncFailures: List<String> = emptyList()
+        if (Engine.installed(ctx)) {
+            loadingStatus = "Menyinkronkan pengaturan ke Ubuntu…"
+            syncFailures = kotlinx.coroutines.withTimeoutOrNull(8000) {
+                kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.Dispatchers.IO) {
+                    Engine.syncAgentFiles(ctx)
+                }
+            } ?: listOf("sinkron melewati batas waktu")
+        }
+        loadingStatus = "Memeriksa mesin agent…"
+        engineReady = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO) { Engine.engineReady(ctx) }
+        loadingStatus = when {
+            syncFailures.isNotEmpty() ->
+                "Sinkron belum lengkap, dicoba lagi otomatis…"
+            engineReady -> "Mesin siap"
+            else -> "Mesin perlu dipasang…"
+        }
+        // Keep the loading screen up briefly so the status is readable
+        // and the transition does not flash.
+        val elapsed = System.currentTimeMillis() - startedAt
+        if (elapsed < 900) kotlinx.coroutines.delay(900 - elapsed)
+        if (syncFailures.isNotEmpty()) kotlinx.coroutines.delay(600)
         loading = false
-        engineReady = Engine.engineReady(ctx)
         if (!engineReady) {
             showInstall = true; Installer.start(ctx)
         } else AgentService.start(ctx)
@@ -140,6 +179,8 @@ fun App() {
             Text("Fire Agent", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             CircularProgressIndicator(Modifier.size(22.dp), color = Dim, strokeWidth = 2.dp)
+            Spacer(Modifier.height(12.dp))
+            Text(loadingStatus, color = Dim, fontSize = 14.sp)
         }
         return
     }
@@ -922,9 +963,19 @@ fun AgentConfigSettings(store: Store) {
                 AgentSettings.validate("denyCommands", deny)
             store.pluginAllowHashes =
                 AgentSettings.validate("pluginAllowHashes", pluginHashes)
-            thread { Runtime.reloadConfig(ctx) }
-            "Tersimpan. config.yaml ditulis ulang dan mesin memuatnya " +
-                "tanpa restart (SIGUSR1)."
+            // Report the real sync result instead of claiming the
+            // config was written when the write may have failed.
+            thread {
+                val failures = Runtime.reloadConfig(ctx)
+                status = if (failures.isEmpty())
+                    "Tersimpan. config.yaml ditulis ulang dan mesin " +
+                        "memuatnya tanpa restart (SIGUSR1)."
+                else
+                    "Tersimpan di aplikasi, tetapi sinkron ke Ubuntu " +
+                        "gagal: " + failures.joinToString("; ") +
+                        ". Dicoba lagi otomatis tiap 10 detik."
+            }
+            "Menyimpan dan menyinkronkan ke Ubuntu…"
         }.getOrElse { "Tidak tersimpan: ${it.message}" }
     }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
         Text("Simpan konfigurasi")

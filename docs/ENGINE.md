@@ -61,11 +61,18 @@ sent to the engine in memory per chat; the engine does not write them to
 disk or logs. The port is localhost only; do not tunnel it to the public
 internet.
 
-## Agent-facing files and settings (0.3.0)
+## Agent-facing files and settings (0.3.0, sync fixed in 0.3.1)
 
 The in-app agent asked for these from inside Ubuntu; they now exist and
 are written by the app (`Engine.syncAgentFiles`), not invented by the
-model:
+model. Sync runs behind the loading screen (preload: saved sessions,
+then settings into Ubuntu), again on every engine start, and every
+10 seconds from the heartbeat monitor — each file independently, with
+failures logged to `agent.log` instead of swallowed. The engine also
+self-heals its own files at startup and mirrors config from the chat
+settings snapshot, so one failed app-side sync can no longer leave
+folders without files. `heartbeat.json` is the in-Ubuntu pulse proof
+(rewritten every 10 seconds); the monitor itself lives in Android.
 
 | Path | What |
 |---|---|
@@ -74,6 +81,8 @@ model:
 | `/root/.fire-agent/plugins/` | `.py`/`.sh` plugins, run as subprocesses with JSON on stdin/argv, never imported into the engine |
 | `/root/.fire-agent/agent.log` | Redacted debug log, readable by the agent |
 | `/root/.fire-agent/release_notes.md` | Truthful release notes, rewritten by the app |
+| `/root/.fire-agent/heartbeat.json` | Engine pulse proof: version, pid, uptime, updated every 10 seconds |
+| `/root/.fire-agent/cache.json` | Answer cache file (not a folder); tool-using answers are not cached |
 | `/etc/fire_agent_version` | Engine version |
 
 `FIRE_AGENT_*` environment variables (mode, workspace, config/session/

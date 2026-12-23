@@ -43,6 +43,26 @@ class CoreTest {
             Provider.entries.map { it.id })
         assertFalse(Provider.Antigravity.needsKey)
     }
+    @Test fun writeIfChangedCreatesAndSkipsSameContent() {
+        // The 10-second heartbeat re-sync relies on this: missing files
+        // are created (parents included), identical content is left
+        // untouched so mtimes do not move every cycle.
+        val dir = Files.createTempDirectory("fire-sync-test").toFile()
+        try {
+            val file = File(dir, "root/.fire-agent/config.yaml")
+            assertTrue(Engine.writeIfChanged(file, "mode: chat\n"))
+            assertEquals("mode: chat\n", file.readText())
+            val mtime = file.lastModified()
+            Thread.sleep(20)
+            assertTrue(Engine.writeIfChanged(file, "mode: chat\n"))
+            assertEquals(mtime, file.lastModified())
+            assertTrue(Engine.writeIfChanged(file, "mode: background\n"))
+            assertEquals("mode: background\n", file.readText())
+            assertFalse(File(dir, "root/.fire-agent/config.yaml.tmp").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
     @Test fun tarSafetyBlocksEscape() {
         val dest = File("/tmp/sandalwood-test")
         assertTrue(TarSafety.isSafe(dest, "etc/os-release"))
