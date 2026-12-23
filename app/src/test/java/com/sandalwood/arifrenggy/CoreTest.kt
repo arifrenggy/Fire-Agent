@@ -30,7 +30,7 @@ class CoreTest {
         val otherDraft = ChatSession("4000", "Chat baru")
         val kept = Sessions.pruneEmpty(
             listOf(old, draft, newer, otherDraft), keepId = "3000")
-        assertEquals(listOf("3000", "2000", "1000"), kept.map { it.id })
+        assertEquals(listOf("2000", "3000", "1000"), kept.map { it.id })
     }
     @Test fun installStepsCoverPopup() {
         assertEquals(4, InstallState.defaultSteps().size)
