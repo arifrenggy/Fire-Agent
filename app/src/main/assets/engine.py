@@ -231,7 +231,9 @@ def _under(path, root):
 
 def _valid_workdir(path):
     resolved = os.path.realpath(str(path or "/root/workspace"))
-    if _under(resolved, "/root/workspace") or _under(resolved, PHONE):
+    if _under(resolved, "/root/workspace") \
+            or _under(resolved, os.path.realpath(WORKSPACE)) \
+            or _under(resolved, PHONE):
         return resolved
     return "/root/workspace"
 
