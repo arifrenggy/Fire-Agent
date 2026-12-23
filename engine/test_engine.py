@@ -2,6 +2,7 @@ import http.client
 import importlib.util
 import json
 import pathlib
+import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
@@ -91,6 +92,10 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(engine.verify_approval_signature(message, "AAAA", pub))
 
     def test_stop_kills_running_tool(self):
+        # CI runners cannot create /root/workspace; use a temp one.
+        original_workspace = engine.WORKSPACE
+        engine.WORKSPACE = tempfile.mkdtemp()
+        self.addCleanup(setattr, engine, "WORKSPACE", original_workspace)
         run = engine.Run()
         result = {}
 
