@@ -600,7 +600,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
             }
             SettingsPage.About -> {
                 SettingsCard {
-                    SettingsRow("F", "Fire Agent", "Versi 0.2.0")
+                    SettingsRow("F", "Fire Agent", "Versi ${BuildConfig.VERSION_NAME}")
                     HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
                     SettingsRow("⚖", "Lisensi",
                         "GPL-3.0. Mesin agent berdasarkan jalur inti Hermes " +

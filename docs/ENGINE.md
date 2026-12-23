@@ -27,7 +27,7 @@ gateway reports that honestly rather than pretending to route it.
 
 ## Hermes TUI pathway to Android button
 
-| Hermes pathway | Sandalwood Android surface |
+| Hermes pathway | Fire Agent Android surface |
 |---|---|
 | Send message / agent loop | Chat composer and streaming answer |
 | Stop current run | Stop button in the composer |

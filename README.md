@@ -5,7 +5,7 @@
 Open the app and the machine installs itself: a popup downloads Ubuntu,
 installs the base tools, and starts one engine process. Then you chat.
 The agent works in Ubuntu, in the background, and tells you when it is
-done. Named after sandalwood, the tree Sumba is known for.
+done.
 
 ## What it does
 
@@ -32,7 +32,7 @@ done. Named after sandalwood, the tree Sumba is known for.
 ## Install
 
 Download the latest APK from
-[Releases](https://github.com/arifrenggy/Sandalwood-Agent/releases) and
+[Releases](https://github.com/arifrenggy/Fire-Agent/releases) and
 install it. Updates install in place, so Ubuntu and chats stay.
 
 First run:

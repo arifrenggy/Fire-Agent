@@ -18,7 +18,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 PORT = 20129
 TOKEN = os.environ.get("SANDALWOOD_TOKEN", "")
 WORKSPACE = os.environ.get("SANDALWOOD_WORKSPACE", "/root/workspace")
