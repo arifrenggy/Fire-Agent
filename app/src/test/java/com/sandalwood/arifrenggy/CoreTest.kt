@@ -80,6 +80,86 @@ class CoreTest {
         assertTrue(msg.contains("- /root/workspace/uploads/123/a.txt"))
         assertEquals("halo", Uploads.messageWithAttachments("halo", emptyList()))
     }
+    @Test fun imageAttachmentMessageCarriesMetadata() {
+        val meta = AttachmentMeta(
+            name = "foto.jpg",
+            path = "/root/workspace/uploads/123/foto.jpg",
+            mime = "image/jpeg", size = 1536L * 1024,
+            width = 4032, height = 3024)
+        assertTrue(meta.isImage)
+        assertTrue(meta.isVisionImage)
+        val msg = Uploads.messageWithAttachmentMeta("ini apa?", listOf(meta))
+        assertTrue(msg.contains(
+            "- /root/workspace/uploads/123/foto.jpg " +
+                "(image/jpeg, 1.5 MB, 4032x3024)"))
+        // The bubble parses the path back and hides the raw block.
+        assertEquals(listOf("/root/workspace/uploads/123/foto.jpg"),
+            Uploads.attachmentPathsInMessage(msg))
+        assertEquals("ini apa?",
+            Uploads.displayTextWithoutAttachments(msg))
+        val file = AttachmentMeta("a.txt",
+            "/root/workspace/uploads/123/a.txt", "text/plain", 10)
+        assertFalse(file.isImage)
+        assertFalse(file.isVisionImage)
+        assertTrue(Uploads.messageWithAttachmentMeta("", listOf(file))
+            .contains("- /root/workspace/uploads/123/a.txt"))
+        // A crafted escape out of uploads is not a thumbnail path.
+        assertEquals(emptyList<String>(),
+            Uploads.attachmentPathsInMessage(
+                "- /root/workspace/uploads/../../etc/rahasia.png"))
+        val heic = AttachmentMeta("foto.heic",
+            "/root/workspace/uploads/123/foto.heic", "image/heic", 10)
+        assertTrue(heic.isImage)
+        assertFalse(heic.isVisionImage)
+    }
+    @Test fun imageDetectionByMimeAndName() {
+        assertTrue(Uploads.isImageMime("image/png"))
+        assertFalse(Uploads.isImageMime("application/pdf"))
+        assertTrue(Uploads.isImageName("FOTO.HEIC"))
+        assertFalse(Uploads.isImageName("laporan.pdf"))
+        assertEquals("image/webp", Uploads.mimeForName("a.webp"))
+        assertEquals("application/octet-stream",
+            Uploads.mimeForName("a.bin"))
+    }
+    @Test fun visionSupportByModelName() {
+        // Vision families across the listed providers.
+        assertEquals(VisionSupport.VISION,
+            VisionModels.support("glm", "glm-4.6v-flash"))
+        assertEquals(VisionSupport.VISION,
+            VisionModels.support("gemini", "gemini-2.5-flash"))
+        assertEquals(VisionSupport.VISION,
+            VisionModels.support("cohere", "command-a-vision-07-2025"))
+        assertEquals(VisionSupport.VISION,
+            VisionModels.support("nvidia",
+                "meta/llama-3.2-11b-vision-instruct"))
+        assertEquals(VisionSupport.VISION,
+            VisionModels.support("openrouter",
+                "qwen/qwen2.5-vl-72b-instruct:free"))
+        assertEquals(VisionSupport.VISION,
+            VisionModels.support("cohere", "command-a-plus-05-2026"))
+        assertEquals(VisionSupport.VISION,
+            VisionModels.support("nvidia", "google/gemma-4-31b-it"))
+        assertEquals(VisionSupport.TEXT_ONLY,
+            VisionModels.support("gemini", "gemini-embedding-001"))
+        // Known text-only families.
+        assertEquals(VisionSupport.TEXT_ONLY,
+            VisionModels.support("glm", "glm-4.7-flash"))
+        assertEquals(VisionSupport.TEXT_ONLY,
+            VisionModels.support("glm", "glm-4.5-flash"))
+        assertEquals(VisionSupport.TEXT_ONLY,
+            VisionModels.support("cohere", "command-a-reasoning-08-2025"))
+        // Unknown stays unknown, and warns honestly.
+        assertEquals(VisionSupport.UNKNOWN,
+            VisionModels.support("groq", "model-asing-1"))
+        assertEquals("", VisionModels.marker("groq", "model-asing-1"))
+        assertEquals("teks saja",
+            VisionModels.marker("glm", "glm-4.7-flash"))
+        assertNull(VisionModels.imageWarning("glm", "glm-4.6v-flash"))
+        assertTrue(VisionModels.imageWarning("glm", "glm-4.7-flash")!!
+            .contains("teks saja"))
+        assertTrue(VisionModels.imageWarning("groq", "model-asing-1")!!
+            .contains("belum diketahui"))
+    }
     @Test fun approvalSummaryIsCompactButDetailStaysSeparate() {
         assertEquals("rm -rf /root/workspace",
             approvalSummary("  rm -rf\n  /root/workspace  "))

@@ -31,10 +31,17 @@ done.
   when the first provider hits its limit.
 - **File attachments in Chat.** The attachment button picks up to 10
   files (25 MB each). They show as chips with name and size before
-  sending, then copy into `/root/workspace/uploads/<session-id>/` in
-  Ubuntu so the agent can read them by path. If a copy fails or a file
-  is too large, sending is held with a clear message instead of
-  claiming the file was sent.
+  sending (image chips and the sent chat bubble show a thumbnail),
+  then copy into `/root/workspace/uploads/<session-id>/` in Ubuntu
+  so the agent can read them by path. If a copy fails or a file is
+  too large, sending is held with a clear message instead of
+  claiming the file was sent. Image attachments (jpg, png, webp,
+  gif; at most 4 images and 5 MB each per message) are also sent
+  to the model as image content when the picked model supports
+  vision, and the model button marks known vision and text-only
+  models. A text-only model is told honestly that it cannot see
+  the image instead of pretending it did; other image formats
+  stay in the workspace and are not sent as image content.
 - **No separate gateway.** Provider status, model listing, routing, and
   backup-route fallback are imitated natively in the app and engine.
   Nothing else is installed or started for them. Updating from 0.2.7 or

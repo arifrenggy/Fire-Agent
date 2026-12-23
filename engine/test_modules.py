@@ -18,7 +18,8 @@ sys.path.insert(0, str(ASSETS))
 from fire_engine import (  # noqa: E402
     approval_crypto, context, memory_review, permissions,
     plugin_catalog, providers, redaction, scheduling, stream_parser,
-    tool_calls, tools_schema, ui_validation, verification, yaml_config)
+    tool_calls, tools_schema, ui_validation, verification, vision,
+    yaml_config)
 
 
 def load_engine():
@@ -42,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.4.7")
+        self.assertEqual(engine.VERSION, "0.4.8")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -64,6 +65,12 @@ class RedactionTest(unittest.TestCase):
         out = redaction.redact_log(
             "Authorization: Bearer " + secret + " password=" + secret)
         self.assertNotIn(secret, out)
+        self.assertIn("[disembunyikan]", out)
+
+    def test_image_data_uri_hidden(self):
+        out = redaction.redact_log(
+            "gagal: data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==")
+        self.assertNotIn("iVBORw0KGgo", out)
         self.assertIn("[disembunyikan]", out)
 
     def test_plain_text_untouched(self):
@@ -184,6 +191,99 @@ class PermissionsTest(unittest.TestCase):
         self.assertEqual(
             permissions.normalize_setting("tidak dikenal", 1),
             ("tidak dikenal", 1))
+
+
+class VisionTest(unittest.TestCase):
+    TEXT = ("Apa isi gambar ini?\n\n"
+            "[Lampiran masuk ke workspace Ubuntu]\n"
+            "- /root/workspace/uploads/sesi1/foto.png\n"
+            "- /root/workspace/uploads/sesi1/catatan.txt")
+
+    def _messages(self):
+        return [{"role": "system", "content": "sistem"},
+                {"role": "user", "content": self.TEXT}]
+
+    def test_vision_model_gets_image_url_data_uri(self):
+        import base64
+        import os
+        import tempfile
+        png = b"\x89PNG\r\n\x1a\n" + b"isi-png"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "foto.png")
+            with open(path, "wb") as f:
+                f.write(png)
+            text = self.TEXT.replace(
+                "/root/workspace/uploads/sesi1/foto.png", path)
+            # The metadata contract is the uploads path list; use a
+            # real uploads-shaped path via a patched opener instead.
+            messages = [{"role": "user", "content": self.TEXT}]
+            prepared = vision.prepare_messages(
+                messages, "glm", "glm-4.6v-flash",
+                opener=lambda p, mode: open(path, mode))
+        parts = prepared[-1]["content"]
+        self.assertEqual(parts[0]["type"], "text")
+        self.assertIn("Apa isi gambar ini?", parts[0]["text"])
+        self.assertEqual(parts[1]["type"], "image_url")
+        self.assertEqual(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64," +
+            base64.b64encode(png).decode("ascii"))
+        # History keeps plain text; base64 is payload-only.
+        self.assertIsInstance(messages[-1]["content"], str)
+        self.assertNotIn("base64", messages[-1]["content"])
+
+    def test_text_only_model_gets_honest_note_no_image(self):
+        prepared = vision.prepare_messages(
+            self._messages(), "glm", "glm-4.7-flash")
+        content = prepared[-1]["content"]
+        self.assertIsInstance(content, str)
+        self.assertIn("tidak bisa melihat gambar", content)
+        self.assertIn("model vision", content)
+        self.assertNotIn("base64", content)
+
+    def test_vision_detection_and_no_image_unchanged(self):
+        self.assertTrue(vision.is_vision_model("gemini", "gemini-2.5-flash"))
+        self.assertTrue(vision.is_vision_model("cohere", "command-a-vision-07-2025"))
+        self.assertTrue(vision.is_vision_model(
+            "nvidia", "meta/llama-3.2-11b-vision-instruct"))
+        self.assertFalse(vision.is_vision_model("groq", "llama-3.3-70b-versatile"))
+        self.assertFalse(vision.is_vision_model("glm", "glm-4.5-flash"))
+        plain = [{"role": "user", "content": "halo, tanpa lampiran"}]
+        self.assertEqual(
+            vision.prepare_messages(plain, "gemini", "gemini-2.5-flash"),
+            plain)
+        self.assertEqual(vision.image_paths(self.TEXT),
+                         ["/root/workspace/uploads/sesi1/foto.png"])
+
+
+    def test_inline_metadata_and_traversal_and_unsupported(self):
+        # UI writes metadata after the path; the path contract must
+        # still parse, and a crafted escape must never be read.
+        text = ("ini apa?\n\n[Lampiran masuk ke workspace Ubuntu]\n"
+                "- /root/workspace/uploads/sesi1/foto.jpg "
+                "(image/jpeg, 1.5 MB, 4032x3024)\n"
+                "- /root/workspace/uploads/../../etc/rahasia.png\n"
+                "- /root/workspace/uploads/sesi1/foto.heic "
+                "(image/heic, 2 MB, 4032x3024)")
+        self.assertEqual(vision.image_paths(text),
+                         ["/root/workspace/uploads/sesi1/foto.jpg"])
+        self.assertEqual(vision.unsupported_image_paths(text),
+                         ["/root/workspace/uploads/sesi1/foto.heic"])
+        prepared = vision.prepare_messages(
+            [{"role": "user", "content": text}],
+            "glm", "glm-4.6v-flash",
+            opener=lambda p, mode: (_ for _ in ()).throw(OSError()))
+        parts = prepared[-1]["content"]
+        self.assertIn("foto.heic", parts[0]["text"])
+        self.assertIn("belum didukung", parts[0]["text"])
+        self.assertNotIn("rahasia", str(parts[1:]))
+        # Markers shared with the Android VisionModels table.
+        self.assertTrue(vision.is_vision_model(
+            "cohere", "command-a-plus-05-2026"))
+        self.assertTrue(vision.is_vision_model(
+            "nvidia", "google/gemma-4-31b-it"))
+        self.assertFalse(vision.is_vision_model(
+            "gemini", "gemini-embedding-001"))
 
 
 class ProvidersTest(unittest.TestCase):

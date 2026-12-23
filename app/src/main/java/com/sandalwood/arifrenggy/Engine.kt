@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.4.7"
+    const val ENGINE_VERSION = "0.4.8"
     @Volatile var installCancelled = false
 
     /** fire_engine package modules installed next to engine.py (0.4.3
@@ -31,7 +31,8 @@ object Engine {
         "memory_review.py", "permissions.py", "plugin_catalog.py",
         "providers.py", "redaction.py", "scheduling.py",
         "stream_parser.py", "tool_calls.py", "tools_schema.py",
-        "ui_validation.py", "verification.py", "yaml_config.py")
+        "ui_validation.py", "verification.py", "vision.py",
+        "yaml_config.py")
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
     fun installed(c: Context) = File(rootfs(c), "etc/os-release").exists()
@@ -350,6 +351,16 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Agent bisa mengenali gambar upload 0.4.8: gambar jpg,
+          png, webp, dan gif yang dilampirkan di chat tampil
+          sebagai thumbnail sebelum dan sesudah dikirim, lalu
+          dikirim ke model sebagai konten gambar bila model
+          terpilih mendukung vision (maksimal 4 gambar, 5 MB per
+          gambar). Tombol model menandai model yang dikenal bisa
+          gambar atau teks saja; model teks saja diberi tahu
+          terus terang bahwa ia tidak bisa melihat gambar, bukan
+          pura-pura melihat. Format gambar lain tetap disalin ke
+          workspace tapi tidak dikirim sebagai gambar ke model.
         - Provider gratis baru, parser, sessions 0.4.7: GLM,
           Gemini, Cohere, dan NVIDIA NIM bisa disambungkan di
           Pengaturan > Provider, urutannya mengikuti 9Router

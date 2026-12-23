@@ -57,7 +57,17 @@ gateway reports that honestly rather than pretending to route it.
 Only planned features are shown. There is no microphone button. The
 attachment button in Chat copies up to 10 files (25 MB each) into
 `/root/workspace/uploads/<session-id>/` before the message is sent;
-a failed copy holds the message instead of claiming success.
+a failed copy holds the message instead of claiming success. The
+saved user message lists those paths (image lines add mime, size,
+and dimensions in parentheses); that path list is the single
+Android-to-engine attachment contract. `fire_engine/vision.py`
+reads only paths inside the uploads folder, verifies image magic
+bytes, and sends at most 4 jpg/png/webp/gif images of 5 MB each as
+OpenAI-compatible `image_url` data URIs when the routed model is a
+known vision model. Text-only and unknown models receive no image
+and an honest cannot-see note instead. Base64 exists only in that
+provider payload: sessions, history, and logs keep paths and text,
+and image data URIs are redacted from log lines.
 
 ## Bridge
 

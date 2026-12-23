@@ -171,12 +171,166 @@ object Uploads {
         else -> null
     }
 
-    fun messageWithAttachments(text: String, ubuntuPaths: List<String>): String {
-        if (ubuntuPaths.isEmpty()) return text
+    fun messageWithAttachments(text: String, ubuntuPaths: List<String>): String =
+        messageWithAttachmentMeta(text, ubuntuPaths.map {
+            AttachmentMeta(it.substringAfterLast('/'), it, mimeForName(it))
+        })
+
+    /** Attachment lines are the single Android-to-engine contract.
+     *  The saved path list survives in history; image lines carry
+     *  display metadata inline after the path:
+     *  "- /root/workspace/uploads/1/foto.jpg (image/jpeg, 1.2 MB, 4032x3024)"
+     *  The engine parses the path, ignores the parenthesised
+     *  metadata, and verifies the file itself by magic bytes. */
+    fun messageWithAttachmentMeta(text: String,
+                                  attachments: List<AttachmentMeta>): String {
+        if (attachments.isEmpty()) return text
         val body = text.ifBlank { "Tolong baca lampiran berikut." }
         return body + "\n\n[Lampiran masuk ke workspace Ubuntu]\n" +
-            ubuntuPaths.joinToString("\n") { "- $it" }
+            attachments.joinToString("\n") { "- " + it.describe() }
     }
+
+    private val imageExtensions = setOf(
+        "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif")
+
+    fun isImageMime(mime: String): Boolean =
+        mime.lowercase().startsWith("image/")
+
+    fun isImageName(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase() in imageExtensions
+
+    /** Formats the engine actually sends to a vision model. Other
+     *  image formats still get thumbnails and a workspace copy,
+     *  but the UI must say they are not sent as image content. */
+    private val visionImageExtensions = setOf(
+        "jpg", "jpeg", "png", "gif", "webp")
+
+    fun isVisionImageName(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase() in visionImageExtensions
+
+    fun mimeForName(name: String): String =
+        when (name.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "avif" -> "image/avif"
+            "pdf" -> "application/pdf"
+            "txt", "md" -> "text/plain"
+            "json" -> "application/json"
+            else -> "application/octet-stream"
+        }
+
+    /** Ubuntu paths referenced by a saved user message, in order.
+     *  Only paths that stay inside the uploads folder count, so a
+     *  crafted message cannot point a thumbnail at other files. */
+    fun attachmentPathsInMessage(text: String): List<String> =
+        text.lines().mapNotNull { line ->
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("- /root/workspace/uploads/")) null
+            else {
+                val path = trimmed.removePrefix("- ")
+                    .substringBefore(" (").trim()
+                val segments = path.removePrefix(
+                    "/root/workspace/uploads/").split('/')
+                if (segments.any { it.isBlank() || it == "." ||
+                        it == ".." || '\\' in it }) null
+                else path
+            }
+        }
+
+    /** User-visible text without the attachment block; the bubble
+     *  shows thumbnails/chips for the files instead of raw paths. */
+    fun displayTextWithoutAttachments(text: String): String {
+        val marker = "\n\n[Lampiran masuk ke workspace Ubuntu]"
+        val at = text.indexOf(marker)
+        return if (at < 0) text else text.substring(0, at)
+    }
+}
+
+/** One attachment as copied into Ubuntu. Its metadata is written
+ *  inline after the path in the saved user message (see
+ *  Uploads.messageWithAttachmentMeta); there is no separate
+ *  structured attachments payload. Width/height are 0 when the
+ *  picker could not read them. */
+data class AttachmentMeta(
+    val name: String,
+    val path: String,
+    val mime: String,
+    val size: Long = -1,
+    val width: Int = 0,
+    val height: Int = 0,
+) {
+    val isImage: Boolean get() =
+        Uploads.isImageMime(mime) || Uploads.isImageName(name)
+    val isVisionImage: Boolean get() = Uploads.isVisionImageName(name)
+
+    fun describe(): String {
+        if (!isImage) return path
+        val parts = mutableListOf(mime)
+        if (size >= 0) parts += Uploads.formatSize(size)
+        if (width > 0 && height > 0) parts += "${width}x$height"
+        return path + " (" + parts.joinToString(", ") + ")"
+    }
+}
+
+enum class VisionSupport { VISION, TEXT_ONLY, UNKNOWN }
+
+/** Honest image-capability guess from the model name. The picker
+ *  only has model id strings, no capability metadata, so this is a
+ *  name-pattern table for the providers Fire Agent actually lists:
+ *  known vision families, known text-only families, and UNKNOWN
+ *  for everything else (the UI says so instead of promising). */
+object VisionModels {
+    // Keep this table in step with _VISION_MARKERS in
+    // fire_engine/vision.py so the Chat marker and the engine's
+    // routing never disagree.
+    private val visionPatterns = listOf(
+        "vision", "-vl", "_vl", "vl-", "llava", "pixtral",
+        "gpt-4o", "gpt-4.1", "gpt-5", "claude", "gemini",
+        "glm-4.6v", "glm-4.5v", "glm-4v", "qwen2-vl",
+        "qwen2.5-vl", "qwen3-vl", "internvl", "moondream",
+        "nemotron-3.5-super-vl", "llama-4-scout",
+        "llama-4-maverick", "command-a-vision", "command-a-plus",
+        "gemma-3", "gemma-4", "muse-glimmer")
+    private val textOnlyPatterns = listOf(
+        "glm-4.7-flash", "glm-4.5-flash", "command-a-reasoning",
+        "command-r", "deepseek", "llama-3.1", "llama-3.3",
+        "mixtral", "coder", "gemma-2", "phi-3-mini", "phi-4-mini")
+
+    fun support(providerId: String, model: String): VisionSupport {
+        val name = model.lowercase().removeSuffix(":free")
+        if (name.isBlank()) return VisionSupport.UNKNOWN
+        if (listOf("embedding", "tts", "whisper").any { it in name })
+            return VisionSupport.TEXT_ONLY
+        if (visionPatterns.any { it in name }) return VisionSupport.VISION
+        if (textOnlyPatterns.any { it in name }) return VisionSupport.TEXT_ONLY
+        return VisionSupport.UNKNOWN
+    }
+
+    /** Short marker for the model button; empty when unknown. */
+    fun marker(providerId: String, model: String): String =
+        when (support(providerId, model)) {
+            VisionSupport.VISION -> "bisa gambar"
+            VisionSupport.TEXT_ONLY -> "teks saja"
+            VisionSupport.UNKNOWN -> ""
+        }
+
+    /** Warning shown when an image is attached, or null when the
+     *  model is known to accept images. */
+    fun imageWarning(providerId: String, model: String): String? =
+        when (support(providerId, model)) {
+            VisionSupport.VISION -> null
+            VisionSupport.TEXT_ONLY ->
+                "Model $model teks saja: gambar terlampir tidak akan " +
+                    "dikenali model ini. File tetap disalin ke workspace."
+            VisionSupport.UNKNOWN ->
+                "Kemampuan gambar model $model belum diketahui: gambar " +
+                    "terlampir mungkin tidak dikenali model ini."
+        }
 }
 
 /** One-or-two-line summary for the compact approval pop-up. The full

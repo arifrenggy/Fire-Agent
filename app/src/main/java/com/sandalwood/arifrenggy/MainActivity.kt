@@ -6,6 +6,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -40,6 +42,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -59,7 +63,9 @@ import com.termux.view.TerminalViewClient
 import java.io.File
 import org.json.JSONObject
 import kotlin.concurrent.thread
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // Light, calm palette following the reference screenshots.
 val Bg = Color(0xFFF7F7F5)
@@ -673,8 +679,15 @@ fun ToolCallsCard(text: String) {
 fun LiveToolCallCard(call: Runtime.ToolCall) = CollapsibleToolCallCard(call)
 
 
-/** A file picked in chat, not yet copied into Ubuntu. */
-data class PendingAttachment(val uri: Uri, val name: String, val size: Long)
+/** A file picked in chat, not yet copied into Ubuntu. Image
+ *  attachments carry mime and pixel dimensions for the engine. */
+data class PendingAttachment(val uri: Uri, val name: String, val size: Long,
+                             val mime: String = "", val width: Int = 0,
+                             val height: Int = 0) {
+    val isImage: Boolean get() =
+        Uploads.isImageMime(mime) || Uploads.isImageName(name)
+    val isVisionImage: Boolean get() = Uploads.isVisionImageName(name)
+}
 
 fun queryAttachment(ctx: Context, uri: Uri): PendingAttachment {
     var name = uri.lastPathSegment ?: "file"
@@ -693,7 +706,64 @@ fun queryAttachment(ctx: Context, uri: Uri): PendingAttachment {
             }
         }
     }
-    return PendingAttachment(uri, Uploads.safeName(name), size)
+    val safe = Uploads.safeName(name)
+    val mime = runCatching { ctx.contentResolver.getType(uri) }
+        .getOrNull()?.takeIf { it.isNotBlank() } ?: Uploads.mimeForName(safe)
+    var width = 0
+    var height = 0
+    if (Uploads.isImageMime(mime) || Uploads.isImageName(safe)) {
+        // Bounds only: no full decode just to learn the dimensions.
+        runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                width = opts.outWidth; height = opts.outHeight
+            }
+        }
+    }
+    return PendingAttachment(uri, safe, size, mime, width, height)
+}
+
+/** Sampled thumbnail decode: bounds first, then the largest power
+ *  of two that keeps both sides at or above the target, so a
+ *  50 MP photo never lands in memory at full size for a chip. */
+fun decodeThumbnail(open: () -> java.io.InputStream?,
+                    targetPx: Int = 192): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        ?: return null
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= targetPx &&
+           bounds.outHeight / (sample * 2) >= targetPx) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return open()?.use { BitmapFactory.decodeStream(it, null, opts) }
+}
+
+/** Attachment thumbnail, decoded off the main thread and keyed by
+ *  [key] so scrolling a chat does not re-decode the same image. */
+@Composable
+fun AttachmentThumbnail(key: String, description: String,
+                        modifier: Modifier = Modifier,
+                        open: () -> java.io.InputStream?) {
+    val bitmap by produceState<Bitmap?>(null, key) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { decodeThumbnail(open) }.getOrNull()
+        }
+    }
+    val bmp = bitmap
+    if (bmp != null) {
+        Image(bmp.asImageBitmap(), contentDescription = description,
+            contentScale = ContentScale.Crop,
+            modifier = modifier.clip(RoundedCornerShape(10.dp)))
+    } else {
+        Box(modifier.clip(RoundedCornerShape(10.dp)).background(Line),
+            contentAlignment = Alignment.Center) {
+            Text("▤", color = Dim)
+        }
+    }
 }
 
 /** Copy picked files into /root/workspace/uploads/<session-id>/ inside
@@ -701,7 +771,7 @@ fun queryAttachment(ctx: Context, uri: Uri): PendingAttachment {
  *  the message is held instead of claiming the file was sent. */
 fun copyAttachmentsToUbuntu(ctx: Context, sessionId: String,
                             attachments: List<PendingAttachment>):
-        Result<List<String>> {
+        Result<List<AttachmentMeta>> {
     if (!Engine.installed(ctx))
         return Result.failure(IllegalStateException(
             "Ubuntu belum terpasang, lampiran belum bisa disalin."))
@@ -712,7 +782,7 @@ fun copyAttachmentsToUbuntu(ctx: Context, sessionId: String,
             "Folder lampiran di Ubuntu tidak bisa dibuat."))
     val used = (dir.list()?.toSet() ?: emptySet()).toMutableSet()
     val written = mutableListOf<File>()
-    val paths = mutableListOf<String>()
+    val copied = mutableListOf<AttachmentMeta>()
     try {
         for (attachment in attachments) {
             val name = Uploads.uniqueName(used, attachment.name)
@@ -722,10 +792,10 @@ fun copyAttachmentsToUbuntu(ctx: Context, sessionId: String,
             val input = ctx.contentResolver.openInputStream(attachment.uri)
                 ?: throw IllegalStateException(
                     "File ${attachment.name} tidak bisa dibaca.")
+            var total = 0L
             input.use { stream ->
                 dest.outputStream().use { out ->
                     val buffer = ByteArray(64 * 1024)
-                    var total = 0L
                     while (true) {
                         val read = stream.read(buffer)
                         if (read < 0) break
@@ -737,9 +807,14 @@ fun copyAttachmentsToUbuntu(ctx: Context, sessionId: String,
                     }
                 }
             }
-            paths += "/root/workspace/uploads/$dirName/$name"
+            copied += AttachmentMeta(
+                name = name,
+                path = "/root/workspace/uploads/$dirName/$name",
+                mime = attachment.mime.ifBlank { Uploads.mimeForName(name) },
+                size = total,
+                width = attachment.width, height = attachment.height)
         }
-        return Result.success(paths)
+        return Result.success(copied)
     } catch (e: Exception) {
         written.forEach { runCatching { it.delete() } }
         return Result.failure(e)
@@ -812,7 +887,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         thread {
             // Copy attachments first. If copying fails the message is
             // held: input and chips stay, nothing is persisted as sent.
-            val copied = if (pending.isEmpty()) Result.success(emptyList<String>())
+            val copied = if (pending.isEmpty())
+                    Result.success(emptyList<AttachmentMeta>())
                 else copyAttachmentsToUbuntu(ctx, session.id, pending)
             copyingAttachments = false
             if (copied.isFailure) {
@@ -824,7 +900,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 ChatRunState.backgroundSessionId = null
                 return@thread
             }
-            val sentText = Uploads.messageWithAttachments(
+            val sentText = Uploads.messageWithAttachmentMeta(
                 text, copied.getOrThrow())
             input = ""; attachments = emptyList(); attachmentError = ""
             // Persist by session id against a fresh read, so this run can
@@ -1065,11 +1141,43 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 if (m.role == "tool") {
                     if (store.showToolCalls) ToolCallsCard(m.text)
                 } else if (m.role == "user") {
+                    val paths = Uploads.attachmentPathsInMessage(m.text)
                     Row(Modifier.fillMaxWidth(), Arrangement.End) {
                         Box(Modifier.fillMaxWidth(0.82f)
                             .clip(RoundedCornerShape(24.dp)).background(Bubble)
                             .padding(horizontal = 18.dp, vertical = 13.dp)) {
-                            Text(m.text, fontSize = 16.sp, lineHeight = 23.sp)
+                            Column(verticalArrangement =
+                                    Arrangement.spacedBy(8.dp)) {
+                                val shown =
+                                    Uploads.displayTextWithoutAttachments(m.text)
+                                if (shown.isNotBlank())
+                                    Text(shown, fontSize = 16.sp,
+                                        lineHeight = 23.sp)
+                                paths.forEach { path ->
+                                    val name = path.substringAfterLast('/')
+                                    if (Uploads.isImageName(name)) {
+                                        AttachmentThumbnail(
+                                            key = path,
+                                            description =
+                                                "Gambar terlampir $name",
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(180.dp)) {
+                                            File(Engine.rootfs(ctx),
+                                                path.removePrefix("/"))
+                                                .takeIf { it.isFile }
+                                                ?.inputStream()
+                                        }
+                                        Text(name, color = Dim,
+                                            fontSize = 12.sp, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis)
+                                    } else {
+                                        Text("▤ $name", color = Dim,
+                                            fontSize = 13.sp, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {
@@ -1121,10 +1229,13 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         } else {
             val label = Provider.entries
                 .firstOrNull { it.id == chatProvider }?.label ?: chatProvider
+            val visionMarker = VisionModels.marker(chatProvider, chatModel)
             OutlinedButton(onClick = { pickerOpen = true },
                 shape = RoundedCornerShape(20.dp)) {
                 Text("▦ " + (if (chatModel.isBlank())
-                        "Pilih model" else "$chatModel · $label") + "  ▾",
+                        "Pilih model" else "$chatModel · $label" +
+                            if (visionMarker.isBlank()) ""
+                            else " · $visionMarker") + "  ▾",
                     fontSize = 13.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis)
             }
@@ -1152,12 +1263,27 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     .background(Bubble)
                     .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text("▤", fontSize = 16.sp)
+                    if (attachment.isImage) {
+                        AttachmentThumbnail(
+                            key = attachment.uri.toString(),
+                            description =
+                                "Pratinjau gambar ${attachment.name}",
+                            modifier = Modifier.size(48.dp)) {
+                            ctx.contentResolver
+                                .openInputStream(attachment.uri)
+                        }
+                    } else {
+                        Text("▤", fontSize = 16.sp)
+                    }
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(attachment.name, fontSize = 14.sp, maxLines = 1,
                             overflow = TextOverflow.Ellipsis)
-                        Text(Uploads.formatSize(attachment.size),
+                        Text(Uploads.formatSize(attachment.size) +
+                                if (attachment.width > 0 &&
+                                        attachment.height > 0)
+                                    " · ${attachment.width}x${attachment.height}"
+                                else "",
                             color = Dim, fontSize = 12.sp)
                     }
                     TextButton(onClick = {
@@ -1168,6 +1294,26 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     }, enabled = !copyingAttachments) { Text("Hapus") }
                 }
             }
+            if (attachments.any { it.isVisionImage })
+                VisionModels.imageWarning(chatProvider, chatModel)
+                    ?.let { warning ->
+                        Text("⚠ $warning", color = Accent,
+                            fontSize = 12.sp, lineHeight = 17.sp)
+                    }
+            if (attachments.any { it.isImage && !it.isVisionImage })
+                Text("⚠ Format gambar selain jpg, png, webp, gif " +
+                    "tidak dikirim ke model sebagai gambar; file " +
+                    "tetap disalin ke workspace.",
+                    color = Accent, fontSize = 12.sp,
+                    lineHeight = 17.sp)
+            if (attachments.count { it.isVisionImage } > 4 ||
+                    attachments.any { it.isVisionImage &&
+                        it.size > 5L * 1024 * 1024 })
+                Text("⚠ Ke model vision maksimal 4 gambar dan " +
+                    "5 MB per gambar; sisanya tetap ada di workspace " +
+                    "tapi tidak ikut terkirim ke model.",
+                    color = Accent, fontSize = 12.sp,
+                    lineHeight = 17.sp)
             Text("Lampiran disalin ke /root/workspace/uploads/ saat " +
                 "pesan dikirim. Maksimal 10 file, 25 MB per file.",
                 color = Dim, fontSize = 12.sp)

@@ -55,6 +55,8 @@ from fire_engine.tool_calls import (  # noqa: E402
     answer_claims_done, normalize_tool_call, parse_text_tool_calls,
     request_needs_tools)
 from fire_engine.tools_schema import TOOLS  # noqa: E402
+from fire_engine.vision import (  # noqa: E402
+    image_attachment_paths, prepare_messages)
 from fire_engine.ui_validation import (  # noqa: E402
     ANDROID_UI_ACTIONS, ANDROID_UI_GLOBALS, _ui_coord,
     validate_android_ui)
@@ -64,7 +66,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.4.7"
+VERSION = "0.4.8"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -1974,7 +1976,8 @@ def stream_completion(route, messages, emit, tools=None, tool_choice=None):
         raise GatewayError(
             "Antigravity memakai login akun Google lewat Terminal (agy); "
             "gateway belum bisa memakai tokennya. Pilih Groq, OpenRouter, atau OpenCode.")
-    payload = {"model": model, "messages": messages,
+    payload = {"model": model,
+               "messages": prepare_messages(messages, provider, model),
                "tools": tools if tools is not None else TOOLS, "stream": True}
     if tool_choice:
         payload["tool_choice"] = tool_choice
@@ -2817,7 +2820,11 @@ def agent_loop(request, run, emit):
     # A cached text answer must never stand in for an action: the
     # phone saw fabricated 'selesai' answers replayed with no tool
     # ever running. Action requests always reach the model/tools.
-    cached = None if needs_tools else cache_lookup(routes, messages, config)
+    has_image = any(image_attachment_paths(m.get("content", ""))
+                    for m in messages if m.get("role") == "user"
+                    and isinstance(m.get("content"), str))
+    cached = None if needs_tools or has_image else cache_lookup(
+        routes, messages, config)
     if cached:
         emit({"type": "note",
               "text": "Jawaban dari cache lokal (pertanyaan dan model sama)."})
