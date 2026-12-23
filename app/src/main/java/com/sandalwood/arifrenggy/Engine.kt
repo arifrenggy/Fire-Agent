@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.3.9"
+    const val ENGINE_VERSION = "0.3.10"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -300,6 +300,12 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Perbaikan 0.3.10: izin ACCESS_NETWORK_STATE ditambahkan dan
+          status jaringan tidak lagi menggagalkan chat; agent wajib
+          memverifikasi hasil kerja dengan bukti sebelum bilang
+          selesai, dan server lokal (mis. php artisan serve) dibuka
+          dari browser HP di http://127.0.0.1:<port> karena Ubuntu
+          berbagi jaringan HP yang sama.
         - Heartbeat engine tiap 10 detik, restart otomatis bila crash.
           Buktinya di /root/.fire-agent/heartbeat.json (diperbarui mesin
           tiap 10 detik); monitornya sendiri ada di aplikasi Android,

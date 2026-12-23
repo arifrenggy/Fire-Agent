@@ -287,4 +287,28 @@ class CoreTest {
             file.delete()
         }
     }
+
+    @Test fun systemPromptRequiresVerificationAndServeRules() {
+        // 0.3.10: the inside agent claimed Laravel done without
+        // writing/verifying files and said a 127.0.0.1 serve could
+        // not be opened from the phone. The prompt must forbid both,
+        // including starting a second serve over a forgotten first.
+        val t = SystemPrompt.TEXT
+        assertTrue(t.contains("Verification protocol"))
+        assertTrue(t.contains("does NOT write any file"))
+        assertTrue(t.contains("belum diverifikasi"))
+        assertTrue(t.contains("--no-interaction"))
+        assertTrue(t.contains("http://127.0.0.1:<port>"))
+        assertTrue(t.contains("already running"))
+        assertTrue(t.contains("stop the old one first"))
+        assertTrue(t.contains("nohup php artisan serve"))
+        // PhoneStatus reads ConnectivityManager, which needs this
+        // manifest permission or every chat dies (0.3.9 bug).
+        val manifest = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"))
+            .firstOrNull { it.exists() }?.readText().orEmpty()
+        assertTrue(manifest.contains(
+            "android.permission.ACCESS_NETWORK_STATE"))
+    }
 }

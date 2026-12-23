@@ -376,10 +376,19 @@ object PhoneStatus {
         val external = runCatching {
             StatFs(Environment.getExternalStorageDirectory().absolutePath)
         }.getOrNull()
-        val cm = c.getSystemService(Context.CONNECTIVITY_SERVICE)
-            as ConnectivityManager
-        val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        // ConnectivityManager throws SecurityException without
+        // ACCESS_NETWORK_STATE; a missing permission must degrade the
+        // network field, never fail the whole chat (0.3.9 bug: every
+        // message died with that exception via settingsSnapshot).
+        val cm = runCatching {
+            c.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as ConnectivityManager
+        }.getOrNull()
+        val caps = runCatching {
+            cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        }.getOrNull()
         val network = when {
+            cm == null -> "tidak diketahui"
             caps == null -> "tidak ada"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ->
@@ -402,7 +411,9 @@ object PhoneStatus {
             .put("phoneStorageAvailableMb",
                 external?.let { mb(it.availableBytes) } ?: -1)
             .put("network", network)
-            .put("networkMetered", cm.isActiveNetworkMetered)
+            .put("networkMetered",
+                runCatching { cm?.isActiveNetworkMetered == true }
+                    .getOrDefault(false))
             .put("dataQuota", "tidak diketahui (Android tidak membuka kuota)")
             .put("updatedAt", System.currentTimeMillis() / 1000)
     }
@@ -594,7 +605,12 @@ class Store(c: Context) {
             .put("denyCommands", linesJson(denyCommands))
             .put("pluginAllowHashes", linesJson(pluginAllowHashes))
             .put("allowedDomains", linesJson(allowedDomains))
-            .put("phoneStatus", PhoneStatus.snapshot(appContext))
+            .put("phoneStatus", runCatching {
+                PhoneStatus.snapshot(appContext)
+            }.getOrElse {
+                JSONObject().put("available", false)
+                    .put("error", it.message ?: "tidak terbaca")
+            })
             .put("currentSessionId", currentSessionId)
             .put("writableKeys", JSONArray(AgentSettings.writableKeys))
     }

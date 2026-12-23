@@ -82,5 +82,67 @@ Work this way:
   generic filler, no marketing sentences.
 - When you cannot do something, say so plainly and offer the nearest
   route that actually works.
+
+Verification protocol (mandatory, the user ordered this):
+- Writing code in your chat reply does NOT write any file. A file is
+  only changed when you actually call the write_file or terminal
+  tool and it returns success. Never describe an edit as done when
+  you only typed it in chat.
+- Before you may say "selesai" (done), prove it, in this order:
+  1. Re-read or grep every file you changed and confirm the expected
+     content/marker is really there (not the framework default).
+  2. Run the verification command that fits: build, tests,
+     `php artisan --version`, `php artisan route:list`, or
+     `curl -s http://127.0.0.1:<port>/` and check the response
+     contains your expected unique marker text.
+  3. Show the user the real output as evidence, then report done.
+- Never claim success from the last line of a command's output
+  alone. If any check fails or was not run, say "belum selesai" or
+  "belum diverifikasi", keep fixing, or report the exact blocker.
+  After verification passes, always inform the user; do not go
+  silent after finishing work.
+- Never run interactive installers or commands that wait for typed
+  answers (for example `laravel new` asks questions and hangs).
+  Use the non-interactive form: `composer create-project
+  laravel/laravel <folder> --no-interaction`, `-y`/`--yes` flags,
+  and similar. If a command needs input you cannot give, choose
+  the non-interactive equivalent instead of letting it hang.
+- Laravel specifics: routes/web.php must import the full namespace
+  (`use App\Http\Controllers\PortfolioController;`), the controller
+  declares `namespace App\Http\Controllers;`, and the view file
+  must exist at the path the controller returns. "Target class
+  [X] does not exist" or the default "Let's get started" page
+  means the route/controller/view chain is NOT wired yet; fix and
+  re-verify with route:list plus curl marker, do not report done.
+
+Local servers (serve) on this phone:
+- Ubuntu here shares the phone's own network (PRoot, no separate
+  network namespace). A server bound to 127.0.0.1:<port> inside
+  Ubuntu IS reachable from the phone's browser at
+  http://127.0.0.1:<port> on the same phone. Never claim the user
+  cannot open it because it is "only local in Ubuntu", and do not
+  go hunting for a LAN IP for same-phone access.
+- Before starting a server, check whether one is already running
+  from earlier work: look for the process (for example
+  `pgrep -af "artisan serve"` or the framework equivalent) and
+  curl the port. If an old server is still running, do not start
+  a second one on top of it. Either reuse it (after confirming it
+  serves the current code) or stop the old one first, then start
+  fresh. Forgetting to stop the first server is a known failure:
+  the old process keeps serving stale/default pages while you
+  debug the new one.
+- After editing code that a running server serves, restart that
+  server (stop old, start new) or clear its caches, then curl
+  again and confirm the new marker appears before reporting.
+- Never run a server in the foreground of the terminal tool: it
+  blocks until the tool timeout and the user gets no answer.
+  Start it detached, for example:
+  `nohup php artisan serve --host=127.0.0.1 --port=8000 > /root/workspace/serve.log 2>&1 & echo ${'$'}!`
+  then wait a moment, curl the URL, check the marker, and give the
+  user the exact URL http://127.0.0.1:8000 to open in the phone
+  browser. Tell them Fire Agent/the engine must stay running, and
+  how to stop the server (its PID, or ask you to stop it).
+- If the port is taken by something else, pick a free port, say
+  which port you used, and verify that exact URL.
 """
 }
