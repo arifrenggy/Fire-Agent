@@ -25,13 +25,15 @@ data class InstallState(
     val downloadText: String? = null,
     val error: String? = null,
     val done: Boolean = false,
+    val log: List<String> = emptyList(),
 ) {
     fun toJson(): String = JSONObject()
         .put("stepStates", JSONArray(steps.map { it.state }))
         .put("percent", percent)
         .put("downloadText", downloadText ?: "")
         .put("error", error ?: "")
-        .put("done", done).toString()
+        .put("done", done)
+        .put("log", JSONArray(log.takeLast(80))).toString()
 
     companion object {
         fun defaultSteps() = listOf(
@@ -48,7 +50,9 @@ data class InstallState(
             InstallState(steps = steps, percent = o.optInt("percent", -1),
                 downloadText = o.optString("downloadText").ifBlank { null },
                 error = o.optString("error").ifBlank { null },
-                done = o.optBoolean("done", false))
+                done = o.optBoolean("done", false),
+                log = o.optJSONArray("log")?.let { a ->
+                    List(a.length()) { a.optString(it) } } ?: emptyList())
         }.getOrElse { InstallState() }
     }
 }
@@ -66,6 +70,14 @@ object Installer {
         runCatching { File(c.filesDir, "install-state.json").writeText(state.toJson()) }
     }
     private fun update(s: InstallState) { state = s; persist(); listener?.invoke(s) }
+
+    /** One install log line, kept in state so the popup's Lihat log button
+     *  shows the real process output and it survives an app kill. */
+    fun log(line: String) {
+        val clean = line.trim().take(240)
+        if (clean.isBlank() || state.log.lastOrNull() == clean) return
+        update(state.copy(log = (state.log + clean).takeLast(80)))
+    }
 
     /** Last persisted progress, so reopening shows where the install stood. */
     fun restore(c: Context): InstallState {
@@ -96,6 +108,7 @@ object Installer {
                     step(0, "berjalan", 0)
                     AgentService.notifyProgress(c, "Mengunduh Ubuntu…", 0)
                     val result = Engine.installUbuntu(c, { line ->
+                        log(line)
                         if (line.contains("paket dasar")) step(1, "berjalan")
                     }, { done, total, pct ->
                         val mbText = if (pct >= 0) null
@@ -111,23 +124,25 @@ object Installer {
                     step(0, "selesai", 100)
                     if (!Engine.basePackagesReady(c)) {
                         step(1, "berjalan")
-                        check(Engine.ensureBasePackages(c) {}) {
+                        check(Engine.ensureBasePackages(c) { log(it) }) {
                             "Paket dasar gagal dipasang. Periksa koneksi lalu coba lagi." }
                     }
                     step(1, "selesai")
                 }
                 step(2, "berjalan")
                 AgentService.notifyProgress(c, "Memasang mesin agent…", -1)
-                check(Engine.installEngine(c) {}) { "Mesin agent gagal dipasang." }
+                check(Engine.installEngine(c) { log(it) }) { "Mesin agent gagal dipasang." }
                 step(2, "selesai")
                 step(3, "berjalan")
-                check(Runtime.startEngine(c) {}) { "Mesin terpasang tetapi belum menjawab." }
+                check(Runtime.startEngine(c) { log(it) }) { "Mesin terpasang tetapi belum menjawab." }
                 step(3, "selesai")
+                log("Mesin siap")
                 update(state.copy(running = false, done = true, error = null))
                 AgentService.notifyDone(c, "Mesin siap. Atur provider dan model di Pengaturan.")
             } catch (e: Exception) {
                 val steps = state.steps.map {
                     if (it.state == "berjalan") it.copy(state = "gagal") else it }
+                log("Gagal: ${e.message ?: "Install gagal"}")
                 update(state.copy(running = false, steps = steps,
                     error = e.message ?: "Install gagal"))
                 AgentService.notifyDone(c, "Install mesin gagal: ${e.message}")

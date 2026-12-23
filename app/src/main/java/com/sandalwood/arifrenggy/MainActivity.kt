@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -267,6 +268,31 @@ fun EmptyState(title: String, body: String) {
     }
 }
 
+
+/** Scrollable, selectable process log with a copy button. Shared by the
+ *  machine install popup and the stage-0 9Router card. */
+@Composable
+fun LogPanel(lines: List<String>) {
+    val ctx = LocalContext.current
+    val scroll = rememberScrollState()
+    LaunchedEffect(lines.size) { scroll.animateScrollTo(scroll.maxValue) }
+    Column {
+        Box(Modifier.fillMaxWidth().heightIn(max = 200.dp)
+            .clip(RoundedCornerShape(16.dp)).background(Bubble)
+            .verticalScroll(scroll).padding(14.dp)) {
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                Text(if (lines.isEmpty()) "Log belum ada." else lines.joinToString("\n"),
+                    color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
+        if (lines.isNotEmpty())
+            TextButton(onClick = {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("log", lines.joinToString("\n")))
+            }) { Text("Salin log") }
+    }
+}
+
 @Composable
 fun InstallDialog(state: InstallState, onCancel: () -> Unit,
                   onRetry: () -> Unit, onClose: () -> Unit) {
@@ -274,6 +300,7 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
         containerColor = CardWhite, shape = RoundedCornerShape(28.dp),
         title = { Text("Menyiapkan mesin", fontWeight = FontWeight.SemiBold) },
         text = {
+            var showLog by remember { mutableStateOf(false) }
             Column {
                 Text("Ubuntu dan mesin agent dipasang otomatis di HP ini. " +
                     "Sekitar 30 MB plus paket dasar, sekali saja.", color = Dim)
@@ -286,6 +313,9 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
                         }, Modifier.width(30.dp), fontSize = 17.sp,
                             color = if (step.state == "gagal") Color(0xFFB3261E) else Ink)
                         Text(step.label, Modifier.weight(1f))
+                        if (step.state == "berjalan")
+                            CircularProgressIndicator(Modifier.size(16.dp),
+                                color = Dim, strokeWidth = 2.dp)
                         if (step.state == "berjalan") {
                             if (state.percent in 0..100) Text("${state.percent}%", color = Dim)
                             else state.downloadText?.let { Text(it, color = Dim) }
@@ -294,12 +324,21 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
                 }
                 if (state.running) {
                     Spacer(Modifier.height(10.dp))
-                    if (state.percent in 0..100)
+                    val current = state.steps.firstOrNull { it.state == "berjalan" }
+                    if (current != null)
+                        Text("Sedang berjalan: ${current.label}", color = Dim, fontSize = 13.sp)
+                    Spacer(Modifier.height(6.dp))
+                    if (state.percent in 0..100 && state.steps.firstOrNull()?.state == "berjalan")
                         LinearProgressIndicator(progress = { state.percent / 100f },
                             modifier = Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
-                    else if (state.downloadText != null)
+                    else
                         LinearProgressIndicator(Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
                 }
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = { showLog = !showLog }) {
+                    Text(if (showLog) "Sembunyikan log" else "Lihat log")
+                }
+                if (showLog) LogPanel(state.log)
                 state.error?.let {
                     Spacer(Modifier.height(12.dp))
                     Text(it, color = Color(0xFFB3261E))
@@ -618,34 +657,85 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
 
 /** Plan v3 stage 0, run by Arif on the phone: install the real 9Router,
  *  start it on localhost only, log in, make the local key, list models,
- *  and prove one free model answers. Log is selectable for copying. */
+ *  and prove one free model answers. While a step runs the card shows a
+ *  loading bar, the install stage checklist, and a Lihat log button. */
 @Composable
 fun NineRouterStage0() {
     val ctx = LocalContext.current
     var busy by remember { mutableStateOf(false) }
+    var action by remember { mutableStateOf("") }
+    var stage by remember { mutableStateOf("") }
     var status by remember { mutableStateOf(
         when {
             NineRouter.up() -> "9Router jalan di 127.0.0.1:${NineRouter.PORT}"
             NineRouter.installed(ctx) -> "9Router ${NineRouter.VERSION} terpasang, belum jalan"
             else -> "9Router belum terpasang"
         }) }
-    var log by remember { mutableStateOf("") }
+    var logLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showLog by remember { mutableStateOf(false) }
+    var visitedStages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val installStages = listOf(
+        "Memeriksa Node.js yang sudah ada", "Mengunduh Node.js 22 LTS ARM64",
+        "Memverifikasi checksum Node.js", "Mengekstrak Node.js",
+        "Memasang 9Router ${NineRouter.VERSION} (sekitar 75 MB)",
+        "Memeriksa versi 9Router", "Selesai")
     fun run(label: String, block: ((String) -> Unit) -> String) {
         if (busy) return
-        busy = true; status = "$label…"
+        busy = true; action = label; stage = ""; status = "$label…"
+        visitedStages = emptySet()
+        showLog = true
         thread {
             val lines = mutableListOf<String>()
             val result = runCatching { block { line ->
-                lines += line; log = lines.takeLast(30).joinToString("\n") } }
+                val clean = line.trim()
+                if (clean.startsWith("[tahap]")) {
+                    stage = clean.removePrefix("[tahap]").trim()
+                    visitedStages = visitedStages + stage
+                }
+                if (clean.isNotBlank()) {
+                    lines += clean.take(240)
+                    logLines = lines.takeLast(200)
+                }
+            } }
             status = result.getOrElse { it.message ?: "$label gagal" }
+            if (result.isSuccess && label == "Memasang 9Router") stage = "Selesai"
             busy = false
         }
     }
     SettingsCard {
         SettingsRow("⬢", "Uji tahap 0 · 9Router asli", status)
+        if (busy) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), color = Dim, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(stage.ifBlank { "$action…" }, fontSize = 14.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
+                if (action == "Memasang 9Router") {
+                    Spacer(Modifier.height(10.dp))
+                    val at = installStages.indexOf(stage)
+                    installStages.forEachIndexed { i, name ->
+                        Row(Modifier.padding(vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(when {
+                                i == at && stage != "Selesai" -> "…"
+                                name in visitedStages && i < at -> "✓"
+                                stage == "Selesai" && name in visitedStages -> "✓"
+                                i < at -> "–"
+                                else -> "○"
+                            }, Modifier.width(28.dp), color = Dim)
+                            Text(name, color = if (i == at) Ink else Dim, fontSize = 14.sp)
+                        }
+                    }
+                }
+            }
+        }
         HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
         SettingsRow("↓", "Pasang Node 22 + 9Router ${NineRouter.VERSION}",
-            "Unduhan sekitar 75 MB lebih, pakai data seluler") {
+            if (busy) "Sedang berjalan, tunggu sampai selesai"
+            else "Unduhan sekitar 75 MB lebih, pakai data seluler") {
             run("Memasang 9Router") { onLine ->
                 check(NineRouter.install(ctx, onLine)) { "9Router gagal dipasang. Lihat log di bawah." }
                 "9Router ${NineRouter.VERSION} terpasang"
@@ -679,11 +769,14 @@ fun NineRouterStage0() {
                 "Tahap 0 lulus · " + NineRouter.testFreeModel(key, models, onLine).getOrThrow()
             }
         }
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("☰", if (showLog) "Sembunyikan log" else "Lihat log",
+            if (logLines.isEmpty()) "Log proses tampil di sini saat langkah berjalan"
+            else "${logLines.size} baris log terakhir") { showLog = !showLog }
     }
-    if (log.isNotBlank())
-        androidx.compose.foundation.text.selection.SelectionContainer {
-            Text(log, color = Dim, fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+    if (showLog)
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            LogPanel(logLines)
         }
 }
 

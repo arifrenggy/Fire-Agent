@@ -79,7 +79,7 @@ didata di tahap layar yang memakainya.
 
 Tahap 1 tidak dimulai sebelum tahap 0 lulus.
 
-## Keadaan tahap 0 (0.2.2)
+## Keadaan tahap 0 (0.2.3)
 
 Alat ujinya sudah ada di aplikasi, Pengaturan > Mesin > Uji tahap 0:
 
@@ -96,3 +96,10 @@ Alat ujinya sudah ada di aplikasi, Pengaturan > Mesin > Uji tahap 0:
 
 Chat masih memakai Fire Engine sampai tahap 0 lulus di HP. Hasil uji
 Arif (status + log) adalah bukti penutup tahap 0.
+
+Sejak 0.2.3 kartu uji tahap 0 menampilkan loading saat langkah berjalan:
+spinner, bar progres, tahap install yang sedang berjalan (periksa Node,
+unduh Node 22 LTS, verifikasi checksum, ekstrak, pasang 9Router, periksa
+versi), dan tombol **Lihat log** dengan log yang bisa dipilih dan disalin.
+Popup install mesin juga punya tombol Lihat log yang sama; log-nya
+tersimpan, jadi tetap ada sesudah aplikasi ditutup.

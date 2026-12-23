@@ -49,14 +49,17 @@ object NineRouter {
         if (!Engine.installed(c)) { onLine("Ubuntu belum terpasang"); return false }
         val script = """
             set -e
+            echo "[tahap] Memeriksa Node.js yang sudah ada"
             major=${'$'}(node --version 2>/dev/null | sed 's/v\([0-9]*\).*/\1/')
             if [ -z "${'$'}major" ] || [ "${'$'}major" -lt 20 ] || ! command -v npm >/dev/null; then
-              echo "Memasang Node.js 22 ARM64…"
+              echo "[tahap] Mengunduh Node.js 22 LTS ARM64"
               cd /tmp
               curl -fsSL -o SHASUMS256.txt https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt
               file=${'$'}(grep 'linux-arm64.tar.gz${'$'}' SHASUMS256.txt | awk '{print ${'$'}2}')
-              curl -fsSL -O https://nodejs.org/dist/latest-v22.x/${'$'}file
+              curl -fL -o ${'$'}file https://nodejs.org/dist/latest-v22.x/${'$'}file
+              echo "[tahap] Memverifikasi checksum Node.js"
               grep " ${'$'}file${'$'}" SHASUMS256.txt | sha256sum -c -
+              echo "[tahap] Mengekstrak Node.js"
               rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack
               rm -f /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
               tar -xzf ${'$'}file -C /usr/local --strip-components=1
@@ -64,10 +67,12 @@ object NineRouter {
               hash -r
             fi
             node --version; npm --version
-            echo "Memasang 9Router $VERSION (sekitar 75 MB)…"
-            npm install -g 9router@$VERSION --no-audit --no-fund
+            echo "[tahap] Memasang 9Router $VERSION (sekitar 75 MB)"
+            npm install -g 9router@$VERSION --no-audit --no-fund --loglevel=info
             hash -r
+            echo "[tahap] Memeriksa versi 9Router"
             9router --version
+            echo "[tahap] Selesai"
             echo "9Router terpasang"
         """.trimIndent()
         return Engine.runShell(c, script, onLine) && installed(c)
