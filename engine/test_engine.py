@@ -1087,7 +1087,8 @@ class EngineTest(unittest.TestCase):
             result = engine.agent_loop(
                 {"routes": [{"provider": "openrouter", "model": "m"}],
                  "messages": [{"role": "user", "content": "buat app.py"}],
-                 "system": "sistem", "settings": {},
+                 "system": "sistem",
+                 "settings": {"workingDirectory": folder + "/workspace"},
                  "sessionId": "uji-verifikasi",
                  "requestId": "req-verifikasi"},
                 run, events.append)
