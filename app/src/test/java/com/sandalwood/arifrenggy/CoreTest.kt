@@ -21,6 +21,17 @@ class CoreTest {
         assertTrue(TarSafety.isSafe(dest, "etc/os-release"))
         assertFalse(TarSafety.isSafe(dest, "../escape"))
     }
+    @Test fun sessionsPruneEmptyDraftsAndSortNewestFirst() {
+        val old = ChatSession("1000", "lama",
+            mutableListOf(ChatMessage("user", "a", 1000)))
+        val newer = ChatSession("2000", "baru",
+            mutableListOf(ChatMessage("user", "b", 5000)))
+        val draft = ChatSession("3000", "Chat baru")
+        val otherDraft = ChatSession("4000", "Chat baru")
+        val kept = Sessions.pruneEmpty(
+            listOf(old, draft, newer, otherDraft), keepId = "3000")
+        assertEquals(listOf("3000", "2000", "1000"), kept.map { it.id })
+    }
     @Test fun installStepsCoverPopup() {
         assertEquals(4, InstallState.defaultSteps().size)
     }

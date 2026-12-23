@@ -211,8 +211,17 @@ object Runtime {
         }
     }
 
+    @Volatile private var activeChat: HttpURLConnection? = null
+    @Volatile private var activeRequestId: String = ""
+    @Volatile private var stopRequested: String = ""
+
     fun stop(c: Context, requestId: String) {
+        stopRequested = requestId
         runCatching { post(c, "/stop", JSONObject().put("requestId", requestId)) }
+        // Also drop the stream itself: if the provider call is hanging,
+        // the engine may not reach its next stop check for a long time,
+        // and the user must get the send button back now.
+        if (activeRequestId == requestId) activeChat?.disconnect()
     }
 
     data class Approval(val id: String, val command: String)
@@ -237,25 +246,51 @@ object Runtime {
         conn.requestMethod = "POST"
         conn.connectTimeout = 5000; conn.readTimeout = 0
         conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("Connection", "close")
         conn.setRequestProperty("X-Sandalwood-Token", store.bridgeToken)
         conn.doOutput = true
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
-        check(conn.responseCode == 200) { "Mesin menolak chat (${conn.responseCode})" }
-        var failure: String? = null
-        conn.inputStream.bufferedReader().forEachLine { line ->
-            if (!line.startsWith("data:")) return@forEachLine
-            val event = runCatching { JSONObject(line.removePrefix("data:").trim()) }
-                .getOrNull() ?: return@forEachLine
-            when (event.optString("type")) {
-                "delta" -> onDelta(event.optString("text"))
-                "note", "tool" -> onNote(event.optString("text"))
-                "approval" -> onApproval(requestId,
-                    Approval(event.optString("id"), event.optString("command")))
-                "error" -> failure = event.optString("text")
+        activeChat = conn; activeRequestId = requestId
+        try {
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            check(conn.responseCode == 200) { "Mesin menolak chat (${conn.responseCode})" }
+            var failure: String? = null
+            var finished = false
+            // Stop reading at the done/error event instead of waiting for
+            // EOF: a keep-alive stream may stay open after the answer is
+            // complete, which left the stop button stuck on screen.
+            conn.inputStream.bufferedReader().use { reader ->
+                while (!finished) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val event = runCatching {
+                        JSONObject(line.removePrefix("data:").trim()) }
+                        .getOrNull() ?: continue
+                    when (event.optString("type")) {
+                        "delta" -> onDelta(event.optString("text"))
+                        "note", "tool" -> onNote(event.optString("text"))
+                        "approval" -> onApproval(requestId,
+                            Approval(event.optString("id"), event.optString("command")))
+                        "error" -> { failure = event.optString("text"); finished = true }
+                        "done" -> finished = true
+                    }
+                }
             }
+            if (stopRequested == requestId) {
+                onNote("Dihentikan pengguna.")
+                return@runCatching requestId
+            }
+            failure?.let { error(it) }
+            requestId
+        } catch (e: Exception) {
+            if (stopRequested == requestId) {
+                onNote("Dihentikan pengguna.")
+                requestId
+            } else throw e
+        } finally {
+            if (activeRequestId == requestId) { activeChat = null; activeRequestId = "" }
+            if (stopRequested == requestId) stopRequested = ""
+            conn.disconnect()
         }
-        failure?.let { error(it) }
-        requestId
     }
 }
 

@@ -99,8 +99,19 @@ fun App() {
     var showInstall by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    var sessions by remember { mutableStateOf(store.loadSessions()) }
-    var currentId by remember { mutableStateOf(sessions.firstOrNull()?.id) }
+    var sessions by remember {
+        mutableStateOf(store.loadSessions().ifEmpty {
+            // Always open on a real, saved session so the first message
+            // has somewhere to persist.
+            val first = ChatSession(System.currentTimeMillis().toString(), "Chat baru")
+            mutableListOf(first).also { store.saveSessions(it) }
+        })
+    }
+    var currentId by remember {
+        mutableStateOf(sessions.firstOrNull { it.id == store.currentSessionId }?.id
+            ?: sessions.firstOrNull()?.id)
+    }
+    LaunchedEffect(currentId) { currentId?.let { store.currentSessionId = it } }
     var search by remember { mutableStateOf("") }
 
     DisposableEffect(Unit) {
@@ -134,8 +145,13 @@ fun App() {
             onClose = { showInstall = false })
     }
     fun newChat() {
+        // Already on an untouched draft: stay there instead of stacking
+        // empty sessions that bury the real chats in the drawer.
+        val current = sessions.firstOrNull { it.id == currentId }
+        if (current != null && current.messages.isEmpty()) { page = Page.Chat; return }
         val s = ChatSession(System.currentTimeMillis().toString(), "Chat baru")
-        sessions = (listOf(s) + sessions).toMutableList(); currentId = s.id
+        sessions = Sessions.pruneEmpty(listOf(s) + sessions, s.id)
+        currentId = s.id
         store.saveSessions(sessions); page = Page.Chat
     }
     ModalNavigationDrawer(
@@ -161,7 +177,9 @@ fun App() {
                         Text("Belum ada obrolan tersimpan.", color = Dim)
                     LazyColumn(Modifier.weight(1f)) {
                         items(shown, key = { it.id }) { s ->
-                            DrawerRow("●", s.title, s.id == currentId) {
+                            DrawerRow("●", s.title, s.id == currentId,
+                                subtitle = if (s.messages.isEmpty()) "Belum ada pesan"
+                                    else "${s.messages.size} pesan tersimpan") {
                                 currentId = s.id; page = Page.Chat
                                 scope.launch { drawer.close() }
                             }
@@ -236,13 +254,18 @@ fun CircleButton(glyph: String, label: String, onClick: () -> Unit) {
 }
 
 @Composable
-fun DrawerRow(glyph: String, label: String, selected: Boolean, onClick: () -> Unit) {
+fun DrawerRow(glyph: String, label: String, selected: Boolean,
+              subtitle: String = "", onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
         .background(if (selected) Bubble else Color.Transparent)
         .clickable { onClick() }.padding(horizontal = 14.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(glyph, Modifier.width(34.dp), fontSize = 17.sp)
-        Text(label, fontSize = 17.sp, maxLines = 1)
+        Column {
+            Text(label, fontSize = 17.sp, maxLines = 1)
+            if (subtitle.isNotBlank())
+                Text(subtitle, fontSize = 12.sp, color = Dim, maxLines = 1)
+        }
     }
 }
 
@@ -376,30 +399,38 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         val session = current ?: return
         val text = input.trim(); if (text.isEmpty() || working) return
         input = ""; notes = emptyList(); streaming = ""
-        session.messages += ChatMessage("user", text)
-        if (session.title == "Chat baru") session.title = text.take(40)
-        store.saveSessions(sessions); onSessionsChanged()
+        // Persist by session id against a fresh read, so this run can
+        // never overwrite sessions created while it is working.
+        val history = store.appendMessage(session.id, ChatMessage("user", text))
+        onSessionsChanged()
         working = true
         val rid = java.util.UUID.randomUUID().toString()
         requestId = rid
-        val history = session.messages.toList()
         thread {
-            AgentService.start(ctx)
             val answer = StringBuilder()
-            val result = Runtime.chat(ctx, store, history, rid,
-                onDelta = { delta -> answer.append(delta); streaming = answer.toString() },
-                onNote = { note -> notes = (notes + note).takeLast(6) },
-                onApproval = { id, ap -> requestId = id; approval = id to ap })
-            val finalText = when {
-                answer.isNotBlank() -> answer.toString()
-                result.isFailure -> "Gagal: ${result.exceptionOrNull()?.message}"
-                else -> "Agent selesai tanpa jawaban tertulis."
+            try {
+                AgentService.start(ctx)
+                val result = Runtime.chat(ctx, store, history, rid,
+                    onDelta = { delta -> answer.append(delta); streaming = answer.toString() },
+                    onNote = { note -> notes = (notes + note).takeLast(6) },
+                    onApproval = { id, ap -> requestId = id; approval = id to ap })
+                val finalText = when {
+                    answer.isNotBlank() -> answer.toString()
+                    result.isFailure -> "Gagal: ${result.exceptionOrNull()?.message}"
+                    else -> "Agent selesai tanpa jawaban tertulis."
+                }
+                store.appendMessage(session.id, ChatMessage("agent", finalText))
+                AgentService.notifyDone(ctx, finalText)
+            } catch (e: Exception) {
+                runCatching {
+                    store.appendMessage(session.id,
+                        ChatMessage("agent", "Gagal: ${e.message}"))
+                }
+            } finally {
+                // The send button always comes back, whatever happened.
+                streaming = ""; working = false; approval = null
+                onSessionsChanged()
             }
-            session.messages += ChatMessage("agent", finalText)
-            store.saveSessions(sessions)
-            streaming = ""; working = false; approval = null
-            onSessionsChanged()
-            AgentService.notifyDone(ctx, finalText)
         }
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
@@ -437,6 +468,11 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 .padding(horizontal = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             contentPadding = PaddingValues(vertical = 12.dp)) {
+            if (current.messages.isEmpty() && !working) item {
+                Text("Obrolan baru. Tulis pesan di bawah untuk mulai; " +
+                    "obrolan sebelumnya ada di menu ☰, bagian Obrolan tersimpan.",
+                    color = Dim, fontSize = 14.sp, lineHeight = 20.sp)
+            }
             items(current.messages) { m ->
                 if (m.role == "user") {
                     Row(Modifier.fillMaxWidth(), Arrangement.End) {

@@ -15,7 +15,19 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 data class ChatMessage(val role: String, val text: String, val time: Long = System.currentTimeMillis())
-data class ChatSession(val id: String, var title: String, val messages: MutableList<ChatMessage> = mutableListOf())
+data class ChatSession(val id: String, var title: String, val messages: MutableList<ChatMessage> = mutableListOf()) {
+    val updatedAt: Long get() = messages.lastOrNull()?.time ?: id.toLongOrNull() ?: 0L
+}
+
+/** Sessions newest first; empty drafts other than the open one are dropped
+ *  so tapping "new chat" repeatedly cannot bury real chats under blanks. */
+object Sessions {
+    fun sorted(sessions: List<ChatSession>): MutableList<ChatSession> =
+        sessions.sortedByDescending { it.updatedAt }.toMutableList()
+
+    fun pruneEmpty(sessions: List<ChatSession>, keepId: String?): MutableList<ChatSession> =
+        sorted(sessions.filter { it.messages.isNotEmpty() || it.id == keepId })
+}
 
 enum class Provider(val id: String, val label: String, val needsKey: Boolean, val hint: String) {
     Groq("groq", "Groq", true, "API key dari console.groq.com"),
@@ -92,6 +104,12 @@ class Store(c: Context) {
         get() = prefs.getString("stage0Log", "") ?: ""
         set(v) = prefs.edit().putString("stage0Log", v).apply()
 
+    /** Which chat was open last, so reopening the app returns to it
+     *  instead of whichever session happens to sort first. */
+    var currentSessionId: String
+        get() = prefs.getString("currentSessionId", "") ?: ""
+        set(v) = prefs.edit().putString("currentSessionId", v).apply()
+
     fun apiKey(providerId: String): String =
         prefs.getString("key-$providerId", "")?.takeIf { it.isNotBlank() }
             ?.let { KeyVault.decrypt(it) } ?: ""
@@ -129,25 +147,46 @@ class Store(c: Context) {
     fun loadSessions(): MutableList<ChatSession> = runCatching {
         if (!file.exists()) return mutableListOf()
         val arr = JSONArray(file.readText())
-        MutableList(arr.length()) { i ->
+        Sessions.sorted(List(arr.length()) { i ->
             val o = arr.getJSONObject(i)
-            val msgs = o.getJSONArray("messages")
-            ChatSession(o.getString("id"), o.getString("title"),
+            val msgs = o.optJSONArray("messages") ?: JSONArray()
+            ChatSession(o.getString("id"), o.optString("title", "Chat baru"),
                 MutableList(msgs.length()) { j ->
                     val m = msgs.getJSONObject(j)
-                    ChatMessage(m.getString("role"), m.getString("text"), m.optLong("time"))
+                    ChatMessage(m.optString("role", "agent"), m.optString("text"),
+                        m.optLong("time"))
                 })
-        }
+        })
     }.getOrElse { mutableListOf() }
 
     fun saveSessions(sessions: List<ChatSession>) {
         val arr = JSONArray()
-        sessions.forEach { s ->
+        Sessions.sorted(sessions).forEach { s ->
             val msgs = JSONArray()
             s.messages.forEach { m -> msgs.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time)) }
             arr.put(JSONObject().put("id", s.id).put("title", s.title).put("messages", msgs))
         }
+        // Write-then-rename, with a direct-write fallback: a silent rename
+        // failure must never leave chats unsaved.
         val tmp = File(file.parentFile, "sessions.json.tmp")
-        tmp.writeText(arr.toString()); tmp.renameTo(file)
+        tmp.writeText(arr.toString())
+        if (!tmp.renameTo(file)) {
+            file.writeText(arr.toString())
+            tmp.delete()
+        }
+    }
+
+    /** Append one message to a session by id, reading the file fresh so a
+     *  run finishing late cannot overwrite sessions created meanwhile.
+     *  Returns the session's messages after the append. */
+    fun appendMessage(sessionId: String, message: ChatMessage): List<ChatMessage> {
+        val all = loadSessions()
+        val session = all.firstOrNull { it.id == sessionId }
+            ?: ChatSession(sessionId, "Chat baru").also { all.add(0, it) }
+        session.messages += message
+        if (message.role == "user" && session.title == "Chat baru")
+            session.title = message.text.take(40)
+        saveSessions(all)
+        return session.messages.toList()
     }
 }

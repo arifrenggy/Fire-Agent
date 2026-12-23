@@ -18,7 +18,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.1"
+VERSION = "0.2.5"
 PORT = 20129
 TOKEN = os.environ.get("SANDALWOOD_TOKEN", "")
 WORKSPACE = os.environ.get("SANDALWOOD_WORKSPACE", "/root/workspace")
@@ -348,6 +348,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
+            # No Content-Length is known for a stream, so the connection
+            # itself must end the response. Without this, HTTP/1.1
+            # keep-alive leaves the app reading forever after "done"
+            # and the stop button never turns back into send.
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
 
             def emit(event):

@@ -1,6 +1,10 @@
+import http.client
 import importlib.util
+import json
 import pathlib
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 
 spec = importlib.util.spec_from_file_location(
     "engine", pathlib.Path(__file__).parent.parent / "app/src/main/assets/engine.py")
@@ -66,6 +70,32 @@ class EngineTest(unittest.TestCase):
         self.assertIn("Waktu persetujuan habis", result)
         self.assertIn("tidak dijalankan", result)
         self.assertTrue(any(e["type"] == "note" for e in events))
+
+
+    def test_chat_stream_closes_after_done(self):
+        # Regression: HTTP/1.1 keep-alive with no Content-Length left the
+        # app reading forever after the answer, stop button stuck.
+        engine.TOKEN = ""
+        original = engine.agent_loop
+        engine.agent_loop = lambda request, run, emit: emit(
+            {"type": "delta", "text": "halo"})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("POST", "/chat",
+                         body=json.dumps({"requestId": "t1"}),
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            body = response.read()  # must reach EOF, not hang
+            self.assertEqual(response.getheader("Connection"), "close")
+            self.assertIn(b'"done"', body)
+            self.assertIn(b"halo", body)
+        finally:
+            server.shutdown(); server.server_close()
+            engine.agent_loop = original
 
 
 if __name__ == "__main__":
