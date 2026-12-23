@@ -42,7 +42,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.4.6")
+        self.assertEqual(engine.VERSION, "0.4.7")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -188,9 +188,20 @@ class PermissionsTest(unittest.TestCase):
 
 class ProvidersTest(unittest.TestCase):
     def test_registry_shape(self):
-        for name in ("groq", "openrouter", "opencode", "antigravity"):
-            self.assertIn(name, providers.PROVIDERS)
+        # Display order follows 9Router's API-key provider table;
+        # Antigravity stays last.
+        self.assertEqual(list(providers.PROVIDERS), [
+            "openrouter", "glm", "gemini", "groq", "cohere",
+            "nvidia", "opencode", "antigravity"])
         self.assertIsNone(providers.PROVIDERS["antigravity"]["base"])
+        self.assertEqual(providers.PROVIDERS["glm"]["base"],
+                         "https://api.z.ai/api/paas/v4")
+        self.assertEqual(providers.PROVIDERS["gemini"]["base"],
+                         "https://generativelanguage.googleapis.com/v1beta/openai")
+        self.assertEqual(providers.PROVIDERS["cohere"]["base"],
+                         "https://api.cohere.ai/compatibility/v1")
+        self.assertEqual(providers.PROVIDERS["nvidia"]["base"],
+                         "https://integrate.api.nvidia.com/v1")
 
     def test_gateway_error_carries_status(self):
         error = providers.GatewayError("gagal", 429)
@@ -206,16 +217,79 @@ class ProvidersTest(unittest.TestCase):
                 return False
 
         original = providers.http_json
+        free = {"prompt": "0", "completion": "0"}
+        paid = {"prompt": "0.000001", "completion": "0.000002"}
         providers.http_json = lambda *a, **k: FakeResponse(json.dumps(
-            {"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}, {}]}
+            {"data": [{"id": "b", "pricing": free},
+                      {"id": "a:free", "pricing": paid},
+                      {"id": "b", "pricing": free},
+                      {"id": "mahal", "pricing": paid}, {}]}
         ).encode())
         try:
+            # Paid OpenRouter models never reach the picker.
             self.assertEqual(
-                providers.list_models("openrouter", "k"), ["a", "b"])
+                providers.list_models("openrouter", "k"), ["a:free", "b"])
         finally:
             providers.http_json = original
         with self.assertRaises(providers.GatewayError):
             providers.list_models("antigravity", "")
+
+    def _fake_models(self, payload):
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        original = providers.http_json
+        providers.http_json = lambda *a, **k: FakeResponse(
+            json.dumps(payload).encode())
+        self.addCleanup(setattr, providers, "http_json", original)
+
+    def test_gemini_only_free_flash_and_gemma(self):
+        self._fake_models({"data": [
+            {"id": "models/gemini-2.5-flash"},
+            {"id": "models/gemini-2.5-flash-lite"},
+            {"id": "models/gemma-3-4b-it"},
+            {"id": "models/gemini-2.5-pro"},
+            {"id": "models/gemini-2.5-flash-preview-tts"},
+            {"id": "models/gemini-embedding-001"},
+            {"id": "models/imagen-3.0-generate-002"},
+        ]})
+        self.assertEqual(providers.list_models("gemini", "k"), [
+            "gemini-2.5-flash", "gemini-2.5-flash-lite",
+            "gemma-3-4b-it"])
+
+    def test_nvidia_only_free_endpoint_allowlist(self):
+        self._fake_models({"data": [
+            {"id": "openai/gpt-oss-20b"},
+            {"id": "z-ai/glm-5.3-flash"},
+            {"id": "model-berbayar/tanpa-tanda-free"},
+        ]})
+        self.assertEqual(providers.list_models("nvidia", "k"), [
+            "openai/gpt-oss-20b", "z-ai/glm-5.3-flash"])
+
+    def test_glm_and_cohere_static_free_lists(self):
+        # /models shape unverified: a 404 probe falls back to the
+        # static free list, a 401 still reports the bad key.
+        def not_found(*a, **k):
+            raise providers.GatewayError("HTTP 404", 404)
+
+        original = providers.http_json
+        providers.http_json = not_found
+        self.addCleanup(setattr, providers, "http_json", original)
+        self.assertEqual(providers.list_models("glm", "k"), [
+            "glm-4.5-flash", "glm-4.6v-flash", "glm-4.7-flash"])
+        self.assertIn("command-a-03-2025",
+                      providers.list_models("cohere", "k"))
+
+        def unauthorized(*a, **k):
+            raise providers.GatewayError("HTTP 401", 401)
+
+        providers.http_json = unauthorized
+        with self.assertRaises(providers.GatewayError):
+            providers.list_models("glm", "k-salah")
 
 
 class PluginCatalogTest(unittest.TestCase):

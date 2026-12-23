@@ -15,6 +15,8 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.math.BigInteger
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -27,7 +29,13 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class ChatMessage(val role: String, val text: String, val time: Long = System.currentTimeMillis())
+data class ChatMessage(val role: String, val text: String,
+                       val time: Long = System.currentTimeMillis(),
+                       // Stable id for live timeline segments, so a
+                       // segment saved mid-run can be updated in place
+                       // instead of duplicated at the end of the run.
+                       // Empty for ordinary messages and old files.
+                       val id: String = "")
 data class ChatSession(val id: String, var title: String, val messages: MutableList<ChatMessage> = mutableListOf()) {
     val updatedAt: Long get() = messages.lastOrNull()?.time ?: id.toLongOrNull() ?: 0L
 }
@@ -71,6 +79,26 @@ object Sessions {
         }
     }
 
+    /** Insert a message, or replace the earlier copy of the same
+     *  timeline segment (same non-blank id) in place, keeping its
+     *  original position and time. This is what makes saving the
+     *  timeline during a run idempotent: the final save updates the
+     *  mid-run copies instead of appending duplicates. Returns the
+     *  session's messages after the upsert. */
+    fun upsertMessage(sessions: MutableList<ChatSession>, sessionId: String,
+                      message: ChatMessage): List<ChatMessage> {
+        val session = sessions.firstOrNull { it.id == sessionId }
+            ?: ChatSession(sessionId, "Chat baru").also { sessions.add(0, it) }
+        val at = if (message.id.isBlank()) -1 else
+            session.messages.indexOfFirst { it.id == message.id }
+        if (at >= 0) session.messages[at] =
+            message.copy(time = session.messages[at].time)
+        else session.messages += message
+        if (message.role == "user" && session.title == "Chat baru")
+            session.title = message.text.take(40)
+        return session.messages.toList()
+    }
+
     fun sorted(sessions: List<ChatSession>): MutableList<ChatSession> =
         sessions.sortedByDescending { it.updatedAt }.toMutableList()
 
@@ -79,8 +107,16 @@ object Sessions {
 }
 
 enum class Provider(val id: String, val label: String, val needsKey: Boolean, val hint: String) {
+    OpenRouter("openrouter", "OpenRouter", true, "API key dari openrouter.ai/keys. Hanya model gratis yang tampil di model picker."),
+    Glm("glm", "GLM (Z AI)", true,
+        "API key dari z.ai. Hanya model Flash gratis yang tampil: glm-4.7-flash, glm-4.5-flash, glm-4.6v-flash."),
+    Gemini("gemini", "Gemini", true,
+        "API key dari Google AI Studio, tanpa billing untuk tingkat gratis. Hanya model Flash dan Gemma gratis yang tampil."),
     Groq("groq", "Groq", true, "API key dari console.groq.com"),
-    OpenRouter("openrouter", "OpenRouter", true, "API key dari openrouter.ai/keys"),
+    Cohere("cohere", "Cohere", true,
+        "Trial key Cohere: gratis terbatas dan hanya untuk non-komersial, bukan produksi."),
+    Nvidia("nvidia", "NVIDIA NIM", true,
+        "API key dari build.nvidia.com, perlu verifikasi nomor HP. Trial: hanya model Free Endpoint yang tampil."),
     OpenCode("opencode", "OpenCode", true, "API key OpenCode Zen dari opencode.ai/auth"),
     Antigravity("antigravity", "Antigravity", false,
         "Login akun Google lewat Terminal dengan perintah agy. Gateway belum bisa memakai tokennya, jadi model chat memakai provider lain dulu."),
@@ -149,6 +185,20 @@ fun approvalSummary(command: String, maxChars: Int = 180): String {
     val collapsed = command.trim().replace(Regex("\\s+"), " ")
     if (collapsed.length <= maxChars) return collapsed
     return collapsed.take(maxChars - 1).trimEnd() + "…"
+}
+
+/** What a finished run must persist. A failure message is always
+ *  appended after whatever partial text and tool cards already
+ *  appeared, so a run that dies mid-answer never loses the reason.
+ *  A successful run with no text still gets its closing message. */
+object RunOutcome {
+    fun failureMessage(error: String?): String =
+        "Gagal: " + (error?.takeIf { it.isNotBlank() }
+            ?: "penyebab tidak diketahui")
+
+    fun shouldAppendFinal(hasPersistedText: Boolean,
+                          failed: Boolean): Boolean =
+        failed || !hasPersistedText
 }
 
 /** Mirror of the engine's dangerous-command gate (engine.py). The
@@ -536,6 +586,133 @@ object ScheduleLogic {
     }
 }
 
+
+/**
+ * Crash- and race-safe storage for sessions.json.
+ *
+ * Every read-modify-write runs under one process-wide lock, so a chat
+ * run, a scheduled run, and drawer edits (rename/delete/new chat)
+ * using different Store instances can no longer read the same old
+ * snapshot and overwrite each other's appends. Callers must go
+ * through [update] with a fresh read inside the lock; saving a stale
+ * in-memory list is what used to lose messages.
+ *
+ * Writes go to a temp file, are fsynced, then renamed over the main
+ * file. The previous good copy is kept as sessions.json.bak. If the
+ * main file is corrupt, it is quarantined to
+ * sessions.json.corrupt-<time> (never silently overwritten) and the
+ * backup is restored; with no usable backup the caller gets an empty
+ * list and the corrupt bytes stay on disk for recovery.
+ *
+ * The codec is injected so this logic is unit-testable on the JVM
+ * without Android's org.json stub.
+ */
+object SessionFile {
+    private val lock = Any()
+
+    fun load(file: File, backup: File,
+             parse: (String) -> MutableList<ChatSession>):
+            MutableList<ChatSession> =
+        synchronized(lock) { loadLocked(file, backup, parse) }
+
+    fun save(file: File, backup: File, text: String,
+             parse: (String) -> MutableList<ChatSession>) {
+        synchronized(lock) { saveLocked(file, backup, text, parse) }
+    }
+
+    /** Atomic read-modify-write: [transform] sees the sessions as
+     *  they are on disk right now, inside the lock. */
+    fun update(file: File, backup: File,
+               parse: (String) -> MutableList<ChatSession>,
+               encode: (List<ChatSession>) -> String,
+               transform: (MutableList<ChatSession>) -> List<ChatSession>):
+            MutableList<ChatSession> = synchronized(lock) {
+        val next = Sessions.sorted(transform(loadLocked(file, backup, parse)))
+        saveLocked(file, backup, encode(next), parse)
+        next
+    }
+
+    private fun loadLocked(file: File, backup: File,
+                           parse: (String) -> MutableList<ChatSession>):
+            MutableList<ChatSession> {
+        if (file.exists()) {
+            runCatching { return parse(file.readText()) }
+            // Corrupt main file: preserve the bytes, then fall back
+            // to the backup instead of returning empty and letting
+            // the next save overwrite the old sessions.
+            quarantine(file)
+        }
+        return restoreBackup(file, backup, parse) ?: mutableListOf()
+    }
+
+    private fun restoreBackup(file: File, backup: File,
+                              parse: (String) -> MutableList<ChatSession>):
+            MutableList<ChatSession>? {
+        if (!backup.exists()) return null
+        val text = runCatching { backup.readText() }.getOrNull() ?: return null
+        val sessions = runCatching { parse(text) }.getOrNull() ?: return null
+        runCatching { writeAtomically(file, text) }
+        return sessions
+    }
+
+    private fun quarantine(file: File) {
+        runCatching {
+            val parent = file.parentFile ?: return
+            var target = File(parent,
+                file.name + ".corrupt-" + System.currentTimeMillis())
+            var n = 1
+            while (target.exists()) {
+                target = File(parent, file.name + ".corrupt-" +
+                    System.currentTimeMillis() + "-" + n++)
+            }
+            if (!file.renameTo(target)) {
+                file.copyTo(target)
+                file.delete()
+            }
+        }
+    }
+
+    private fun saveLocked(file: File, backup: File, text: String,
+                           parse: (String) -> MutableList<ChatSession>) {
+        file.parentFile?.mkdirs()
+        // Keep the previous good copy as backup. A corrupt current
+        // file must never replace a good backup.
+        if (file.exists()) {
+            val current = runCatching { file.readText() }.getOrNull()
+            if (current != null &&
+                    runCatching { parse(current) }.isSuccess)
+                writeAtomically(backup, current)
+        }
+        writeAtomically(file, text)
+    }
+
+    private fun writeAtomically(target: File, text: String) {
+        val parent = target.parentFile
+        parent?.mkdirs()
+        val tmp = File(parent, target.name + ".tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.flush()
+            out.fd.sync()
+        }
+        if (tmp.renameTo(target)) { syncDir(parent); return }
+        // Rename over an existing file fails on some filesystems.
+        if (target.exists()) target.delete()
+        if (tmp.renameTo(target)) { syncDir(parent); return }
+        // Last resort, as before: a silent rename failure must never
+        // leave chats unsaved. The backup still holds the previous
+        // good copy if this direct write is interrupted.
+        target.writeText(text)
+        tmp.delete()
+        syncDir(parent)
+    }
+
+    private fun syncDir(dir: File?) {
+        if (dir == null) return
+        runCatching { RandomAccessFile(dir, "r").use { it.fd.sync() } }
+    }
+}
+
 class Store(c: Context) {
     private val appContext = c.applicationContext
     private val prefs = c.getSharedPreferences("sandalwood", Context.MODE_PRIVATE)
@@ -746,52 +923,84 @@ class Store(c: Context) {
         return arr
     }
 
-    private val file = File(c.filesDir, "sessions.json")
-    fun loadSessions(): MutableList<ChatSession> = runCatching {
-        if (!file.exists()) return mutableListOf()
-        val arr = JSONArray(file.readText())
-        Sessions.sorted(List(arr.length()) { i ->
+    private val sessionsFile = File(c.filesDir, "sessions.json")
+    private val sessionsBackupFile = File(c.filesDir, "sessions.json.bak")
+
+    private fun parseSessions(text: String): MutableList<ChatSession> {
+        val arr = JSONArray(text)
+        return Sessions.sorted(List(arr.length()) { i ->
             val o = arr.getJSONObject(i)
             val msgs = o.optJSONArray("messages") ?: JSONArray()
             ChatSession(o.getString("id"), o.optString("title", "Chat baru"),
                 MutableList(msgs.length()) { j ->
                     val m = msgs.getJSONObject(j)
                     ChatMessage(m.optString("role", "agent"), m.optString("text"),
-                        m.optLong("time"))
+                        m.optLong("time"), m.optString("id"))
                 })
         })
-    }.getOrElse { mutableListOf() }
+    }
 
-    fun saveSessions(sessions: List<ChatSession>) {
+    private fun encodeSessions(sessions: List<ChatSession>): String {
         val arr = JSONArray()
         Sessions.sorted(sessions).forEach { s ->
             val msgs = JSONArray()
-            s.messages.forEach { m -> msgs.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time)) }
-            arr.put(JSONObject().put("id", s.id).put("title", s.title).put("messages", msgs))
+            s.messages.forEach { m ->
+                val o = JSONObject().put("role", m.role)
+                    .put("text", m.text).put("time", m.time)
+                if (m.id.isNotBlank()) o.put("id", m.id)
+                msgs.put(o)
+            }
+            arr.put(JSONObject().put("id", s.id).put("title", s.title)
+                .put("messages", msgs))
         }
-        // Write-then-rename, with a direct-write fallback: a silent rename
-        // failure must never leave chats unsaved.
-        val tmp = File(file.parentFile, "sessions.json.tmp")
-        tmp.writeText(arr.toString())
-        if (!tmp.renameTo(file)) {
-            file.writeText(arr.toString())
-            tmp.delete()
-        }
+        return arr.toString()
     }
 
-    /** Append one message to a session by id, reading the file fresh so a
-     *  run finishing late cannot overwrite sessions created meanwhile.
-     *  Returns the session's messages after the append. */
-    fun appendMessage(sessionId: String, message: ChatMessage): List<ChatMessage> {
-        val all = loadSessions()
-        val session = all.firstOrNull { it.id == sessionId }
-            ?: ChatSession(sessionId, "Chat baru").also { all.add(0, it) }
-        session.messages += message
-        if (message.role == "user" && session.title == "Chat baru")
-            session.title = message.text.take(40)
-        saveSessions(all)
-        return session.messages.toList()
+    /** Corrupt files are quarantined and the backup restored by
+     *  [SessionFile]; this never silently returns empty over old
+     *  sessions that are still recoverable on disk. */
+    fun loadSessions(): MutableList<ChatSession> =
+        SessionFile.load(sessionsFile, sessionsBackupFile, ::parseSessions)
+
+    /** Prefer [updateSessions]: saving a list loaded earlier can
+     *  overwrite messages appended since. Kept for callers that
+     *  genuinely own the whole list. */
+    fun saveSessions(sessions: List<ChatSession>) {
+        SessionFile.save(sessionsFile, sessionsBackupFile,
+            encodeSessions(sessions), ::parseSessions)
     }
+
+    /** Read-modify-write under the sessions lock, against a fresh
+     *  read. Rename, delete, new chat, appends, and timeline saves
+     *  all go through here so concurrent runs cannot lose each
+     *  other's messages. */
+    fun updateSessions(
+            transform: (MutableList<ChatSession>) -> List<ChatSession>):
+            MutableList<ChatSession> =
+        SessionFile.update(sessionsFile, sessionsBackupFile,
+            ::parseSessions, ::encodeSessions, transform)
+
+    /** Append one message to a session by id. A message with a
+     *  non-blank id replaces its earlier copy instead of
+     *  duplicating it (live timeline segments). Returns the
+     *  session's messages after the append. */
+    fun appendMessage(sessionId: String, message: ChatMessage):
+            List<ChatMessage> {
+        var result: List<ChatMessage> = emptyList()
+        updateSessions { all ->
+            result = Sessions.upsertMessage(all, sessionId, message)
+            all
+        }
+        return result
+    }
+
+    /** Save one live timeline segment during a run; safe to call
+     *  again with the same segment id as its text or tool result
+     *  grows. The final save at the end of the run then updates the
+     *  same copies, so nothing is lost if the app dies mid-run and
+     *  nothing is duplicated if it does not. */
+    fun upsertMessage(sessionId: String, message: ChatMessage):
+            List<ChatMessage> = appendMessage(sessionId, message)
 }
 
 /** Small native Markdown model/parser for agent answers. It deliberately

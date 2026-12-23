@@ -18,12 +18,15 @@ done.
 - **One engine process.** Fire Engine runs inside Ubuntu through
   PRoot: the agent loop and the provider gateway in a single Python
   process. No second gateway process, no web dashboard.
-- **Provider accounts in Settings, models in Chat.** Groq, OpenRouter,
-  and OpenCode are connected in Pengaturan > Provider with your own API
+- **Provider accounts in Settings, models in Chat.** OpenRouter, GLM,
+  Gemini, Groq, Cohere, NVIDIA NIM, and OpenCode are connected in
+  Pengaturan > Provider with your own API
   key, stored encrypted with Android Keystore; that page only connects
   accounts and shows connected status. The primary and backup models
   are picked from the small model picker above the chat composer, which
-  lists only connected providers and their real models. The choice is
+  lists only connected providers and their free models: paid models
+  are filtered out in the engine, and trial providers (Cohere,
+  NVIDIA NIM) are labelled as trial in the app. The choice is
   saved and used by the next message, and a backup route can take over
   when the first provider hits its limit.
 - **File attachments in Chat.** The attachment button picks up to 10
@@ -173,7 +176,8 @@ First run:
 1. Open the app. After the loading screen, the machine install popup runs
    on its own: Ubuntu, base tools, and the agent engine. Wait for the
    four steps to finish.
-2. Open **Pengaturan > Provider**, pick Groq, OpenRouter, or OpenCode,
+2. Open **Pengaturan > Provider**, pick a provider such as OpenRouter,
+   GLM, Gemini, or Groq,
    paste your API key, and save to connect the account.
 3. Go to **Chat**, pick the model from the picker above the composer
    (a backup model is optional, in the same picker), and give the

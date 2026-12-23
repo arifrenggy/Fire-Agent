@@ -52,13 +52,15 @@ class CoreTest {
             ApprovalKey.message("req-1", "appr-1", false))
     }
     @Test fun providersAreNativeSettings() {
-        assertEquals(listOf("groq", "openrouter", "opencode", "antigravity"),
+        assertEquals(listOf("openrouter", "glm", "gemini", "groq",
+                "cohere", "nvidia", "opencode", "antigravity"),
             Provider.entries.map { it.id })
         assertFalse(Provider.Antigravity.needsKey)
     }
     @Test fun modelPickerOnlyListsConnectedChatProviders() {
-        val connected = connectedChatProviders { it == "groq" || it == "antigravity" }
-        assertEquals(listOf("groq"), connected.map { it.id })
+        val connected = connectedChatProviders {
+            it == "groq" || it == "gemini" || it == "antigravity" }
+        assertEquals(listOf("gemini", "groq"), connected.map { it.id })
         assertTrue(connectedChatProviders { false }.isEmpty())
     }
     @Test fun uploadNamesAreSafeUniqueAndBounded() {
@@ -121,6 +123,184 @@ class CoreTest {
             listOf(old, draft, newer, otherDraft), keepId = "3000")
         assertEquals(listOf("2000", "3000", "1000"), kept.map { it.id })
     }
+    // --- sessions.json safety (SessionFile + timeline upsert) ---
+    // Fake codec: SessionFile is tested without Android's org.json
+    // stub. Format per session line:
+    // id|title|role:text:time:messageId;role:text:time:messageId
+    private fun fakeEncode(sessions: List<ChatSession>): String =
+        sessions.joinToString("\n") { s ->
+            s.id + "|" + s.title + "|" + s.messages.joinToString(";") { m ->
+                m.role + ":" + m.text + ":" + m.time + ":" + m.id
+            }
+        }
+
+    private fun fakeParse(text: String): MutableList<ChatSession> {
+        if (text.isBlank()) return mutableListOf()
+        return text.lines().map { line ->
+            val parts = line.split("|")
+            require(parts.size == 3) { "corrupt" }
+            val messages = if (parts[2].isEmpty()) mutableListOf()
+            else parts[2].split(";").map { raw ->
+                val f = raw.split(":")
+                require(f.size == 4) { "corrupt" }
+                ChatMessage(f[0], f[1], f[2].toLong(), f[3])
+            }.toMutableList()
+            ChatSession(parts[0], parts[1], messages)
+        }.toMutableList()
+    }
+
+    @Test fun concurrentSessionUpdatesDoNotLoseAppends() {
+        val dir = Files.createTempDirectory("fire-sessions-race").toFile()
+        try {
+            val file = File(dir, "sessions.json")
+            val backup = File(dir, "sessions.json.bak")
+            val threads = (1..8).map { t ->
+                Thread {
+                    repeat(25) { i ->
+                        SessionFile.update(file, backup,
+                            ::fakeParse, ::fakeEncode) { all ->
+                            Sessions.upsertMessage(all, "s$t",
+                                ChatMessage("agent", "m$i", i.toLong(),
+                                    "run$t-$i"))
+                            all
+                        }
+                    }
+                }
+            }
+            threads.forEach { it.start() }
+            threads.forEach { it.join() }
+            val loaded = SessionFile.load(file, backup, ::fakeParse)
+            assertEquals(8, loaded.size)
+            assertEquals(200, loaded.sumOf { it.messages.size })
+            loaded.forEach { assertEquals(25, it.messages.size) }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun corruptSessionsRestoreBackupAndQuarantine() {
+        val dir = Files.createTempDirectory("fire-sessions-corrupt").toFile()
+        try {
+            val file = File(dir, "sessions.json")
+            val backup = File(dir, "sessions.json.bak")
+            val v1 = listOf(ChatSession("1", "lama", mutableListOf(
+                ChatMessage("user", "halo", 1000))))
+            val v2 = listOf(ChatSession("1", "lama", mutableListOf(
+                ChatMessage("user", "halo", 1000),
+                ChatMessage("agent", "hai", 2000))))
+            SessionFile.save(file, backup, fakeEncode(v1), ::fakeParse)
+            SessionFile.save(file, backup, fakeEncode(v2), ::fakeParse)
+            file.writeText("{rusak")
+            val loaded = SessionFile.load(file, backup, ::fakeParse)
+            // Backup (v1) restored, not an empty list over old chats.
+            assertEquals(1, loaded.size)
+            assertEquals(1, loaded[0].messages.size)
+            assertEquals(fakeEncode(v1), file.readText())
+            val quarantined = dir.listFiles().orEmpty()
+                .filter { it.name.contains(".corrupt-") }
+            assertEquals(1, quarantined.size)
+            assertEquals("{rusak", quarantined[0].readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun corruptSessionsWithoutBackupAreKeptNotOverwritten() {
+        val dir = Files.createTempDirectory("fire-sessions-nobak").toFile()
+        try {
+            val file = File(dir, "sessions.json")
+            val backup = File(dir, "sessions.json.bak")
+            file.writeText("bukan json sama sekali")
+            assertTrue(SessionFile.load(file, backup, ::fakeParse).isEmpty())
+            // Saving a fresh list afterwards must not destroy the
+            // quarantined corrupt bytes.
+            SessionFile.save(file, backup, fakeEncode(listOf(
+                ChatSession("9", "baru"))), ::fakeParse)
+            val quarantined = dir.listFiles().orEmpty()
+                .filter { it.name.contains(".corrupt-") }
+            assertEquals(1, quarantined.size)
+            assertEquals("bukan json sama sekali",
+                quarantined[0].readText())
+            assertEquals(1,
+                SessionFile.load(file, backup, ::fakeParse).size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun saveNeverReplacesGoodBackupWithCorruptMain() {
+        val dir = Files.createTempDirectory("fire-sessions-bak").toFile()
+        try {
+            val file = File(dir, "sessions.json")
+            val backup = File(dir, "sessions.json.bak")
+            val v1 = listOf(ChatSession("1", "v1"))
+            val v2 = listOf(ChatSession("1", "v2"))
+            val v3 = listOf(ChatSession("1", "v3"))
+            SessionFile.save(file, backup, fakeEncode(v1), ::fakeParse)
+            SessionFile.save(file, backup, fakeEncode(v2), ::fakeParse)
+            assertEquals(fakeEncode(v1), backup.readText())
+            file.writeText("{rusak")
+            SessionFile.save(file, backup, fakeEncode(v3), ::fakeParse)
+            assertEquals(fakeEncode(v3), file.readText())
+            assertEquals(fakeEncode(v1), backup.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun timelineUpsertUpdatesInPlaceWithoutDuplicates() {
+        val all = mutableListOf<ChatSession>()
+        Sessions.upsertMessage(all, "s1",
+            ChatMessage("user", "tanya", 1000))
+        // Mid-run save of a growing text segment, then the final
+        // save of the same segment: one message, final text,
+        // original position and time.
+        Sessions.upsertMessage(all, "s1",
+            ChatMessage("agent", "sebagian", 2000, "run1-text-0"))
+        Sessions.upsertMessage(all, "s1",
+            ChatMessage("tool", "✓ terminal ls", 3000, "run1-tool-7"))
+        val messages = Sessions.upsertMessage(all, "s1",
+            ChatMessage("agent", "sebagian lalu lengkap", 9000,
+                "run1-text-0"))
+        assertEquals(3, messages.size)
+        assertEquals("sebagian lalu lengkap", messages[1].text)
+        assertEquals(2000L, messages[1].time)
+        assertEquals("tool", messages[2].role)
+        // A later run reuses segment numbering but not ids.
+        val after = Sessions.upsertMessage(all, "s1",
+            ChatMessage("agent", "jawaban lain", 10000, "run2-text-0"))
+        assertEquals(4, after.size)
+    }
+
+    @Test fun renameViaUpdateKeepsConcurrentlyAppendedMessages() {
+        val dir = Files.createTempDirectory("fire-sessions-rename").toFile()
+        try {
+            val file = File(dir, "sessions.json")
+            val backup = File(dir, "sessions.json.bak")
+            SessionFile.update(file, backup, ::fakeParse, ::fakeEncode) {
+                Sessions.upsertMessage(it, "s1",
+                    ChatMessage("user", "halo", 1000))
+                it
+            }
+            // A run appends after the drawer snapshot was taken;
+            // renaming through update must not drop that append.
+            SessionFile.update(file, backup, ::fakeParse, ::fakeEncode) {
+                Sessions.upsertMessage(it, "s1",
+                    ChatMessage("agent", "jawaban", 2000, "run1-text-0"))
+                it
+            }
+            val renamed = SessionFile.update(file, backup,
+                ::fakeParse, ::fakeEncode) { all ->
+                all.firstOrNull { it.id == "s1" }?.title = "judul baru"
+                all
+            }
+            assertEquals("judul baru", renamed[0].title)
+            assertEquals(2, renamed[0].messages.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun installStepsCoverPopup() {
         assertEquals(listOf("Mengunduh Ubuntu", "Memasang paket dasar",
             "Memasang mesin agent", "Memeriksa mesin"),
@@ -371,5 +551,67 @@ class CoreTest {
         val legacy = Runtime.parseToolCalls("catatan lama tanpa format")
         assertEquals(1, legacy.size)
         assertEquals("catatan lama tanpa format", legacy[0].summary)
+    }
+
+    @Test fun multiLineToolCardsRoundTripExactly() {
+        val command = "$ for i in 1 2; do\n  echo \$i\n\ndone"
+        val output = "1\n\n✓ bukan kartu baru\n  menjorok\n"
+        val saved = Runtime.formatToolCalls(listOf(
+            Runtime.ToolCall("1", "terminal", command,
+                running = false, ok = true, result = output,
+                durationMs = 250),
+            Runtime.ToolCall("2", "write_file", "path\nbaris kedua",
+                running = false, ok = false, result = "ditolak",
+                durationMs = 7),
+            Runtime.ToolCall("3", "terminal", "$ sleep 1",
+                running = true, ok = true)))
+        val rows = Runtime.parseToolCalls(saved)
+        assertEquals(3, rows.size)
+        assertEquals(command, rows[0].summary)
+        assertEquals(output, rows[0].result)
+        assertTrue(rows[0].ok); assertFalse(rows[0].running)
+        assertEquals(250L, rows[0].durationMs)
+        assertEquals("path\nbaris kedua", rows[1].summary)
+        assertFalse(rows[1].ok)
+        assertEquals(7L, rows[1].durationMs)
+        assertTrue(rows[2].running)
+        assertEquals(0L, rows[2].durationMs)
+    }
+
+    @Test fun oldSavedToolCardsStillParse() {
+        // Format before this fix: summary inline on the header line,
+        // result indented two spaces, no duration stored.
+        val old = "✓ terminal $ ls /root\n  file-a\n  file-b\n" +
+            "✗ write_file /root/a.txt\n  ditolak"
+        val rows = Runtime.parseToolCalls(old)
+        assertEquals(2, rows.size)
+        assertEquals("$ ls /root", rows[0].summary)
+        assertEquals("file-a\nfile-b", rows[0].result)
+        assertTrue(rows[0].ok)
+        assertEquals(0L, rows[0].durationMs)
+        assertEquals("/root/a.txt", rows[1].summary)
+        assertEquals("ditolak", rows[1].result)
+        assertFalse(rows[1].ok)
+    }
+
+    @Test fun partialFailureAlwaysAppendsFailureMessage() {
+        // Text already persisted + failure: failure still appended.
+        assertTrue(RunOutcome.shouldAppendFinal(
+            hasPersistedText = true, failed = true))
+        // Nothing persisted + failure: appended.
+        assertTrue(RunOutcome.shouldAppendFinal(
+            hasPersistedText = false, failed = true))
+        // Success with text: no extra closing message.
+        assertFalse(RunOutcome.shouldAppendFinal(
+            hasPersistedText = true, failed = false))
+        // Success without text: closing message appended.
+        assertTrue(RunOutcome.shouldAppendFinal(
+            hasPersistedText = false, failed = false))
+        assertEquals("Gagal: koneksi putus",
+            RunOutcome.failureMessage("koneksi putus"))
+        assertEquals("Gagal: penyebab tidak diketahui",
+            RunOutcome.failureMessage(null))
+        assertEquals("Gagal: penyebab tidak diketahui",
+            RunOutcome.failureMessage("  "))
     }
 }

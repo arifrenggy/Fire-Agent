@@ -557,7 +557,13 @@ object Runtime {
                         val ok: Boolean = true, val result: String = "",
                         val durationMs: Long = 0)
 
-    /** Persisted form of visible tool cards in a session. */
+    /** Persisted form of visible tool cards in a session.
+     *
+     *  Summary and result lines are each prefixed (S| / R|) so a
+     *  multi-line command, blank lines, header-looking output lines,
+     *  status, and duration all round-trip exactly when the session
+     *  is reopened. The old form (summary on the header line, result
+     *  indented two spaces) is still read by [parseToolCalls]. */
     fun formatToolCalls(calls: List<ToolCall>): String =
         calls.joinToString("\n") { call ->
             val mark = when {
@@ -565,44 +571,97 @@ object Runtime {
                 call.ok -> "✓"
                 else -> "✗"
             }
-            "$mark ${call.name} ${call.summary}" +
-                if (call.result.isNotBlank())
-                    "\n  " + call.result.replace("\n", "\n  ")
-                else ""
+            buildString {
+                append("$mark ${call.name}")
+                if (call.durationMs > 0)
+                    append("\n  D| ${call.durationMs}")
+                if (call.summary.isNotEmpty())
+                    call.summary.split("\n").forEach { line ->
+                        append("\n  S|")
+                        if (line.isNotEmpty()) append(" $line")
+                    }
+                if (call.result.isNotEmpty())
+                    call.result.split("\n").forEach { line ->
+                        append("\n  R|")
+                        if (line.isNotEmpty()) append(" $line")
+                    }
+            }
         }
 
     /** Inverse of [formatToolCalls]: persisted cards render as one
-     *  collapsible row per call again, not one open text blob. Lines
-     *  that do not parse stay visible as a plain entry. */
+     *  collapsible row per call again, not one open text blob. The
+     *  previous form (inline summary, two-space indented result) and
+     *  unparseable legacy text stay readable. */
     fun parseToolCalls(text: String): List<ToolCall> {
         val calls = mutableListOf<ToolCall>()
-        var name = ""; var summary = ""; var ok = true; var running = false
+        var name = ""; var ok = true; var running = false
+        var durationMs = 0L
+        val summary = StringBuilder()
         val result = StringBuilder()
+        var summaryLines = 0; var resultLines = 0
+        fun appendLine(target: StringBuilder, count: Int, line: String) {
+            if (count > 0) target.append('\n')
+            target.append(line)
+        }
         fun flush() {
             if (name.isEmpty()) return
-            calls += ToolCall("saved-${calls.size}", name, summary,
-                running = running, ok = ok,
-                result = result.toString().trimEnd('\n'))
-            name = ""; summary = ""; result.setLength(0)
+            calls += ToolCall("saved-${calls.size}", name,
+                summary.toString(), running = running, ok = ok,
+                result = result.toString(), durationMs = durationMs)
+            name = ""; durationMs = 0
+            summary.setLength(0); result.setLength(0)
+            summaryLines = 0; resultLines = 0
         }
         for (line in text.lines()) {
             val head = Regex("^([✓✗…]) (\\S+)(?: (.*))?$").find(line)
             when {
+                line.startsWith("  D| ") && name.isNotEmpty() ->
+                    durationMs = line.drop(5).trim().toLongOrNull() ?: 0
+                line.startsWith("  S|") && name.isNotEmpty() -> {
+                    appendLine(summary, summaryLines,
+                        line.drop(4).removePrefix(" "))
+                    summaryLines++
+                }
+                line.startsWith("  R|") && name.isNotEmpty() -> {
+                    appendLine(result, resultLines,
+                        line.drop(4).removePrefix(" "))
+                    resultLines++
+                }
                 head != null -> {
                     flush()
                     running = head.groupValues[1] == "…"
                     ok = head.groupValues[1] != "✗"
                     name = head.groupValues[2]
-                    summary = head.groupValues[3]
+                    val inline = head.groupValues[3]
+                    if (inline.isNotEmpty()) {
+                        appendLine(summary, summaryLines, inline)
+                        summaryLines++
+                    }
                 }
-                line.startsWith("  ") && name.isNotEmpty() ->
-                    result.append(line.drop(2)).append('\n')
+                line.startsWith("  ") && name.isNotEmpty() -> {
+                    // Old form: result lines indented two spaces.
+                    appendLine(result, resultLines, line.drop(2))
+                    resultLines++
+                }
                 line.isNotBlank() -> {
-                    if (name.isEmpty()) { name = "tool"; summary = line }
-                    else result.append(line).append('\n')
+                    if (name.isEmpty()) {
+                        name = "tool"
+                        appendLine(summary, summaryLines, line)
+                        summaryLines++
+                    } else {
+                        appendLine(result, resultLines, line)
+                        resultLines++
+                    }
+                }
+                name.isNotEmpty() && resultLines > 0 -> {
+                    // Blank line inside an old-form result.
+                    appendLine(result, resultLines, "")
+                    resultLines++
                 }
             }
         }
+        // An old-form result may end with blank lines that were only
+        // separators; the new R| form preserves them exactly above.
         flush()
         return calls
     }
@@ -830,31 +889,64 @@ object Scheduler {
         if (prompt.isBlank()) return
         running = true
         Thread {
+            var storeRef: Store? = null
+            var sessionId = ""
+            // Chronological segments, declared above the try so the
+            // failure path can persist them too. Segment ids are
+            // run-scoped and upserted during the run, so a mid-run
+            // death keeps the timeline so far and the final save
+            // updates the same copies instead of duplicating them.
+            val segments = mutableListOf<TimelineItem>()
+            var segmentSeq = 0
+            fun persistSegment(segment: TimelineItem) {
+                val st = storeRef ?: return
+                if (sessionId.isEmpty()) return
+                val tool = segment.tool
+                if (tool != null) st.upsertMessage(sessionId,
+                    ChatMessage("tool",
+                        Runtime.formatToolCalls(listOf(tool)),
+                        id = segment.id))
+                else if (segment.text.isNotBlank())
+                    st.upsertMessage(sessionId,
+                        ChatMessage("agent", segment.text,
+                            id = segment.id))
+            }
+            fun persistSegments(): Boolean {
+                segments.forEach { persistSegment(it) }
+                return segments.any {
+                    it.tool == null && it.text.isNotBlank() }
+            }
             try {
-                val store = Store(c)
-                val sessionId = System.currentTimeMillis().toString()
+                val store = Store(c).also { storeRef = it }
+                sessionId = System.currentTimeMillis().toString()
                 val history = store.appendMessage(sessionId,
                     ChatMessage("user", prompt))
-                // Title the new session after the schedule.
-                val all = store.loadSessions()
-                all.firstOrNull { it.id == sessionId }?.title =
-                    "Jadwal: $title"
-                store.saveSessions(all)
+                // Title the new session after the schedule, against
+                // a fresh read inside the sessions lock.
+                store.updateSessions { all ->
+                    all.firstOrNull { it.id == sessionId }?.title =
+                        "Jadwal: $title"
+                    all
+                }
                 val answer = StringBuilder()
                 val collectedTools = mutableListOf<Runtime.ToolCall>()
-                // Chronological segments, persisted interleaved like
-                // a live chat run (text, tool, text, ...).
-                val segments = mutableListOf<Pair<String, Runtime.ToolCall?>>()
                 val rid = java.util.UUID.randomUUID().toString()
+                var lastSegmentSaveAt = 0L
                 val result = Runtime.chat(c, store, history, rid,
                     sessionId = sessionId,
                     onDelta = { delta ->
                         answer.append(delta)
                         val last = segments.lastOrNull()
-                        if (last != null && last.second == null)
+                        if (last != null && last.tool == null)
                             segments[segments.lastIndex] =
-                                (last.first + delta) to null
-                        else segments += delta to null
+                                last.copy(text = last.text + delta)
+                        else segments += TimelineItem(
+                            "$rid-text-${segmentSeq++}", text = delta)
+                        val now = System.currentTimeMillis()
+                        if (now - lastSegmentSaveAt >= 1000) {
+                            lastSegmentSaveAt = now
+                            segments.lastOrNull()?.let { persistSegment(it) }
+                        }
                     },
                     onNote = {},
                     onApproval = { id, ap ->
@@ -879,33 +971,45 @@ object Scheduler {
                         } else collectedTools += call
                         val merged = collectedTools.first { it.id == call.id }
                         val at = segments.indexOfFirst {
-                            it.second?.id == call.id }
-                        if (at >= 0) segments[at] = "" to merged
-                        else segments += "" to merged
+                            it.tool?.id == call.id }
+                        if (at >= 0) segments[at] =
+                            segments[at].copy(tool = merged)
+                        else {
+                            segments.lastOrNull()?.let { persistSegment(it) }
+                            segments += TimelineItem(
+                                "$rid-tool-${call.id}", tool = merged)
+                        }
+                        segments.firstOrNull { it.tool?.id == call.id }
+                            ?.let { persistSegment(it) }
                     })
+                val failed = result.isFailure
                 val finalText = when {
+                    failed -> RunOutcome.failureMessage(
+                        result.exceptionOrNull()?.message)
                     answer.isNotBlank() -> answer.toString()
-                    result.isFailure ->
-                        "Gagal: ${result.exceptionOrNull()?.message}"
                     else -> "Jadwal selesai tanpa jawaban tertulis."
                 }
-                var wroteText = false
-                for ((text, tool) in segments) {
-                    if (tool != null) store.appendMessage(sessionId,
-                        ChatMessage("tool",
-                            Runtime.formatToolCalls(listOf(tool))))
-                    else if (text.isNotBlank()) {
-                        wroteText = true
-                        store.appendMessage(sessionId,
-                            ChatMessage("agent", text))
-                    }
-                }
-                if (!wroteText) store.appendMessage(sessionId,
-                    ChatMessage("agent", finalText))
+                val wroteText = persistSegments()
+                if (RunOutcome.shouldAppendFinal(wroteText, failed))
+                    store.appendMessage(sessionId,
+                        ChatMessage("agent", finalText))
                 AgentService.clearApproval(c)
                 AgentService.notifyDone(c,
-                    "Jadwal selesai: $title\n$finalText")
+                    (if (failed) "Jadwal gagal: $title\n"
+                     else "Jadwal selesai: $title\n") +
+                        if (failed && answer.isNotBlank())
+                            answer.toString() + "\n" + finalText
+                        else finalText)
             } catch (e: Exception) {
+                // Partial text and tool cards, then the failure, in
+                // the scheduled session too, not only a notification.
+                runCatching {
+                    persistSegments()
+                    val st = storeRef
+                    if (st != null && sessionId.isNotEmpty())
+                        st.appendMessage(sessionId, ChatMessage("agent",
+                            RunOutcome.failureMessage(e.message)))
+                }
                 AgentService.clearApproval(c)
                 AgentService.notifyDone(c,
                     "Jadwal gagal: $title\n${e.message}")

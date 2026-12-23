@@ -127,11 +127,12 @@ fun App() {
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var sessions by remember {
-        mutableStateOf(store.loadSessions().ifEmpty {
+        mutableStateOf(store.updateSessions { loaded ->
             // Always open on a real, saved session so the first message
             // has somewhere to persist.
-            val first = ChatSession(System.currentTimeMillis().toString(), "Chat baru")
-            mutableListOf(first).also { store.saveSessions(it) }
+            if (loaded.isEmpty()) mutableListOf(ChatSession(
+                System.currentTimeMillis().toString(), "Chat baru"))
+            else loaded
         })
     }
     var currentId by remember {
@@ -215,9 +216,10 @@ fun App() {
         val current = sessions.firstOrNull { it.id == currentId }
         if (current != null && current.messages.isEmpty()) { page = Page.Chat; return }
         val s = ChatSession(System.currentTimeMillis().toString(), "Chat baru")
-        sessions = Sessions.pruneEmpty(listOf(s) + sessions, s.id)
+        sessions = store.updateSessions { loaded ->
+            Sessions.pruneEmpty(listOf(s) + loaded, s.id) }
         currentId = s.id
-        store.saveSessions(sessions); page = Page.Chat
+        page = Page.Chat
     }
     ModalNavigationDrawer(
         drawerState = drawer,
@@ -311,20 +313,18 @@ fun App() {
                         onOpenAgentConfig = { page = Page.Settings
                             settingsPage = SettingsPage.AgentConfig },
                         onRenameSession = { id, title ->
-                            sessions.firstOrNull { it.id == id }?.title = title
-                            store.saveSessions(sessions)
-                            sessions = store.loadSessions() },
+                            sessions = store.updateSessions { loaded ->
+                                loaded.firstOrNull { it.id == id }?.title = title
+                                loaded } },
                         onDeleteSession = { id ->
-                            sessions = sessions.filter { it.id != id }
-                                .toMutableList()
-                            if (sessions.isEmpty()) {
-                                val first = ChatSession(
+                            sessions = store.updateSessions { loaded ->
+                                val kept = loaded.filter { it.id != id }
+                                    .toMutableList()
+                                if (kept.isEmpty()) kept += ChatSession(
                                     System.currentTimeMillis().toString(),
                                     "Chat baru")
-                                sessions = mutableListOf(first)
-                            }
-                            currentId = sessions.first().id
-                            store.saveSessions(sessions) })
+                                kept }
+                            currentId = sessions.first().id })
                     Page.Terminal -> {
                         AppTopBar("Terminal", { scope.launch { drawer.open() } },
                             onBack = { page = Page.Chat })
@@ -836,29 +836,32 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             val collectedTools = mutableListOf<Runtime.ToolCall>()
             val segments = mutableListOf<TimelineItem>()
             var segmentSeq = 0
-            var segmentsPersisted = false
             fun publishSegments() { timeline = segments.toList() }
             // Persist in chronological order: text segments become
             // agent messages, tool segments tool messages, so a
             // reopened session interleaves exactly like the live run.
-            fun persistSegments(): Boolean {
-                if (segmentsPersisted) return segments.any {
-                    it.tool == null && it.text.isNotBlank() }
-                segmentsPersisted = true
-                var wroteText = false
-                for (segment in segments) {
-                    val tool = segment.tool
-                    if (tool != null) store.appendMessage(session.id,
-                        ChatMessage("tool",
-                            Runtime.formatToolCalls(listOf(tool))))
-                    else if (segment.text.isNotBlank()) {
-                        wroteText = true
-                        store.appendMessage(session.id,
-                            ChatMessage("agent", segment.text))
-                    }
-                }
-                return wroteText
+            // Segments carry run-scoped ids and are upserted, so
+            // saving during the run (below) and again at the end
+            // updates the same copies: if the app dies mid-run the
+            // text and tool cards so far survive, and if it does
+            // not, nothing is duplicated.
+            fun persistSegment(segment: TimelineItem) {
+                val tool = segment.tool
+                if (tool != null) store.upsertMessage(session.id,
+                    ChatMessage("tool",
+                        Runtime.formatToolCalls(listOf(tool)),
+                        id = segment.id))
+                else if (segment.text.isNotBlank())
+                    store.upsertMessage(session.id,
+                        ChatMessage("agent", segment.text,
+                            id = segment.id))
             }
+            fun persistSegments(): Boolean {
+                segments.forEach { persistSegment(it) }
+                return segments.any {
+                    it.tool == null && it.text.isNotBlank() }
+            }
+            var lastSegmentSaveAt = 0L
             try {
                 AgentService.start(ctx)
                 val result = Runtime.chat(ctx, store, history, rid,
@@ -870,8 +873,17 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                             segments[segments.lastIndex] =
                                 last.copy(text = last.text + delta)
                         else segments += TimelineItem(
-                            "text-${segmentSeq++}", text = delta)
+                            "$rid-text-${segmentSeq++}", text = delta)
                         publishSegments()
+                        // Save the growing text about once a second,
+                        // not per token: each save rewrites
+                        // sessions.json, and a second of text is the
+                        // most a mid-run death can now lose.
+                        val now = System.currentTimeMillis()
+                        if (now - lastSegmentSaveAt >= 1000) {
+                            lastSegmentSaveAt = now
+                            segments.lastOrNull()?.let { persistSegment(it) }
+                        }
                         if (!background) streaming = answer.toString() },
                     onNote = { note -> notes = (notes + note).takeLast(6) },
                     onApproval = { id, ap ->
@@ -908,24 +920,42 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                             it.tool?.id == call.id }
                         if (at >= 0) segments[at] =
                             segments[at].copy(tool = merged)
-                        else segments += TimelineItem(
-                            "tool-${call.id}", tool = merged)
+                        else {
+                            // Flush the text before this card first,
+                            // so the saved order matches the live one.
+                            segments.lastOrNull()?.let { persistSegment(it) }
+                            segments += TimelineItem(
+                                "$rid-tool-${call.id}", tool = merged)
+                        }
                         publishSegments()
+                        // Save the card as it starts and again when
+                        // it finishes, with its result.
+                        segments.firstOrNull { it.tool?.id == call.id }
+                            ?.let { persistSegment(it) }
                     })
+                val failed = result.isFailure
                 val finalText = when {
+                    failed -> RunOutcome.failureMessage(
+                        result.exceptionOrNull()?.message)
                     answer.isNotBlank() -> answer.toString()
-                    result.isFailure -> "Gagal: ${result.exceptionOrNull()?.message}"
                     else -> "Agent selesai tanpa jawaban tertulis."
                 }
-                if (!persistSegments())
+                // Partial text and tool cards first, in chronological
+                // order, then the failure itself: a run that dies
+                // after some text appeared must not lose the reason.
+                val wroteText = persistSegments()
+                if (RunOutcome.shouldAppendFinal(wroteText, failed))
                     store.appendMessage(session.id,
                         ChatMessage("agent", finalText))
-                AgentService.notifyDone(ctx, finalText)
+                AgentService.notifyDone(ctx,
+                    if (failed && answer.isNotBlank())
+                        answer.toString() + "\n" + finalText
+                    else finalText)
             } catch (e: Exception) {
                 runCatching {
-                    if (!persistSegments())
-                        store.appendMessage(session.id,
-                            ChatMessage("agent", "Gagal: ${e.message}"))
+                    persistSegments()
+                    store.appendMessage(session.id, ChatMessage("agent",
+                        RunOutcome.failureMessage(e.message)))
                 }
             } finally {
                 // The send button always comes back, whatever happened.

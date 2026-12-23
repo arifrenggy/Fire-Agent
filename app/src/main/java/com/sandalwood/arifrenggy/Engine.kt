@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.4.6"
+    const val ENGINE_VERSION = "0.4.7"
     @Volatile var installCancelled = false
 
     /** fire_engine package modules installed next to engine.py (0.4.3
@@ -350,6 +350,24 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Provider gratis baru, parser, sessions 0.4.7: GLM,
+          Gemini, Cohere, dan NVIDIA NIM bisa disambungkan di
+          Pengaturan > Provider, urutannya mengikuti 9Router
+          (OpenRouter, GLM, Gemini, Groq, Cohere, NVIDIA NIM,
+          OpenCode, Antigravity). Model picker hanya menampilkan
+          model gratis; OpenRouter sekarang juga hanya model
+          berharga nol atau berakhiran :free. Cohere dan NVIDIA
+          memakai key trial dengan batasnya, tertulis di hint
+          masing-masing. Kartu tool multi-baris sekarang tersimpan
+          persis (command, output, status, durasi) dan sesi lama
+          tetap terbaca. Run yang gagal sesudah sebagian teks
+          muncul tetap menyimpan teks, kartu tool, lalu pesan
+          gagalnya, di chat maupun jadwal. sessions.json ditulis
+          dengan kunci dan cara atomik plus backup; file rusak
+          dikarantina, bukan ditimpa. Timeline chat dan jadwal
+          disimpan bertahap selama run berjalan, jadi teks dan
+          kartu yang sudah tampil tidak hilang kalau aplikasi mati
+          di tengah jalan.
         - Provider, model picker, upload, approval pop-up 0.4.6:
           Pengaturan > Provider hanya menyambungkan akun dan
           menampilkan status terhubung. Model utama dan model
