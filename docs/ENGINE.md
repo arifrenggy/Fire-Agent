@@ -78,7 +78,7 @@ folders without files. `heartbeat.json` is the in-Ubuntu pulse proof
 |---|---|
 | `/root/.fire-agent/config.yaml` / `config.json` | Every non-secret setting: mode, working directory, provider/model, fallback, timeouts, step limit, cache, command permissions, paths |
 | `/root/.fire-agent/session/<id>.json` + `current.json` | Saved run record per chat (routes without keys, redacted events), restored when a chat arrives with no history |
-| `/root/.fire-agent/plugins/` | `.py`/`.sh` plugins, run as subprocesses with JSON on stdin/argv, never imported into the engine |
+| `/root/.fire-agent/plugins/` | `.py`/`.sh` plugins (examples `halo.py`/`waktu.sh` seeded once, approval still required), run as subprocesses with JSON on stdin/argv, never imported into the engine |
 | `/root/.fire-agent/agent.log` | Redacted debug log, readable by the agent |
 | `/root/.fire-agent/release_notes.md` | Truthful release notes, rewritten by the app |
 | `/root/.fire-agent/heartbeat.json` | Engine pulse proof: version, pid, uptime, updated every 10 seconds |

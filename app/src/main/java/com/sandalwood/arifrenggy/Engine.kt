@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.3.1"
+    const val ENGINE_VERSION = "0.3.2"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -252,6 +252,7 @@ object Engine {
             if (!readme.exists()) check(writeIfChanged(readme,
                 pluginReadme())) { "gagal dibuat" }
         }
+        attempt("plugin contoh") { installExamplePlugins(home) }
         attempt("agent.log") {
             val log = File(home, "agent.log")
             if (!log.exists()) check(writeIfChanged(log, "")) {
@@ -300,11 +301,67 @@ object Engine {
           daftar izin (allow) melewati kartu persetujuan hanya untuk
           perintah yang pengguna tulis sendiri di Pengaturan.
         - Versi mesin di /etc/fire_agent_version.
-        - Folder plugins kosong itu normal bila belum ada plugin; isinya
-          hanya README.md sampai pengguna/agent menambah .py/.sh.
+        - Plugin contoh halo.py dan waktu.sh dipasang sekali supaya
+          plugin_halo dan plugin_waktu bisa langsung diuji; keduanya
+          tetap meminta persetujuan pengguna sebelum jalan. Menghapus
+          contoh tidak membuatnya dipasang ulang otomatis; pasang ulang
+          dari Pengaturan > Agent & konfigurasi > Uji fitur.
         - Verifikasi environment: jalankan `env | grep FIRE_AGENT` lewat
           tool terminal; variabelnya ada di proses tool/plugin dan
           terminal aplikasi, bukan di shell lain di luar keduanya.
+        """.trimIndent() + "\n"
+
+    /**
+     * Seed two harmless example plugins once. The marker means a user
+     * who deletes an example does not get it back on every 10-second
+     * re-sync; the settings test card can force a reinstall. Examples
+     * are not allowlisted, so running one still needs the signed
+     * approval card.
+     */
+    fun installExamplePlugins(home: File, force: Boolean = false): List<String> {
+        val dir = File(home, "plugins").apply { mkdirs() }
+        val marker = File(dir, ".contoh-v1")
+        if (!force && marker.exists())
+            return dir.listFiles()?.filter {
+                it.isFile && (it.name.endsWith(".py") || it.name.endsWith(".sh"))
+            }?.map { it.name }?.sorted() ?: emptyList()
+        val examples = mapOf(
+            "halo.py" to exampleHaloPlugin(),
+            "waktu.sh" to exampleWaktuPlugin())
+        for ((name, body) in examples) {
+            val file = File(dir, name)
+            if (force || !file.exists())
+                check(writeIfChanged(file, body)) { "$name gagal dibuat" }
+            file.setExecutable(true, false)
+        }
+        check(writeIfChanged(marker,
+            "Contoh plugin Fire Agent terpasang sekali. " +
+                "Hapus file contoh bila tidak mau; tidak dipasang ulang " +
+                "otomatis.\n")) { "penanda contoh gagal dibuat" }
+        return examples.keys.sorted()
+    }
+
+    private fun exampleHaloPlugin(): String = """
+        # Contoh plugin Python: menyapa nama dari input JSON.
+        import json
+        import sys
+
+        raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {"input": raw}
+        nama = data.get("nama") or data.get("name") or "Arif"
+        print(json.dumps({
+            "ok": True,
+            "pesan": "Halo, %s! Plugin contoh Fire Agent jalan." % nama,
+            "input": data,
+        }, ensure_ascii=False))
+        """.trimIndent() + "\n"
+
+    private fun exampleWaktuPlugin(): String = """
+        # Contoh plugin shell: melaporkan waktu dan folder kerja Ubuntu.
+        printf '{"ok":true,"waktu":"%s","folder":"%s"}\n' "${'$'}(date -Is)" "${'$'}PWD"
         """.trimIndent() + "\n"
 
     private fun pluginReadme(): String = """
@@ -318,6 +375,10 @@ object Engine {
         Menjalankan plugin meminta persetujuan pengguna dulu, kecuali
         SHA-256 file-nya ada di pluginAllowHashes pada pengaturan aplikasi.
         Baris komentar pertama file menjadi deskripsi tool.
+
+        Contoh bawaan: halo.py (tool plugin_halo) dan waktu.sh
+        (tool plugin_waktu). Keduanya dipasang sekali dan tetap
+        meminta persetujuan sebelum jalan.
         """.trimIndent() + "\n"
 
     fun ensureBasePackages(c: Context, onProgress: (String) -> Unit): Boolean {

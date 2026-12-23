@@ -167,6 +167,27 @@ class CoreTest {
             it.contains("key", true) && it != "pluginAllowHashes" })
     }
 
+    @Test fun examplePluginsSeedOnceAndRespectDeletion() {
+        val home = Files.createTempDirectory("fire-home").toFile()
+        try {
+            assertEquals(listOf("halo.py", "waktu.sh"),
+                Engine.installExamplePlugins(home))
+            val halo = File(home, "plugins/halo.py")
+            assertTrue(halo.readText().contains("plugin contoh"))
+            assertTrue(File(home, "plugins/waktu.sh").exists())
+            // Deleting an example is respected: the 10-second re-sync
+            // must not resurrect it.
+            halo.delete()
+            Engine.installExamplePlugins(home)
+            assertFalse(halo.exists())
+            // The settings test card can force a reinstall.
+            Engine.installExamplePlugins(home, force = true)
+            assertTrue(halo.exists())
+        } finally {
+            home.deleteRecursively()
+        }
+    }
+
     @Test fun logTailAndSizeFormatting() {
         val file = Files.createTempFile("fire-agent", ".log").toFile()
         try {

@@ -17,6 +17,7 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -36,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -89,6 +91,19 @@ enum class SettingsPage(val label: String) {
     AgentConfig("Agent & konfigurasi"),
     Files("File workspace"), AgentLog("Log agent"),
     Engine("Mesin"), Permissions("Izin"), About("Tentang")
+}
+
+/** Fire Agent mark: flame with a terminal prompt, same vector as the
+ *  launcher icon. Replaces the placeholder letter F. */
+@Composable
+fun FireLogo(size: androidx.compose.ui.unit.Dp) {
+    Box(Modifier.size(size).clip(CircleShape).background(Ink)
+        .semantics { contentDescription = "Logo Fire Agent" },
+        contentAlignment = Alignment.Center) {
+        Image(painterResource(R.drawable.ic_launcher_foreground),
+            contentDescription = null,
+            modifier = Modifier.size(size * 0.92f))
+    }
 }
 
 @Composable
@@ -171,10 +186,7 @@ fun App() {
     }
     if (loading) {
         Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
-            Box(Modifier.size(72.dp).clip(CircleShape).background(Ink),
-                contentAlignment = Alignment.Center) {
-                Text("F", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
-            }
+            FireLogo(72.dp)
             Spacer(Modifier.height(16.dp))
             Text("Fire Agent", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
@@ -525,9 +537,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         CircleButton("☰", "Menu", onMenu)
         Spacer(Modifier.weight(1f))
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.size(40.dp).clip(CircleShape).background(Ink),
-                contentAlignment = Alignment.Center) {
-                Text("F", color = Color.White, fontWeight = FontWeight.Bold) }
+            FireLogo(40.dp)
             Text("Fire Agent", fontSize = 13.sp, color = Dim)
             Text((if (HeartbeatState.healthy) "● " else "○ ") +
                 "Mesin ${HeartbeatState.status}",
@@ -815,7 +825,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
             }
             SettingsPage.About -> {
                 SettingsCard {
-                    SettingsRow("F", "Fire Agent", "Versi ${BuildConfig.VERSION_NAME}")
+                    SettingsRow("◉", "Fire Agent", "Versi ${BuildConfig.VERSION_NAME}")
                     HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
                     SettingsRow("⚖", "Lisensi",
                         "GPL-3.0. Mesin agent berdasarkan jalur inti Hermes " +
@@ -854,6 +864,7 @@ fun AgentConfigSettings(store: Store) {
     var pluginHashes by remember { mutableStateOf(store.pluginAllowHashes) }
     var status by remember { mutableStateOf("") }
     var plugins by remember { mutableStateOf<List<String>>(emptyList()) }
+    val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         plugins = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             Engine.syncAgentFiles(ctx)
@@ -937,6 +948,70 @@ fun AgentConfigSettings(store: Store) {
         SettingsRow("⚿", "Akses agent ke pengaturan",
             "Agent membaca semua pengaturan dan mengubahnya hanya " +
                 "sesudah kartu persetujuanmu. API key tidak pernah dibuka.")
+    }
+    SettingsCard {
+        Spacer(Modifier.height(10.dp))
+        Text("Uji fitur", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp))
+        Text("Plugin contoh halo.py dan waktu.sh terpasang sekali dan " +
+            "tetap meminta persetujuanmu sebelum jalan. Mode latar " +
+            "belakang: nyalakan, kirim tugas di Chat, lalu pindah " +
+            "halaman; kabar datang saat selesai. Ubah pengaturan: " +
+            "salin perintah uji, tempel di Chat, lalu setujui kartu " +
+            "persetujuannya.",
+            color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                status = "Memasang ulang plugin contoh…"
+                scope.launch {
+                    val result = kotlinx.coroutines.withContext(
+                        kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            val home = File(Engine.rootfs(ctx),
+                                "root/.fire-agent")
+                            Engine.installExamplePlugins(home, force = true)
+                        }
+                    }
+                    result.onSuccess {
+                        plugins = it
+                        status = "Plugin contoh terpasang: " +
+                            it.joinToString(", ") +
+                            ". Minta agent menjalankan plugin_halo."
+                    }.onFailure {
+                        status = "Plugin contoh gagal dipasang: ${it.message}"
+                    }
+                }
+            }) { Text("Pasang contoh plugin") }
+            OutlinedButton(onClick = {
+                val next = !background
+                background = next
+                store.backgroundMode = next
+                status = if (next)
+                    "Mode latar belakang nyala untuk tes. Kirim tugas " +
+                        "di Chat, lalu pindah halaman."
+                else "Mode latar belakang mati; kembali ke mode chat."
+                thread { Runtime.reloadConfig(ctx) }
+            }) { Text(if (background) "Matikan mode latar" else "Tes mode latar") }
+        }
+        OutlinedButton(onClick = {
+            val perintah = "Uji tiga fitur ini satu per satu dan " +
+                "laporkan buktinya: (1) jalankan tool plugin_halo " +
+                "dengan input {\"nama\":\"Arif\"}; (2) jalankan tool " +
+                "plugin_waktu; (3) lewat tool app_settings ubah " +
+                "cacheTtlSeconds menjadi 3600, lalu baca lagi " +
+                "pengaturannya untuk membuktikan nilainya."
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+                as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText(
+                "Perintah uji Fire Agent", perintah))
+            status = "Perintah uji tersalin. Tempel di Chat dan " +
+                "setujui kartu persetujuannya."
+        }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+            Text("Salin perintah uji untuk agent")
+        }
+        Spacer(Modifier.height(6.dp))
     }
     if (status.isNotBlank())
         Text(status, color = Dim,

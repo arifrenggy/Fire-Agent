@@ -51,7 +51,7 @@ done.
   skips the approval card only for commands you listed), and plugin
   hash allowlist. The same settings live in Ubuntu at
   `/root/.fire-agent/config.yaml` (+ `config.json`), sessions in
-  `/root/.fire-agent/session/`, plugins (`.py`/`.sh`, subprocess, JSON
+  `/root/.fire-agent/session/`, example plugins `halo.py`/`waktu.sh` seeded once (approval still required), plugins (`.py`/`.sh`, subprocess, JSON
   in) in `/root/.fire-agent/plugins/`, release notes in
   `/root/.fire-agent/release_notes.md`, version in
   `/etc/fire_agent_version`, and `FIRE_AGENT_*` environment variables
