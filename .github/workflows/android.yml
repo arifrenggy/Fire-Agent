@@ -45,7 +45,7 @@ jobs:
       - name: Build PRoot and loader for arm64-v8a
         if: steps.proot-cache.outputs.cache-hit != 'true'
         run: ./scripts/build-proot-android.sh
-      - run: python3 -m unittest engine.test_engine -v
+      - run: python3 -m unittest discover -s engine -v
       - run: gradle testDebugUnitTest --stacktrace
       - name: Restore stable signing keystore
         if: github.event_name != 'pull_request'

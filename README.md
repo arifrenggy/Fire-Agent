@@ -179,7 +179,7 @@ Requirements: JDK 17, Android SDK 35, NDK 27, Gradle 8.9.
 
 ```bash
 ./scripts/build-proot-android.sh   # builds PRoot + loader into app/src/main/jniLibs
-python3 -m unittest engine.test_engine
+python3 -m unittest discover -s engine
 gradle testDebugUnitTest assembleRelease
 ```
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fire Engine: one Python process inside Ubuntu.
+"""Fire Engine: one Python process inside Ubuntu (engine.py core
+plus the fire_engine package beside it).
 
 Agent core pathways (chat loop, tools, approval, stop, sessions are driven
 by the Android UI) with a provider gateway module in the same process:
@@ -8,7 +9,6 @@ spirit from 9Router's gateway logic (MIT, decolua/9router) and the agent
 loop shape of Hermes (MIT, Nous Research). No second gateway process and
 no web dashboard. Standard library only, so install stays small.
 """
-import base64
 import hashlib
 import json
 import os
@@ -20,12 +20,51 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.2"
+# Engine modules (0.4.3 split): pure/parameterized units live in the
+# fire_engine package installed next to this file; engine.py keeps the
+# stateful core (paths, config, token, runs, tools, HTTP handler) and
+# re-exports the public names below for compatibility.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fire_engine.approval_crypto import (  # noqa: E402
+    _A, _B, _G, _N, _P, _b64url_decode, _ec_add, _ec_mul,
+    approval_message)
+from fire_engine.approval_crypto import (  # noqa: E402
+    verify_approval_signature as _verify_approval_signature)
+from fire_engine.context import compress_messages  # noqa: E402
+from fire_engine.memory_review import (  # noqa: E402
+    _MEMORY_REVIEW_PROMPT, _REMEMBER_RE, _TRIVIAL_RE, _clean_memory_entry,
+    _last_user_text, _parse_memory_review, memory_review_worth)
+from fire_engine.permissions import (  # noqa: E402
+    DANGEROUS, DANGEROUS_RE, SECRET_SETTING_WORDS, SETTING_ALIASES,
+    SETTING_KEYS, _NETWORK_CMD_RE, _PIPE_SHELL_RE, _SCP_HOST_RE,
+    _URL_HOST_RE, command_permission, domain_matches, extract_hosts,
+    is_dangerous, network_domain_allowed, normalize_setting,
+    sanitize_settings)
+from fire_engine.plugin_catalog import (  # noqa: E402
+    PLUGIN_CATALOG, _catalog_source, catalog_entry)
+from fire_engine.providers import PROVIDERS, GatewayError, list_models  # noqa: E402
+from fire_engine.providers import http_json as _http_json_impl  # noqa: E402
+from fire_engine.redaction import _SECRET_PATTERNS, redact_log  # noqa: E402
+from fire_engine.scheduling import schedule_next_run  # noqa: E402
+from fire_engine.stream_parser import _merge_tool_call  # noqa: E402
+from fire_engine.tool_calls import (  # noqa: E402
+    TOOL_NAME_ALIASES, TOOL_REQUIRED, _ACTION_RE, _CLAIM_RE,
+    answer_claims_done, normalize_tool_call, parse_text_tool_calls,
+    request_needs_tools)
+from fire_engine.tools_schema import TOOLS  # noqa: E402
+from fire_engine.ui_validation import (  # noqa: E402
+    ANDROID_UI_ACTIONS, ANDROID_UI_GLOBALS, _ui_coord,
+    validate_android_ui)
+from fire_engine.verification import (  # noqa: E402
+    _CODE_EXTS, _FUNCTIONAL_VERIFY_RE, _MUTATING_RE, _REREAD_VERIFY_RE,
+    _is_code_target, command_mutates, command_verification_kind)
+from fire_engine.yaml_config import (  # noqa: E402
+    _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
+
+VERSION = "0.4.3"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -76,18 +115,7 @@ STARTED_AT = time.time()
 LOG_PATH = os.environ.get("FIRE_AGENT_LOG",
     os.environ.get("SANDALWOOD_LOG", "/root/.fire-agent/agent.log"))
 _LOG_LOCK = threading.Lock()
-_SECRET_PATTERNS = [
-    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s'\"]+"), r"\1[disembunyikan]"),
-    (re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|bridge[_-]?token|password|passwd|secret)\b(\s*[:=]\s*)[^\s'\"]+"), r"\1\2[disembunyikan]"),
-    (re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|sk-or-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,})\b"), "[disembunyikan]"),
-]
-
-
-def redact_log(text):
-    value = str(text or "")
-    for pattern, replacement in _SECRET_PATTERNS:
-        value = pattern.sub(replacement, value)
-    return value
+# Secret redaction: fire_engine.redaction.
 
 
 def _append_log(path, event, detail=""):
@@ -144,86 +172,7 @@ DEFAULT_CONFIG = {
 _CONFIG_LOCK = threading.Lock()
 
 
-def _yaml_scalar(text):
-    value = text.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return value[1:-1]
-    if value.startswith("[") and value.endswith("]"):
-        inner = value[1:-1].strip()
-        return [_yaml_scalar(v) for v in inner.split(",")] if inner else []
-    low = value.lower()
-    if low in ("true", "yes", "on"):
-        return True
-    if low in ("false", "no", "off"):
-        return False
-    try:
-        return int(value)
-    except ValueError:
-        pass
-    try:
-        return float(value)
-    except ValueError:
-        return value
-
-
-def parse_simple_yaml(text):
-    """Parse the config subset; unknown shapes are ignored, not fatal."""
-    root = {}
-    section = None
-    list_key = None
-    for raw in str(text or "").splitlines():
-        line = raw.split(" #", 1)[0].rstrip()
-        if not line.strip() or line.strip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if stripped.startswith("- ") or stripped == "-":
-            if section is not None and list_key:
-                target = root.setdefault(section, {})
-                if not isinstance(target.get(list_key), list):
-                    target[list_key] = []
-                target[list_key].append(_yaml_scalar(stripped[1:].strip()))
-            continue
-        if ":" not in stripped:
-            continue
-        key, _, value = stripped.partition(":")
-        key = key.strip()
-        value = value.strip()
-        if indent == 0:
-            if value == "":
-                section = key
-                root.setdefault(section, {})
-                list_key = None
-            else:
-                root[key] = _yaml_scalar(value)
-                section = None
-                list_key = key if isinstance(root[key], list) else None
-        elif section is not None:
-            target = root.setdefault(section, {})
-            if value == "":
-                target[key] = []
-                list_key = key
-            else:
-                target[key] = _yaml_scalar(value)
-                list_key = key if isinstance(target[key], list) else None
-    return root
-
-
-def _deep_merge(base, overlay):
-    out = dict(base)
-    for key, value in (overlay or {}).items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = _deep_merge(out[key], value)
-        else:
-            out[key] = value
-    return out
-
-
-def _clamp_int(value, default, low, high):
-    try:
-        return max(low, min(high, int(value)))
-    except Exception:
-        return default
+# YAML parsing/clamps: fire_engine.yaml_config.
 
 
 def _under(path, root):
@@ -333,111 +282,16 @@ def _sigusr1(_signum, _frame):
 
 
 
-def _b64url_decode(text):
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-
-
-# ECDSA P-256 verification, pure stdlib. Android signs approvals with
-# SHA256withECDSA in the Keystore; the signature arrives as raw r||s.
-_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
-_A = _P - 3
-_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
-_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
-      0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
-_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
-
-
-def _ec_add(p1, p2):
-    if p1 is None:
-        return p2
-    if p2 is None:
-        return p1
-    x1, y1 = p1
-    x2, y2 = p2
-    if x1 == x2 and (y1 + y2) % _P == 0:
-        return None
-    if p1 == p2:
-        slope = (3 * x1 * x1 + _A) * pow(2 * y1, -1, _P) % _P
-    else:
-        slope = (y2 - y1) * pow(x2 - x1, -1, _P) % _P
-    x3 = (slope * slope - x1 - x2) % _P
-    return x3, (slope * (x1 - x3) - y1) % _P
-
-
-def _ec_mul(k, point):
-    result = None
-    addend = point
-    while k:
-        if k & 1:
-            result = _ec_add(result, addend)
-        addend = _ec_add(addend, addend)
-        k >>= 1
-    return result
-
-
 def verify_approval_signature(message, signature_b64, pubkey_b64=None):
-    """True only for a valid Keystore signature over the exact message.
+    """Engine facade: default to the Keystore public key from the
+    environment; the pure verifier lives in fire_engine.approval_crypto."""
+    return _verify_approval_signature(
+        message, signature_b64,
+        APPROVAL_PUBKEY if pubkey_b64 is None else pubkey_b64)
 
-    Fail closed: no public key configured, malformed input, or a point
-    not on the curve all count as not approved."""
-    try:
-        pub = _b64url_decode(pubkey_b64 if pubkey_b64 is not None
-                             else APPROVAL_PUBKEY)
-        sig = _b64url_decode(signature_b64 or "")
-        if len(pub) != 64 or len(sig) != 64:
-            return False
-        q = (int.from_bytes(pub[:32], "big"), int.from_bytes(pub[32:], "big"))
-        if (q[1] * q[1] - (q[0] ** 3 + _A * q[0] + _B)) % _P != 0:
-            return False
-        r = int.from_bytes(sig[:32], "big")
-        s = int.from_bytes(sig[32:], "big")
-        if not (1 <= r < _N and 1 <= s < _N):
-            return False
-        z = int.from_bytes(hashlib.sha256(message.encode()).digest(), "big")
-        w = pow(s, -1, _N)
-        point = _ec_add(_ec_mul(z * w % _N, _G), _ec_mul(r * w % _N, q))
-        return point is not None and point[0] % _N == r
-    except Exception:
-        return False
+# Provider registry: fire_engine.providers.
 
-
-def approval_message(request_id, approval_id, approved):
-    return "fire-approve-v1\n%s\n%s\n%s" % (
-        request_id, approval_id, "1" if approved else "0")
-
-PROVIDERS = {
-    "groq": {"label": "Groq", "base": "https://api.groq.com/openai/v1"},
-    "openrouter": {"label": "OpenRouter", "base": "https://openrouter.ai/api/v1"},
-    "opencode": {"label": "OpenCode", "base": "https://opencode.ai/zen/v1"},
-    # Antigravity uses a Google account login (agy), not an API key that a
-    # gateway can reuse. It stays a terminal login for now; the gateway
-    # reports that honestly instead of pretending to route it.
-    "antigravity": {"label": "Antigravity", "base": None},
-}
-
-DANGEROUS = [
-    # rm recursive/force in any spelling: -rf, -r -f, --recursive --force
-    r"\brm\b[^|;&]*(\s-[a-z]*[rf][a-z]*\b|\s--(recursive|force)\b)",
-    r"\bfind\b[^|;&]*\s-(delete|exec\s+rm)\b",
-    r"\b(mkfs|fdisk|shred)\b|\bdd\s+if=",
-    r"\b(chmod|chown)\b[^|;&]*(\s-[a-z]*R|\s--recursive\b)",
-    r"\b(apt|apt-get|dpkg)\s+(remove|purge)\b",
-    r"\b(pkill|killall)\b",
-    r"\bkill\s+(-9\s+)?-?\d",
-    r"\b(curl|wget)\b.*\|\s*(ba)?sh\b",
-    r"(>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b)[^|;&]*/(etc|usr|bin|sbin|root/sandalwood|root/\.hermes|root/\.fire-agent)/",
-    r"\b(shutdown|reboot|poweroff)\b",
-    r"\b(truncate)\b[^|;&]*\s-s\s*0",
-    # Scripted deletion / process control that skips the rm spelling.
-    r"\b(python3?|node|perl|ruby)\b.*\b(rmtree|os\.remove|os\.unlink|fs\.rm|unlinkSync|killpg|os\.kill)\b",
-    r"/proc/\d+/(environ|mem|fd)\b",
-    r"\b(base64|xxd)\b[^|;&]*\|\s*(ba)?sh\b",
-]
-DANGEROUS_RE = [re.compile(p) for p in DANGEROUS]
-
-
-def is_dangerous(command):
-    return any(p.search(command or "") for p in DANGEROUS_RE)
+# Dangerous-command policy: fire_engine.permissions.
 
 
 # File tools get a real path policy, not a regex (audit critical 2).
@@ -494,39 +348,13 @@ def path_policy(path, write, workspace=None):
     return "approval"
 
 
-class GatewayError(Exception):
-    def __init__(self, message, status=0):
-        super().__init__(message)
-        self.status = status
-
-
 def http_json(url, key, payload=None, timeout=None):
+    """Gateway HTTP with the live config timeout. Kept as an engine
+    facade so stream_completion and tests patching engine.http_json
+    keep working after the module split."""
     if timeout is None:
         timeout = CONFIG["timeouts"]["provider_seconds"]
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
-    req.add_header("Content-Type", "application/json")
-    if key:
-        req.add_header("Authorization", "Bearer " + key)
-    if "opencode.ai" in url:
-        # OpenCode Zen free models are gated on the client user agent.
-        req.add_header("User-Agent", "opencode/1.17.0")
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")[:500]
-        raise GatewayError(f"HTTP {e.code}: {body}", e.code)
-    except Exception as e:
-        raise GatewayError(str(e), 0)
-
-
-def list_models(provider, key):
-    info = PROVIDERS.get(provider)
-    if not info or not info["base"]:
-        raise GatewayError("Provider ini tidak memakai API key gateway.")
-    with http_json(info["base"] + "/models", key, timeout=30) as r:
-        data = json.loads(r.read().decode())
-    return sorted({m.get("id", "") for m in data.get("data", []) if m.get("id")})
+    return _http_json_impl(url, key, payload, timeout=timeout)
 
 
 # ------------------------------------------------------- app settings
@@ -535,104 +363,7 @@ def list_models(provider, key):
 # Keystore, the bridge token stays on stdin, and the approval private key
 # never enters Ubuntu. A change needs the same signed approval card as a
 # dangerous command; the Android app then applies and validates it.
-SETTING_KEYS = (
-    "provider", "model", "fallbackProvider", "fallbackModel",
-    "backgroundMode", "workingDirectory",
-    "toolTimeoutSeconds", "approvalTimeoutSeconds",
-    "providerTimeoutSeconds", "maxSteps",
-    "cacheEnabled", "cacheTtlSeconds",
-    "allowCommands", "denyCommands", "pluginAllowHashes", "allowedDomains",
-)
-SECRET_SETTING_WORDS = ("apikey", "api_key", "token", "password",
-                        "secret", "keystore", "bridge")
-
-
-def sanitize_settings(value):
-    """Drop anything secret-shaped from a settings snapshot, recursively.
-    hasKey booleans survive: knowing a key exists is not the key."""
-    if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
-            low = str(key).lower().replace("-", "_")
-            if low != "haskey" and any(w in low for w in SECRET_SETTING_WORDS):
-                continue
-            if low == "key":
-                continue
-            out[key] = sanitize_settings(item)
-        return out
-    if isinstance(value, list):
-        return [sanitize_settings(v) for v in value]
-    return value
-
-
-def command_permission(command, settings):
-    """Granular command permission from app settings (authoritative).
-
-    Returns 'deny' (blocked outright), 'allow' (user allowlisted it, so
-    no approval card), or 'ask' (normal dangerous-command gate). Deny
-    always wins over allow. Patterns are regexes the user wrote in
-    Pengaturan; invalid ones are ignored, never treated as allow."""
-    settings = settings or {}
-    for pattern in settings.get("denyCommands") or []:
-        try:
-            if re.search(str(pattern), command or ""):
-                return "deny"
-        except re.error:
-            continue
-    for pattern in settings.get("allowCommands") or []:
-        try:
-            if re.search(str(pattern), command or ""):
-                return "allow"
-        except re.error:
-            continue
-    if network_domain_allowed(command, settings):
-        return "allow"
-    return "ask"
-
-
-# Permanent per-domain network permission (user-written in Pengaturan,
-# or proposed by the agent through the signed app_settings card). A
-# fetch/upload command whose every URL host is on the list skips the
-# approval card, including curl|sh from that exact domain — that is
-# what "permanent for this domain" means, and the user chose it.
-# Anything destructive beyond the fetch itself still needs the card.
-_URL_HOST_RE = re.compile(
-    r"(?:https?|ftp)://(?:[^/@\s'\"]+@)?([A-Za-z0-9.-]+)", re.I)
-_SCP_HOST_RE = re.compile(r"\bgit@([A-Za-z0-9.-]+):")
-_NETWORK_CMD_RE = re.compile(
-    r"\b(curl|wget)\b|\bgit\s+(clone|pull|fetch|push)\b"
-    r"|\bpip3?\s+install\b", re.I)
-_PIPE_SHELL_RE = re.compile(r"\|\s*(ba)?sh\b")
-
-
-def extract_hosts(command):
-    hosts = [h.lower().rstrip(".") for h in _URL_HOST_RE.findall(command or "")]
-    hosts += [h.lower().rstrip(".") for h in _SCP_HOST_RE.findall(command or "")]
-    return hosts
-
-
-def domain_matches(host, pattern):
-    pattern = str(pattern or "").strip().lower().rstrip(".")
-    if not pattern or not host:
-        return False
-    if pattern.startswith("*."):
-        return host.endswith(pattern[1:]) and host != pattern[2:]
-    return host == pattern
-
-
-def network_domain_allowed(command, settings):
-    allowed = (settings or {}).get("allowedDomains") or []
-    if not allowed or not _NETWORK_CMD_RE.search(command or ""):
-        return False
-    hosts = extract_hosts(command)
-    if not hosts:
-        return False
-    if not all(any(domain_matches(h, p) for p in allowed) for h in hosts):
-        return False
-    # Destructive parts beyond fetching from the allowed domain
-    # (rm -rf, mkfs, writing system paths, ...) still need the card.
-    rest = _PIPE_SHELL_RE.sub("", command or "")
-    return not is_dangerous(rest)
+# Settings/permission policy: fire_engine.permissions.
 
 
 # ---------------------------------------------------------------- plugins
@@ -700,183 +431,7 @@ def plugin_tools(config):
 # approval card shows the exact command. Installing a catalog plugin
 # does not allowlist it; running it still needs the approval card
 # unless the user put its hash in pluginAllowHashes.
-def _catalog_source(body):
-    return body.strip() + "\n"
-
-
-PLUGIN_CATALOG = {
-    "halo": {
-        "file": "halo.py",
-        "description": "Menyapa nama dari input JSON (contoh plugin).",
-        "source": _catalog_source("""
-# Contoh plugin Python: menyapa nama dari input JSON.
-import json
-import sys
-
-raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
-try:
-    data = json.loads(raw)
-except Exception:
-    data = {"input": raw}
-nama = data.get("nama") or data.get("name") or "Arif"
-print(json.dumps({
-    "ok": True,
-    "pesan": "Halo, %s! Plugin contoh Fire Agent jalan." % nama,
-    "input": data,
-}, ensure_ascii=False))
-"""),
-    },
-    "waktu": {
-        "file": "waktu.sh",
-        "description": "Waktu Ubuntu dan folder kerja sekarang.",
-        "source": _catalog_source("""
-# Contoh plugin shell: melaporkan waktu dan folder kerja Ubuntu.
-printf '{"ok":true,"waktu":"%s","folder":"%s"}\n' "$(date -Is)" "$PWD"
-"""),
-    },
-    "teks": {
-        "file": "teks.py",
-        "description": "Hitung kata/karakter/baris dan buat slug dari teks.",
-        "source": _catalog_source("""
-# Plugin teks: hitung kata, karakter, baris; buat slug.
-import json
-import re
-import sys
-
-raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
-try:
-    data = json.loads(raw)
-    teks = str(data.get("teks") or data.get("text") or "")
-except Exception:
-    teks = raw
-slug = re.sub(r"[^a-z0-9]+", "-", teks.lower()).strip("-")[:80]
-print(json.dumps({
-    "ok": True, "kata": len(teks.split()), "karakter": len(teks),
-    "baris": teks.count(chr(10)) + (1 if teks else 0), "slug": slug,
-}, ensure_ascii=False))
-"""),
-    },
-    "json_rapi": {
-        "file": "json_rapi.py",
-        "description": "Periksa JSON, rapikan atau padatkan, daftar kuncinya.",
-        "source": _catalog_source("""
-# Plugin JSON: periksa, rapikan/padatkan, daftar kunci tingkat atas.
-import json
-import sys
-
-raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
-try:
-    data = json.loads(raw)
-    isi = data.get("json", data) if isinstance(data, dict) else data
-    if isinstance(isi, str):
-        isi = json.loads(isi)
-    padat = bool(data.get("padat")) if isinstance(data, dict) else False
-    hasil = (json.dumps(isi, ensure_ascii=False, separators=(",", ":"))
-             if padat else json.dumps(isi, ensure_ascii=False, indent=2))
-    print(json.dumps({
-        "ok": True, "valid": True,
-        "kunci": sorted(isi) if isinstance(isi, dict) else [],
-        "hasil": hasil[:8000],
-    }, ensure_ascii=False))
-except Exception as e:
-    print(json.dumps({"ok": False, "valid": False, "error": str(e)},
-                     ensure_ascii=False))
-"""),
-    },
-    "hitung": {
-        "file": "hitung.py",
-        "description": "Hitung ekspresi aritmetika aman (+ - * / % ** kurung).",
-        "source": _catalog_source("""
-# Plugin hitung: aritmetika aman lewat AST, tanpa eval bebas.
-import ast
-import json
-import operator
-import sys
-
-OPS = {ast.Add: operator.add, ast.Sub: operator.sub,
-       ast.Mult: operator.mul, ast.Div: operator.truediv,
-       ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
-       ast.Pow: operator.pow, ast.USub: operator.neg,
-       ast.UAdd: operator.pos}
-
-def nilai(node):
-    if isinstance(node, ast.Expression):
-        return nilai(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return node.value
-    if isinstance(node, ast.BinOp) and type(node.op) in OPS:
-        if isinstance(node.op, ast.Pow) and abs(nilai(node.right)) > 1000:
-            raise ValueError("pangkat terlalu besar")
-        return OPS[type(node.op)](nilai(node.left), nilai(node.right))
-    if isinstance(node, ast.UnaryOp) and type(node.op) in OPS:
-        return OPS[type(node.op)](nilai(node.operand))
-    raise ValueError("ekspresi tidak diizinkan")
-
-raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
-try:
-    data = json.loads(raw)
-    ekspresi = str(data.get("ekspresi") or data.get("expression") or "")
-except Exception:
-    ekspresi = raw
-try:
-    hasil = nilai(ast.parse(ekspresi, mode="eval"))
-    print(json.dumps({"ok": True, "ekspresi": ekspresi, "hasil": hasil},
-                     ensure_ascii=False))
-except Exception as e:
-    print(json.dumps({"ok": False, "ekspresi": ekspresi,
-                      "error": str(e)}, ensure_ascii=False))
-"""),
-    },
-    "file_ringkas": {
-        "file": "file_ringkas.py",
-        "description": "Ringkasan file workspace: jumlah, total ukuran, terbesar.",
-        "source": _catalog_source("""
-# Plugin file: ringkasan isi /root/workspace (hanya baca).
-import json
-import os
-import sys
-
-raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
-try:
-    data = json.loads(raw)
-except Exception:
-    data = {}
-akar = os.path.realpath(str(data.get("folder") or "/root/workspace"))
-if not (akar == "/root/workspace" or akar.startswith("/root/workspace/")):
-    print(json.dumps({"ok": False,
-                      "error": "folder harus di dalam /root/workspace"},
-                     ensure_ascii=False))
-    raise SystemExit
-berkas = []
-for dirpath, dirnames, filenames in os.walk(akar):
-    dirnames[:] = [d for d in dirnames if not os.path.islink(
-        os.path.join(dirpath, d))]
-    for nama in filenames:
-        jalur = os.path.join(dirpath, nama)
-        if os.path.islink(jalur):
-            continue
-        try:
-            berkas.append((os.path.getsize(jalur),
-                           os.path.relpath(jalur, akar)))
-        except OSError:
-            pass
-berkas.sort(reverse=True)
-print(json.dumps({
-    "ok": True, "folder": akar, "jumlahFile": len(berkas),
-    "totalBytes": sum(b[0] for b in berkas),
-    "terbesar": [{"file": b[1], "bytes": b[0]} for b in berkas[:10]],
-}, ensure_ascii=False))
-"""),
-    },
-}
-
-
-def catalog_entry(name):
-    entry = PLUGIN_CATALOG.get(str(name or "").strip().lower())
-    if entry is None:
-        return None
-    digest = hashlib.sha256(entry["source"].encode()).hexdigest()
-    return dict(entry, name=str(name).strip().lower(), sha256=digest)
+# Catalog data/entry: fire_engine.plugin_catalog.
 
 
 def plugin_catalog_list():
@@ -1432,22 +987,7 @@ def save_schedules(schedules):
     return schedules
 
 
-def schedule_next_run(schedule, after=None):
-    """Next epoch run time for an interval or daily schedule."""
-    after = int(after if after is not None else time.time())
-    daily = str(schedule.get("dailyTime", "") or "")
-    match = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", daily)
-    if match:
-        local = time.localtime(after)
-        candidate = time.mktime((
-            local.tm_year, local.tm_mon, local.tm_mday,
-            int(match.group(1)), int(match.group(2)), 0,
-            0, 0, -1))
-        if candidate <= after:
-            candidate += 86400
-        return int(candidate)
-    interval = _clamp_int(schedule.get("intervalMinutes"), 60, 5, 10080)
-    return after + interval * 60
+# Next-run calculation: fire_engine.scheduling.
 
 
 def run_schedule(args, run, emit):
@@ -1535,110 +1075,9 @@ def run_phone_status():
 # fallback for background runs); the app executes it and posts the
 # result back with the bridge token, which nothing inside Ubuntu
 # knows, so a result cannot be forged from the agent's terminal.
-ANDROID_UI_ACTIONS = ("status", "screenshot", "tree", "tap_text",
-                      "tap", "swipe", "type_text", "global", "open_app")
-ANDROID_UI_GLOBALS = ("back", "home", "recents", "notifications",
-                      "quick_settings")
+# Request validation: fire_engine.ui_validation. Pending registry stays here.
 PENDING_ANDROID_UI = {}
 _ANDROID_UI_LOCK = threading.Lock()
-
-
-def _ui_coord(value, name):
-    try:
-        number = float(value)
-    except Exception:
-        return None, "%s harus angka 0-1000 (koordinat relatif layar)." % name
-    if not 0 <= number <= 1000:
-        return None, "%s harus 0-1000 (koordinat relatif layar)." % name
-    return number, None
-
-
-def validate_android_ui(args):
-    """Normalize one android_ui request or explain why it is invalid.
-    Returns (clean_args, approval_text, log_text); clean_args is None
-    when invalid and approval_text holds the refusal for the model."""
-    action = str(args.get("action", "status")).lower()
-    if action not in ANDROID_UI_ACTIONS:
-        return None, ("Action android_ui tidak dikenal: %s. Pilihan: %s"
-                      % (action, ", ".join(ANDROID_UI_ACTIONS))), ""
-    clean = {"action": action}
-    delay = _clamp_int(args.get("delaySeconds"), 0, 0, 10)
-    if delay:
-        clean["delaySeconds"] = delay
-    delay_text = (" sesudah jeda %d detik (beri waktu pindah aplikasi)"
-                  % delay) if delay else ""
-    if action == "status":
-        return clean, "", ""
-    if action == "screenshot":
-        text = ("Ambil screenshot layar HP sekarang%s dan simpan ke "
-                "/root/workspace/screenshots/." % delay_text)
-        return clean, text, "screenshot layar HP"
-    if action == "tree":
-        text = ("Baca teks dan tombol yang tampil di layar HP "
-                "sekarang%s (kolom password disembunyikan)."
-                % delay_text)
-        return clean, text, "baca isi layar HP"
-    if action == "tap_text":
-        target = str(args.get("text", "")).strip()[:200]
-        if not target:
-            return None, "tap_text perlu text tombol/label yang diketuk.", ""
-        clean["text"] = target
-        return clean, ("Ketuk elemen layar berlabel %r%s."
-                       % (target, delay_text)), "ketuk elemen layar"
-    if action in ("tap", "swipe"):
-        keys = (("x", "y") if action == "tap"
-                else ("x1", "y1", "x2", "y2"))
-        for key in keys:
-            value, error = _ui_coord(args.get(key), key)
-            if error:
-                return None, error, ""
-            clean[key] = value
-        if action == "tap":
-            return clean, ("Ketuk layar di titik relatif (%g, %g) dari "
-                           "1000x1000%s."
-                           % (clean["x"], clean["y"], delay_text)), \
-                "ketuk layar"
-        clean["durationMs"] = _clamp_int(args.get("durationMs"), 300,
-                                         50, 3000)
-        return clean, ("Geser layar dari (%g, %g) ke (%g, %g)%s."
-                       % (clean["x1"], clean["y1"], clean["x2"],
-                          clean["y2"], delay_text)), "geser layar"
-    if action == "type_text":
-        text = str(args.get("text", ""))
-        if not text:
-            return None, "type_text perlu text yang diketik.", ""
-        if len(text) > 2000:
-            return None, "type_text maksimal 2000 karakter sekali jalan.", ""
-        clean["text"] = text
-        clean["replace"] = bool(args.get("replace"))
-        shown = text if len(text) <= 300 else text[:300] + "…"
-        return clean, ("Ketik teks ini ke kolom yang sedang fokus%s: %r"
-                       % (" (mengganti isi lama)" if clean["replace"]
-                          else "", shown)), \
-            "ketik teks %d karakter ke layar" % len(text)
-    if action == "global":
-        target = str(args.get("target", "")).lower()
-        if target not in ANDROID_UI_GLOBALS:
-            return None, ("global perlu target salah satu: %s"
-                          % ", ".join(ANDROID_UI_GLOBALS)), ""
-        clean["target"] = target
-        labels = {"back": "Kembali (Back)", "home": "Home",
-                  "recents": "aplikasi terakhir (Recents)",
-                  "notifications": "panel notifikasi",
-                  "quick_settings": "panel pengaturan cepat"}
-        return clean, ("Tekan tombol sistem %s%s."
-                       % (labels[target], delay_text)), \
-            "tombol sistem " + target
-    if action == "open_app":
-        package = str(args.get("package", "")).strip()
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+",
-                            package):
-            return None, ("open_app perlu package aplikasi yang valid, "
-                          "contoh com.whatsapp."), ""
-        clean["package"] = package
-        return clean, ("Buka aplikasi %s di HP%s."
-                       % (package, delay_text)), "buka aplikasi " + package
-    return None, "Action android_ui tidak dikenal: " + action, ""
 
 
 def pending_android_ui():
@@ -1717,44 +1156,7 @@ def run_notify(args, emit):
 # the model's memory. The inside agent claimed a Laravel portfolio was
 # done without writing files, then forgot a still-running serve; both
 # failures are structural, so both fixes are structural.
-_CODE_EXTS = {
-    ".php", ".py", ".js", ".jsx", ".ts", ".tsx", ".kt", ".kts", ".java",
-    ".html", ".htm", ".css", ".scss", ".json", ".yaml", ".yml", ".toml",
-    ".sh", ".xml", ".sql", ".vue", ".rb", ".go", ".rs", ".c", ".cpp",
-}
-_MUTATING_RE = [re.compile(p, re.I) for p in (
-    r"(^|[;&|]\s*)(cp|mv|install|mkdir|touch|ln)\b",
-    r"\b(sed\s+-i|perl\s+-[a-z]*pi|tee\b)",
-    r"(?<![0-9<>])>>?\s*[^&\s]",
-    r"\b(composer\s+(create-project|require|install|update)"
-    r"|npm\s+(install|ci|create)|yarn\s+add|pnpm\s+(add|install)"
-    r"|pip3?\s+install|apt(-get)?\s+install"
-    r"|php\s+artisan\s+(make:|migrate|db:seed)"
-    r"|git\s+(apply|checkout|clone|pull|merge|rebase|commit)"
-    r"|laravel\s+new)\b",
-    r"\b(python3?|node)\b.*\b(open\([^)]*['\"][wa]|writeFile|write_text)\b",
-)]
-_FUNCTIONAL_VERIFY_RE = [re.compile(p, re.I) for p in (
-    r"\b(pytest|unittest|phpunit|jest|vitest|mocha)\b",
-    r"\b(gradle|gradlew|mvn|make|cargo|go)\b[^;&|]*\b(test|build|check|lint)\b",
-    r"\bnpm\s+(test|run\s+(test|build|lint|check))\b",
-    r"\bphp\s+artisan\s+(--version|route:list|test)\b",
-    r"\bphp\s+-l\b",
-    r"\bpython3?\s+-m\s+(py_compile|unittest|pytest)\b",
-    r"\bnode\s+--check\b",
-    r"\bcomposer\s+(validate|test)\b",
-    r"\bcurl\b[^;&|]*https?://(127\.0\.0\.1|localhost)",
-    r"\b(php|python3?|node|ruby)\s+(-v|--version|version)\b",
-    r"\b(composer|npm|git)\s+--version\b",
-)]
-_REREAD_VERIFY_RE = [re.compile(p, re.I) for p in (
-    r"(^|[;&|]\s*)(cat|head|tail|grep|rg|ls|stat|sha256sum|md5sum|wc)\b",
-    r"\bgit\s+(diff|status)\b",
-)]
-
-
-def _is_code_target(target):
-    return os.path.splitext(str(target).split(" ")[0])[1].lower() in _CODE_EXTS
+# Classification: fire_engine.verification (ledger on Run below).
 
 
 def record_edit(run, target, kind="file"):
@@ -1806,16 +1208,6 @@ def record_verification(run, evidence, ok=True, functional=False,
     return False
 
 
-def command_mutates(command):
-    return any(p.search(command or "") for p in _MUTATING_RE)
-
-
-def command_verification_kind(command):
-    if any(p.search(command or "") for p in _FUNCTIONAL_VERIFY_RE):
-        return "functional"
-    if any(p.search(command or "") for p in _REREAD_VERIFY_RE):
-        return "reread"
-    return ""
 
 
 # Process registry: servers the agent starts detached are recorded with
@@ -2432,42 +1824,7 @@ def run_session_search(args):
                       ensure_ascii=False, indent=2)
 
 
-def compress_messages(messages, max_chars=70000):
-    """Deterministic context compression: older turns become a bounded
-    extractive summary, the newest turns stay verbatim. No extra model
-    call, so it costs no quota on the phone."""
-    def size(items):
-        return sum(len(json.dumps(item, ensure_ascii=False, default=str))
-                   for item in items)
-    if size(messages) <= max_chars or len(messages) <= 14:
-        return messages
-    system = messages[:1] if messages and \
-        messages[0].get("role") == "system" else []
-    rest = messages[len(system):]
-    tail = rest[-12:]
-    while tail and tail[0].get("role") == "tool":
-        tail = tail[1:]
-    older = rest[:len(rest) - len(tail)]
-    lines = []
-    for message in older:
-        content = message.get("content") or ""
-        if not isinstance(content, str):
-            content = json.dumps(content, ensure_ascii=False, default=str)
-        content = redact_log(content).replace("\n", " ").strip()
-        if content:
-            lines.append("- %s: %s" % (message.get("role", "?"),
-                                       content[:240]))
-    summary = ("[Ringkasan konteks terkompresi oleh mesin; %d pesan lama "
-               "dipadatkan, pesan terbaru tetap utuh]\n%s"
-               % (len(older), "\n".join(lines)[:6000]))
-    compressed_tail = []
-    for message in tail:
-        item = dict(message)
-        if isinstance(item.get("content"), str) \
-                and len(item["content"]) > 8000:
-            item["content"] = item["content"][:8000] + "\n…[dipotong mesin]"
-        compressed_tail.append(item)
-    return system + [{"role": "user", "content": summary}] + compressed_tail
+# Compression: fire_engine.context.
 
 
 def frozen_system_context(session_id, system):
@@ -2492,275 +1849,7 @@ def frozen_system_context(session_id, system):
     return content
 
 
-TOOLS = [
-    {"type": "function", "function": {
-        "name": "terminal",
-        "description": ("REQUIRED for running anything: execute a shell "
-                        "command in Ubuntu and return its real output "
-                        "and exit status. Describing a command in chat "
-                        "does NOT run it. Working directory is the "
-                        "workspace (/root/workspace by default); phone "
-                        "storage is /root/phone when permission is "
-                        "granted. Dangerous commands automatically show "
-                        "the user an approval card, so call this instead "
-                        "of asking permission in text."),
-        "parameters": {"type": "object", "properties": {
-            "command": {"type": "string",
-                        "description": "Exact shell command to run"}},
-            "required": ["command"]}}},
-    {"type": "function", "function": {
-        "name": "read_file",
-        "description": ("REQUIRED to see a file: read a text file and "
-                        "return its real content. Never claim a file "
-                        "exists or guess its content without calling "
-                        "this. Path may be absolute or relative to the "
-                        "workspace."),
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {
-        "name": "write_file",
-        "description": ("REQUIRED to create or replace a file: write "
-                        "content to path, creating folders. Typing code "
-                        "or file content in your chat reply does NOT "
-                        "create any file; only this tool does. Path may "
-                        "be absolute or relative to the workspace."),
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"}, "content": {"type": "string"}},
-            "required": ["path", "content"]}}},
-    {"type": "function", "function": {
-        "name": "edit_file",
-        "description": ("Edit an existing file by replacing exact "
-                        "old_text with new_text. Prefer this over "
-                        "rewriting a whole file. old_text must match "
-                        "the file exactly; read the file first. Fails "
-                        "without changing anything when old_text is "
-                        "missing or matches more than once (unless "
-                        "replace_all is true)."),
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"},
-            "old_text": {"type": "string"},
-            "new_text": {"type": "string"},
-            "replace_all": {"type": "boolean"}},
-            "required": ["path", "old_text", "new_text"]}}},
-    {"type": "function", "function": {
-        "name": "list_files",
-        "description": ("List files and folders at a path (default the "
-                        "workspace) with sizes. Use this to check what "
-                        "really exists instead of guessing or claiming "
-                        "a project/folder was created."),
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"},
-            "recursive": {"type": "boolean"}},
-            "required": []}}},
-    {"type": "function", "function": {
-        "name": "search_files",
-        "description": ("Search file contents under a folder for a "
-                        "text query and return matching file:line "
-                        "results. Use it to find code/text instead of "
-                        "guessing where something is."),
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string"},
-            "path": {"type": "string"}},
-            "required": ["query"]}}},
-    {"type": "function", "function": {
-        "name": "delete_file",
-        "description": ("Delete one file. Always shows the user an "
-                        "approval card first, so call this instead of "
-                        "asking permission in text or using rm for a "
-                        "single file. A checkpoint snapshot is kept."),
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {
-        "name": "app_settings",
-        "description": ("Read all Fire Agent app settings (provider, model, "
-                        "fallback, mode, working directory, timeouts, cache, "
-                        "command permissions, paths, which providers have a "
-                        "key) or change one writable setting. Writable keys "
-                        "for action=set: provider, model, fallbackProvider, "
-                        "fallbackModel, backgroundMode, workingDirectory, "
-                        "toolTimeoutSeconds, approvalTimeoutSeconds, "
-                        "providerTimeoutSeconds, maxSteps, cacheEnabled, "
-                        "cacheTtlSeconds, allowCommands, denyCommands, "
-                        "pluginAllowHashes, allowedDomains (permanent "
-                        "per-domain network permission, one hostname per "
-                        "line, *.example.com for subdomains). "
-                        "action=list_keys returns that "
-                        "writableKeys list; action=get returns values plus "
-                        "providers with hasKey. API keys, "
-                        "tokens, and passwords are never readable or "
-                        "writable here; the user enters keys in Pengaturan. "
-                        "A change shows the user an approval card first."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["get", "set", "list_keys"]},
-            "key": {"type": "string"},
-            "value": {"anyOf": [{"type": "string"}, {"type": "number"},
-                                 {"type": "boolean"},
-                                 {"type": "array", "items": {"type": "string"}}],
-                      "description": "New value for action=set"}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "memory",
-        "description": ("Working memory across sessions: current task, "
-                        "step reached, and notes. action=get reads it, "
-                        "set_task saves task+step, add_note appends a "
-                        "note, clear erases it. It is injected into "
-                        "every chat context, so update it as work moves."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["get", "set_task", "add_note", "clear",
-                       "read_files", "append_memory", "append_user",
-                       "replace_memory", "replace_user"]},
-            "task": {"type": "string"}, "step": {"type": "string"},
-            "note": {"type": "string"},
-            "content": {"type": "string"}}, "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "schedule",
-        "description": ("Recurring tasks run by the Android app. "
-                        "action=create needs title, prompt, and either "
-                        "intervalMinutes (5-10080) or dailyTime HH:MM; "
-                        "it asks the user's approval first. list, "
-                        "delete, enable, disable manage schedules by id. "
-                        "Results land in a new session plus a notification."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["create", "list", "delete", "enable",
-                                "disable"]},
-            "id": {"type": "string"}, "title": {"type": "string"},
-            "prompt": {"type": "string"},
-            "intervalMinutes": {"type": "integer"},
-            "dailyTime": {"type": "string"}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "phone_status",
-        "description": ("Real phone status written by the Android app: "
-                        "battery percent/charging, RAM, storage, network "
-                        "type and metered flag. Check before heavy work."),
-        "parameters": {"type": "object", "properties": {},
-                       "required": []}}},
-    {"type": "function", "function": {
-        "name": "plugin_catalog",
-        "description": ("Curated bundled plugin repository. "
-                        "action=list shows catalog plugins, whether "
-                        "installed, and their SHA-256. action=install "
-                        "or remove by name asks the user's approval "
-                        "first; installing never allowlists a plugin, "
-                        "running it still needs approval. Only bundled "
-                        "catalog plugins can be installed this way; "
-                        "there is no install-from-URL."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["list", "install", "remove"]},
-            "name": {"type": "string"}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "android_ui",
-        "description": ("See and operate the phone screen through "
-                        "the Fire Agent UI accessibility service, "
-                        "which the user must enable in Android "
-                        "Settings > Accessibility. action=status "
-                        "checks it. screenshot saves a PNG to "
-                        "/root/workspace/screenshots/, tree reads "
-                        "visible text/buttons (password fields hidden), "
-                        "tap_text/tap/swipe/type_text/global/open_app "
-                        "operate the screen. Every action except "
-                        "status asks the user's approval card first, "
-                        "per action. Coordinates are relative "
-                        "0-1000. delaySeconds (0-10) gives the user "
-                        "time to switch apps after approving."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["status", "screenshot", "tree",
-                                "tap_text", "tap", "swipe", "type_text",
-                                "global", "open_app"]},
-            "text": {"type": "string"},
-            "x": {"type": "number"}, "y": {"type": "number"},
-            "x1": {"type": "number"}, "y1": {"type": "number"},
-            "x2": {"type": "number"}, "y2": {"type": "number"},
-            "durationMs": {"type": "integer"},
-            "delaySeconds": {"type": "integer"},
-            "replace": {"type": "boolean"},
-            "target": {"type": "string",
-                       "enum": ["back", "home", "recents",
-                                "notifications", "quick_settings"]},
-            "package": {"type": "string"}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "skill",
-        "description": ("Procedural memory: SKILL.md recipes saved "
-                        "after complex work so the next session reuses "
-                        "a proven route. action=list shows skills and "
-                        "staleness, read loads one (do this before "
-                        "using its recipe), write saves name+"
-                        "description+content, archive removes it from "
-                        "the index, curator archives skills unused "
-                        "for 30 days and reports stale ones."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["list", "read", "write", "archive",
-                                "curator"]},
-            "name": {"type": "string"},
-            "description": {"type": "string"},
-            "content": {"type": "string"}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "todo",
-        "description": ("Persistent task list across sessions. "
-                        "action=list, add (text), update (id, status "
-                        "pending/in_progress/done), complete, delete, "
-                        "clear. Keep it current on multi-step work."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["list", "add", "update", "complete",
-                                "delete", "clear"]},
-            "id": {"type": "string"}, "text": {"type": "string"},
-            "status": {"type": "string",
-                       "enum": ["pending", "in_progress", "done"]}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "checkpoint",
-        "description": ("Undo snapshots: the engine snapshots a file "
-                        "before your first write_file edit to it in a "
-                        "run. action=list shows checkpoints, restore "
-                        "(id) puts the old content back."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["list", "restore"]},
-            "id": {"type": "string"}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "session_search",
-        "description": ("Full-text search (SQLite FTS5) over saved "
-                        "chat sessions. Use it to recall what was "
-                        "decided or done in earlier sessions instead "
-                        "of guessing."),
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string"},
-            "limit": {"type": "integer"}},
-            "required": ["query"]}}},
-    {"type": "function", "function": {
-        "name": "process",
-        "description": ("Background process registry for servers and "
-                        "long jobs. action=start runs command detached "
-                        "with a log file and records pid/port; starting "
-                        "the same name or port while it is alive is "
-                        "refused, so stop or reuse the old server "
-                        "instead of stacking a second one. list, log, "
-                        "stop, restart manage it by id or name. Use "
-                        "this instead of nohup in terminal for serve."),
-        "parameters": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["list", "start", "stop", "restart", "log"]},
-            "id": {"type": "string"}, "name": {"type": "string"},
-            "command": {"type": "string"}, "port": {"type": "integer"}},
-            "required": ["action"]}}},
-    {"type": "function", "function": {
-        "name": "notify",
-        "description": ("Send an Android notification to the user now, "
-                        "for example when a background task finishes or "
-                        "needs attention."),
-        "parameters": {"type": "object", "properties": {
-            "title": {"type": "string"}, "text": {"type": "string"}},
-            "required": ["text"]}}},
-]
+# Tool schemas: fire_engine.tools_schema (gating in build_tools below).
 
 
 def build_tools(config, settings=None):
@@ -2874,42 +1963,7 @@ def pending_approvals():
                       key=lambda p: p["since"])
 
 
-def _merge_tool_call(tool_calls, tc, index_hint=0):
-    """Merge one streamed tool-call fragment into the slot table.
-
-    Providers disagree on shape: delta.tool_calls fragments, a whole
-    message.tool_calls in the final chunk, legacy function_call, and
-    arguments as a dict instead of a JSON string all occur in the
-    wild. Dropping any of them looks exactly like "the agent never
-    runs commands" on the phone, so every shape lands here."""
-    if not isinstance(tc, dict):
-        return
-    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-    index = tc.get("index", index_hint)
-    if not isinstance(index, int):
-        index = index_hint
-    slot = tool_calls.setdefault(index, {"id": "", "name": "",
-                                         "arguments": ""})
-    if tc.get("id"):
-        slot["id"] = str(tc["id"])
-    name = fn.get("name") or ""
-    if name:
-        # A whole-message call repeats the full name; fragments append.
-        if slot["name"] and name.startswith(slot["name"]):
-            slot["name"] = name
-        elif name not in slot["name"]:
-            slot["name"] += name
-    arguments = fn.get("arguments")
-    if arguments is None:
-        arguments = fn.get("parameters")
-    if isinstance(arguments, (dict, list)):
-        slot["arguments"] = json.dumps(arguments, ensure_ascii=False)
-    elif arguments:
-        text = str(arguments)
-        if slot["arguments"] and text.startswith(slot["arguments"]):
-            slot["arguments"] = text
-        else:
-            slot["arguments"] += text
+# Fragment merging: fire_engine.stream_parser.
 
 
 def stream_completion(route, messages, emit, tools=None, tool_choice=None):
@@ -3154,52 +2208,7 @@ def run_subprocess(argv, run, input_text=None, env_extra=None):
     return run_subprocess_result(argv, run, input_text, env_extra)[0]
 
 
-SETTING_ALIASES = {
-    "mode": "backgroundMode",
-    "background": "backgroundMode",
-    "working_directory": "workingDirectory",
-    "workdir": "workingDirectory",
-    "timeout": "toolTimeoutSeconds",
-    "toolTimeout": "toolTimeoutSeconds",
-    "tool_timeout": "toolTimeoutSeconds",
-    "approvalTimeout": "approvalTimeoutSeconds",
-    "providerTimeout": "providerTimeoutSeconds",
-    "max_steps": "maxSteps",
-    "cache": "cacheEnabled",
-    "cacheTtl": "cacheTtlSeconds",
-    "fallback_provider": "fallbackProvider",
-    "fallback_model": "fallbackModel",
-    "background_mode": "backgroundMode",
-    "tool_timeout_seconds": "toolTimeoutSeconds",
-    "approval_timeout_seconds": "approvalTimeoutSeconds",
-    "provider_timeout_seconds": "providerTimeoutSeconds",
-    "maxStepsLimit": "maxSteps",
-    "cache_enabled": "cacheEnabled",
-    "cache_ttl_seconds": "cacheTtlSeconds",
-    "cache_ttl": "cacheTtlSeconds",
-    "cacheTTLSeconds": "cacheTtlSeconds",
-    "ttl_seconds": "cacheTtlSeconds",
-    "allow_commands": "allowCommands",
-    "deny_commands": "denyCommands",
-    "plugin_allow_hashes": "pluginAllowHashes",
-    "allowed_domains": "allowedDomains",
-    "domains": "allowedDomains",
-    "domainAllowlist": "allowedDomains",
-}
-
-
-def normalize_setting(key, value):
-    """Map the names an agent naturally tries onto the real writable
-    keys. Returns (key, value); unknown keys pass through so the error
-    message can list the real ones."""
-    key = SETTING_ALIASES.get(str(key or ""), str(key or ""))
-    if key == "backgroundMode" and isinstance(value, str):
-        low = value.strip().lower()
-        if low in ("background", "latar belakang", "latar"):
-            value = True
-        elif low in ("chat", "foreground", "depan"):
-            value = False
-    return key, value
+# Setting aliases: fire_engine.permissions.
 
 
 def run_app_settings(args, run, emit):
@@ -3305,88 +2314,7 @@ def run_plugin(stem, args, run, emit):
 # to resolve to the workspace directory and fail, after which the
 # model narrated success. Normalizing here makes the intended call
 # succeed; approvals and path policy still apply unchanged.
-TOOL_NAME_ALIASES = {
-    "bash": "terminal", "shell": "terminal", "run_command": "terminal",
-    "execute_command": "terminal", "exec": "terminal",
-    "run_shell": "terminal", "command": "terminal",
-    "read": "read_file", "cat_file": "read_file", "open_file": "read_file",
-    "write": "write_file", "create_file": "write_file",
-    "save_file": "write_file",
-    "edit": "edit_file", "patch": "edit_file", "patch_file": "edit_file",
-    "replace_in_file": "edit_file",
-    "delete": "delete_file", "remove_file": "delete_file",
-    "rm_file": "delete_file", "unlink": "delete_file",
-    "list": "list_files", "ls": "list_files", "list_dir": "list_files",
-    "list_directory": "list_files",
-    "search": "search_files", "grep": "search_files",
-    "search_file": "search_files", "find_files": "search_files",
-}
-TOOL_REQUIRED = {
-    "terminal": ("command",), "read_file": ("path",),
-    "write_file": ("path", "content"), "edit_file": ("path", "old_text",
-                                                     "new_text"),
-    "delete_file": ("path",), "search_files": ("query",),
-    "session_search": ("query",), "notify": ("text",),
-}
-
-
-def normalize_tool_call(name, args):
-    """Canonical (name, args) or an explicit retryable error string
-    as the second element's marker: returns (name, args, error)."""
-    name = TOOL_NAME_ALIASES.get(str(name or "").strip(),
-                                str(name or "").strip())
-    if isinstance(args, str):
-        try:
-            args = json.loads(args or "{}")
-        except ValueError:
-            return name, {}, ("Argumen tool %s bukan JSON objek yang "
-                              "valid; panggil ulang tool ini dengan "
-                              "argumen JSON yang benar." % name)
-    if not isinstance(args, dict):
-        return name, {}, ("Argumen tool %s wajib objek JSON; panggil "
-                          "ulang dengan argumen yang benar." % name)
-    # Aliases are context-aware: "text" is write_file content but
-    # notify/todo text in its own right, "target" is an android_ui
-    # enum, and stealing either broke those tools.
-    file_tools = {"read_file", "write_file", "edit_file",
-                  "delete_file", "list_files", "search_files"}
-    normalized = {}
-    for key, value in args.items():
-        canonical = key
-        if key in ("file_path", "filepath", "filename", "file",
-                   "directory", "dir", "folder") and name in file_tools:
-            canonical = "path"
-        elif key == "target" and name in file_tools:
-            canonical = "path"
-        elif key in ("text", "data", "body") and name == "write_file":
-            canonical = "content"
-        elif key in ("cmd", "shell_command", "script") and \
-                name in ("terminal", "process"):
-            canonical = "command"
-        elif key in ("old", "old_string", "search_text", "pattern",
-                     "keyword") and name == "edit_file":
-            canonical = "old_text"
-        elif key in ("new", "new_string", "replacement") and \
-                name == "edit_file":
-            canonical = "new_text"
-        elif key in ("pattern", "keyword") and \
-                name in ("search_files", "session_search"):
-            canonical = "query"
-        if canonical not in normalized:
-            normalized[canonical] = value
-    if name == "terminal" and isinstance(normalized.get("command"), list):
-        normalized["command"] = " ".join(
-            str(part) for part in normalized["command"])
-    for required in TOOL_REQUIRED.get(name, ()):
-        value = normalized.get(required)
-        if value is None or (isinstance(value, str) and not value.strip()
-                             and required != "content"):
-            return name, normalized, (
-                "Argumen wajib '%s' untuk tool %s belum diisi; "
-                "panggil ulang tool ini sekarang dengan argumen "
-                "lengkap. Jangan mengklaim pekerjaan selesai tanpa "
-                "hasil tool." % (required, name))
-    return name, normalized, ""
+# Normalization: fire_engine.tool_calls.
 
 
 
@@ -3725,111 +2653,7 @@ def run_tool(name, args, run, emit):
 # a terminal state for an action request: the engine buffers the
 # claim, injects a bounded synthetic nudge, and forces a real tool
 # call on the retry instead of exiting cleanly.
-_ACTION_RE = re.compile(
-    r"\b(buat(kan)?|bikin(kan)?|create|edit|ubah(kan)?|ganti(kan)?|"
-    r"hapus(kan)?|delete|remove|tulis(kan)?|write|jalankan|run|"
-    r"install|pasang(kan)?|download|unduh|cek|periksa|check|baca|"
-    r"read|tampilkan|list|serve|perbaiki|fix|tambah(kan)?|add|"
-    r"rename|pindah(kan)?|salin|copy|build|uji|test|restart|"
-    r"hentikan|stop|mulai|start|deploy|upload|unggah|kirim(kan)?|"
-    r"buatkan|kerjakan|lakukan|eksekusi|execute)\b", re.IGNORECASE)
-_CLAIM_RE = re.compile(
-    r"(selesai|sudah\s+(dibuat|ditulis|diedit|dihapus|diinstall|"
-    r"terinstall|dijalankan|jadi|aktif|berhasil|terverifikasi)|"
-    r"sudah\s+saya\s+(buat|edit|hapus|jalankan|install|tulis|"
-    r"perbaiki)|berhasil\s+(dibuat|ditulis|diedit|dihapus|"
-    r"diinstall|dijalankan)|proyek\s+(sudah\s+)?jadi|"
-    r"landing\s+page[^.]*aktif|terverifikasi|"
-    r"file[^.]*sudah\s+(ada|jadi|tertulis))", re.IGNORECASE)
-
-
-def request_needs_tools(messages):
-    """True when the last user turn asks for an action on the phone,
-    as opposed to a pure question the model can answer from text."""
-    for message in reversed(messages or []):
-        if message.get("role") != "user":
-            continue
-        content = str(message.get("content") or "")
-        if content.startswith("[Verifikasi wajib") or \
-                content.startswith("[Mesin:"):
-            continue
-        return bool(_ACTION_RE.search(content))
-    return False
-
-
-def answer_claims_done(text):
-    return bool(_CLAIM_RE.search(text or ""))
-
-
-def parse_text_tool_calls(text, valid_names):
-    """Tool calls some models emit as text instead of the API field
-    (<tool_call>{...}</tool_call>, Qwen-style function tags, DeepSeek
-    DSML invokes). Only names in the real tool list are returned, and
-    they run through the same run_tool path with the same approvals,
-    so a textual call gains no extra power."""
-    calls, cleaned = [], text or ""
-    patterns = [
-        re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>",
-                   re.DOTALL),
-        re.compile(r"```(?:tool_call|tool|function_call)\s*\n"
-                   r"(\{.*?\})\s*```", re.DOTALL),
-    ]
-    for pattern in patterns:
-        for match in pattern.finditer(cleaned):
-            try:
-                data = json.loads(match.group(1))
-            except ValueError:
-                continue
-            name = TOOL_NAME_ALIASES.get(
-                str(data.get("name") or ""), str(data.get("name") or ""))
-            if name not in valid_names:
-                continue
-            arguments = data.get("arguments", data.get("parameters", {}))
-            if not isinstance(arguments, str):
-                arguments = json.dumps(arguments, ensure_ascii=False)
-            calls.append({"id": uuid.uuid4().hex, "name": name,
-                          "arguments": arguments})
-        if calls:
-            cleaned = pattern.sub("", cleaned).strip()
-            return calls, cleaned
-    # Qwen-style: <tool_call><function=terminal><parameter=command>ls
-    qwen = re.compile(
-        r"<tool_call>\s*<function=([\w-]+)>(.*?)</function>\s*"
-        r"</tool_call>", re.DOTALL)
-    for match in qwen.finditer(cleaned):
-        name = TOOL_NAME_ALIASES.get(match.group(1), match.group(1))
-        if name not in valid_names:
-            continue
-        arguments = {}
-        for param in re.finditer(
-                r"<parameter=([\w-]+)>(.*?)</parameter>",
-                match.group(2), re.DOTALL):
-            arguments[param.group(1)] = param.group(2).strip()
-        calls.append({"id": uuid.uuid4().hex, "name": name,
-                      "arguments": json.dumps(arguments,
-                                              ensure_ascii=False)})
-    if calls:
-        return calls, qwen.sub("", cleaned).strip()
-    # DeepSeek DSML invokes.
-    dsml = re.compile(
-        r"<[^>]*DSML[^>]*invoke\s+name=\"([\w-]+)\"[^>]*>(.*?)"
-        r"</[^>]*DSML[^>]*invoke>", re.DOTALL)
-    for match in dsml.finditer(cleaned):
-        name = TOOL_NAME_ALIASES.get(match.group(1), match.group(1))
-        if name not in valid_names:
-            continue
-        arguments = {}
-        for param in re.finditer(
-                r"<[^>]*DSML[^>]*parameter\s+name=\"([\w-]+)\""
-                r"[^>]*>(.*?)</[^>]*DSML[^>]*parameter>",
-                match.group(2), re.DOTALL):
-            arguments[param.group(1)] = param.group(2).strip()
-        calls.append({"id": uuid.uuid4().hex, "name": name,
-                      "arguments": json.dumps(arguments,
-                                              ensure_ascii=False)})
-    if calls:
-        return calls, dsml.sub("", cleaned).strip()
-    return [], cleaned
+# Guards/parser: fire_engine.tool_calls.
 
 
 
@@ -3846,68 +2670,7 @@ def parse_text_tool_calls(text, valid_names):
 # task/step goes to memory.json. Transient detail, secrets, and
 # unverified assistant claims are never saved.
 _MEMORY_REVIEW_LOCK = threading.Lock()
-_MEMORY_REVIEW_PROMPT = """You are the memory reviewer for Fire Agent, an agent living in Ubuntu on the user's Android phone. A chat turn just finished. Decide what, if anything, is worth remembering across sessions.
-
-Save only durable facts:
-- "user": who the user is, their preferences, working style, standing rules they stated. Goes to USER.md.
-- "memory": environment/project facts, conventions, verified outcomes, lessons from mistakes. Goes to MEMORY.md.
-- "task"/"step": the ongoing task and where it stands, only if work is clearly in progress.
-
-Never save: secrets, API keys, passwords, tokens; one-off or transient detail; greetings; anything already in the existing memory below; and never an assistant claim that no tool result in the turn verified. Prefer saving nothing over saving noise. Each entry is one short factual sentence in the user's language, no bullet marker.
-
-Reply with ONLY a JSON object, no prose:
-{"memory": [], "user": [], "task": "", "step": ""}
-"""
-_TRIVIAL_RE = re.compile(
-    r"^\s*(halo+|hai+|hi+|hello+|hei+|pagi|siang|sore|malam|"
-    r"makasih|terima kasih|thanks|ok+e?|siap|ya+|iya+|lanjut|"
-    r"sudah\??|belum|test|tes|ping)[\s!.?]*$", re.IGNORECASE)
-_REMEMBER_RE = re.compile(
-    r"\b(ingat|catat|remember|jangan lupa|simpan ke memory|"
-    r"mulai sekarang|selalu|jangan pernah)\b", re.IGNORECASE)
-
-
-def _last_user_text(messages):
-    for message in reversed(messages or []):
-        if message.get("role") != "user":
-            continue
-        content = str(message.get("content") or "")
-        if content.startswith(("[Verifikasi wajib", "[Mesin:")):
-            continue
-        return content
-    return ""
-
-
-def memory_review_worth(messages, final_text, used_tools):
-    """Cheap gate so trivial turns cost no extra provider call."""
-    user = _last_user_text(messages).strip()
-    if not user or not (final_text or "").strip():
-        return False
-    if _REMEMBER_RE.search(user):
-        return True
-    if _TRIVIAL_RE.match(user) and not used_tools:
-        return False
-    return used_tools or len(user) >= 40
-
-
-def _parse_memory_review(text):
-    raw = str(text or "").strip()
-    start, end = raw.find("{"), raw.rfind("}")
-    if start < 0 or end <= start:
-        return {}
-    try:
-        data = json.loads(raw[start:end + 1])
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _clean_memory_entry(value):
-    text = redact_log(str(value or "")).replace("\n", " ").strip()
-    text = re.sub(r"^[-*]\s*", "", text)[:220].strip()
-    if len(text) < 8 or "[disembunyikan]" in text:
-        return ""
-    return text
+# Prompt/parsing: fire_engine.memory_review (applying entries stays here).
 
 
 def apply_memory_review(data):

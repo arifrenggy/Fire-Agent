@@ -1,8 +1,22 @@
 # Fire Engine
 
-One Python process inside Ubuntu (`app/src/main/assets/engine.py`, standard
-library only). It replaces the v0.1.0 pair of separate Hermes and 9Router
-processes and the 9Router web dashboard.
+One Python process inside Ubuntu (standard library only). Since 0.4.3 the
+code is `app/src/main/assets/engine.py` (the stateful core: paths, config,
+bridge token, runs, tool dispatch, HTTP handler) plus the
+`app/src/main/assets/fire_engine/` package of pure/parameterized modules
+(redaction, YAML config, approval crypto, permissions, providers, plugin
+catalog data, UI validation, verification classification, context
+compression, tool schemas, tool-call parsing, memory review, scheduling,
+stream parsing). Modules never read engine globals; `engine.py` re-exports
+their public names, so behavior and the agent-facing API are unchanged.
+The app installs the whole package next to `engine.py` in
+`/root/sandalwood/fire_engine/` and replaces it wholesale on update so
+stale modules cannot linger. It replaces the v0.1.0 pair of separate
+Hermes and 9Router processes and the 9Router web dashboard.
+
+Tests: `python3 -m unittest discover -s engine` (101 tests: engine
+behavior, per-module units, and HTTP end-to-end journeys with a scripted
+provider and real tools/approvals).
 
 ## Why not the full upstream trees
 

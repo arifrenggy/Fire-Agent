@@ -20,8 +20,18 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.4.2"
+    const val ENGINE_VERSION = "0.4.3"
     @Volatile var installCancelled = false
+
+    /** fire_engine package modules installed next to engine.py (0.4.3
+     * split). A Python test asserts this list matches the asset files,
+     * so a new module cannot ship uninstalled or vice versa. */
+    val ENGINE_MODULES = listOf(
+        "__init__.py", "approval_crypto.py", "context.py",
+        "memory_review.py", "permissions.py", "plugin_catalog.py",
+        "providers.py", "redaction.py", "scheduling.py",
+        "stream_parser.py", "tool_calls.py", "tools_schema.py",
+        "ui_validation.py", "verification.py", "yaml_config.py")
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
     fun installed(c: Context) = File(rootfs(c), "etc/os-release").exists()
@@ -133,14 +143,26 @@ object Engine {
     fun engineReady(c: Context): Boolean =
         installed(c) && basePackagesReady(c) &&
             File(rootfs(c), "root/sandalwood/engine.py").exists() &&
+            ENGINE_MODULES.all {
+                File(rootfs(c), "root/sandalwood/fire_engine/$it").exists() } &&
             File(rootfs(c), "root/sandalwood/VERSION").let {
                 it.exists() && it.readText().trim() == ENGINE_VERSION }
 
-    /** Writes the single-process engine into Ubuntu. No second gateway. */
+    /** Writes the single-process engine into Ubuntu. No second gateway.
+     * Since 0.4.3 the engine is engine.py plus the fire_engine package;
+     * the package directory is replaced wholesale so a module removed
+     * or renamed in a newer version cannot linger as stale code. */
     fun installEngine(c: Context, onProgress: (String) -> Unit): Boolean = runCatching {
         val dir = File(rootfs(c), "root/sandalwood"); dir.mkdirs()
         c.assets.open("engine.py").use { input ->
             File(dir, "engine.py").outputStream().use { input.copyTo(it) } }
+        val pkg = File(dir, "fire_engine")
+        pkg.deleteRecursively(); pkg.mkdirs()
+        for (module in ENGINE_MODULES) {
+            c.assets.open("fire_engine/$module").use { input ->
+                File(pkg, module).outputStream().use { input.copyTo(it) } }
+        }
+        File(dir, "__pycache__").deleteRecursively()
         File(dir, "VERSION").writeText(ENGINE_VERSION + "\n")
         val ws = File(rootfs(c), "root/workspace"); ws.mkdirs()
         // Agent-facing files: config, session/plugins folders, log,
@@ -328,6 +350,16 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Refactor 0.4.3 dari analisis agent di dalam: engine.py yang
+          tadinya 4.550 baris dipecah jadi paket fire_engine (redaksi
+          secret, config YAML, crypto persetujuan, izin/domain,
+          provider, katalog plugin, validasi layar HP, verifikasi,
+          kompresi konteks, skema tool, parser tool call, memory
+          review, jadwal, parser streaming). engine.py tetap inti
+          stateful dan API publiknya sama; aplikasi memasang seluruh
+          paket dan membersihkan modul basi. Test Python naik dari
+          48 ke 101, termasuk uji end-to-end HTTP chat dengan tool
+          sungguhan. Perilaku untuk pengguna tidak berubah.
         - Memory otomatis 0.4.2 (pola Hermes): sesudah tiap giliran
           selesai, mesin meninjau percakapan di latar belakang dan
           menyimpan fakta yang layak ke MEMORY.md, USER.md, dan
