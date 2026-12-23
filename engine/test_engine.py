@@ -58,6 +58,15 @@ class EngineTest(unittest.TestCase):
         result = engine.run_tool("terminal", {"command": "rm -rf /tmp/x"}, run, emit)
         self.assertIn("menolak", result)
 
+    def test_approval_timeout_blocks_and_says_so(self):
+        run = engine.Run(approval_timeout=0)
+        events = []
+
+        result = engine.run_tool("terminal", {"command": "rm -rf /tmp/x"}, run, events.append)
+        self.assertIn("Waktu persetujuan habis", result)
+        self.assertIn("tidak dijalankan", result)
+        self.assertTrue(any(e["type"] == "note" for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()

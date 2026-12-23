@@ -107,19 +107,24 @@ TOOLS = [
 class Run:
     """One chat run: stop flag plus approval waits, keyed by request id."""
 
-    def __init__(self):
+    def __init__(self, approval_timeout=600):
         self.stopped = threading.Event()
+        self.approval_timeout = approval_timeout
         self.approvals = {}  # approval id -> [Event, decision]
 
     def begin_approval(self, approval_id):
         self.approvals[approval_id] = [threading.Event(), False]
 
     def wait_approval(self, approval_id):
+        """Returns (approved, timed_out). Unknown ids count as timed out."""
         slot = self.approvals.get(approval_id)
         if slot is None:
-            return False
-        slot[0].wait(timeout=600)
-        return self.approvals.pop(approval_id, [None, False])[1]
+            return False, True
+        decided = slot[0].wait(timeout=self.approval_timeout)
+        self.approvals.pop(approval_id, None)
+        if not decided:
+            return False, True
+        return slot[1], False
 
     def decide(self, approval_id, approved):
         slot = self.approvals.get(approval_id)
@@ -204,7 +209,13 @@ def run_tool(name, args, run, emit):
             approval_id = uuid.uuid4().hex
             run.begin_approval(approval_id)
             emit({"type": "approval", "id": approval_id, "command": command})
-            if not run.wait_approval(approval_id):
+            approved, timed_out = run.wait_approval(approval_id)
+            if not approved:
+                if timed_out:
+                    emit({"type": "note",
+                          "text": "Waktu persetujuan habis; perintah tidak dijalankan."})
+                    return ("Waktu persetujuan habis; perintah tidak dijalankan. "
+                            "Tanyakan pengguna lagi bila perintah ini masih perlu.")
                 return "Pengguna menolak perintah ini. Jangan jalankan; jelaskan pilihan lain."
             emit({"type": "note", "text": "Perintah disetujui pengguna."})
         try:
