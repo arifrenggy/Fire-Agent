@@ -63,30 +63,59 @@ object Engine {
         }.getOrDefault(-1L)
         val conn = URL(UBUNTU_URL).openConnection() as HttpURLConnection
         conn.connectTimeout = 30000; conn.readTimeout = 60000
-        if (conn.contentLengthLong > 0) total = conn.contentLengthLong
-        conn.inputStream.use { input ->
-            FileOutputStream(archive).use { out ->
-                val buf = ByteArray(65536); var done = 0L; var lastPct = -1; var lastMb = -1L
-                while (true) {
-                    val n = input.read(buf); if (n < 0) break
-                    check(!installCancelled) { "Unduhan dibatalkan" }
-                    out.write(buf, 0, n); done += n
-                    val pct = if (total > 0) (done * 100 / total).toInt() else -1
-                    val mb = done / 1048576
-                    if (pct != lastPct || (pct < 0 && mb != lastMb)) {
-                        lastPct = pct; lastMb = mb
-                        onDownload(done, total, pct)
-                        if (pct >= 0 && pct % 10 == 0) onProgress("Mengunduh Ubuntu… $pct%")
-                    }
+        // Resume a partial download after a process kill instead of starting
+        // from zero; the server supports byte ranges.
+        var startAt = 0L
+        var skipDownload = total > 0 && archive.length() == total
+        if (!skipDownload) {
+            val partial = archive.length()
+            if (partial > 0) conn.setRequestProperty("Range", "bytes=$partial-")
+            when (conn.responseCode) {
+                206 -> {
+                    startAt = partial
+                    conn.getHeaderField("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                        ?.takeIf { it > 0 }?.let { total = it }
+                    onProgress("Melanjutkan unduhan dari ${startAt / 1048576} MB…")
                 }
-                onDownload(done, total, if (total > 0) 100 else -1)
+                416 -> {
+                    // Range not satisfiable: the archive is already at or past
+                    // the end. Assume it is complete; the checksum verifies.
+                    total = partial; skipDownload = true
+                }
+                else -> {
+                    if (partial > 0) archive.delete()
+                    if (conn.contentLengthLong > 0) total = conn.contentLengthLong
+                }
             }
         }
+        if (!skipDownload) conn.inputStream.use { input ->
+                FileOutputStream(archive, startAt > 0).use { out ->
+                    val buf = ByteArray(65536); var done = 0L; var lastPct = -1; var lastMb = -1L
+                    while (true) {
+                        val n = input.read(buf); if (n < 0) break
+                        check(!installCancelled) { "Unduhan dibatalkan" }
+                        out.write(buf, 0, n); done += n
+                        val abs = startAt + done
+                        val pct = if (total > 0) (abs * 100 / total).toInt() else -1
+                        val mb = abs / 1048576
+                        if (pct != lastPct || (pct < 0 && mb != lastMb)) {
+                            lastPct = pct; lastMb = mb
+                            onDownload(abs, total, pct)
+                            if (pct >= 0 && pct % 10 == 0) onProgress("Mengunduh Ubuntu… $pct%")
+                        }
+                    }
+                    onDownload(startAt + done, total, if (total > 0) 100 else -1)
+                }
+            }
         onProgress("Memverifikasi SHA-256…")
         val digest = MessageDigest.getInstance("SHA-256")
         archive.inputStream().use { val buf = ByteArray(65536); while (true) { val n = it.read(buf); if (n < 0) break; digest.update(buf, 0, n) } }
         val sha = digest.digest().joinToString("") { "%02x".format(it) }
-        check(sha == UBUNTU_SHA) { "Checksum tidak cocok, unduhan dibuang" }
+        if (sha != UBUNTU_SHA) {
+            // A bad archive must not poison the next retry or the Range resume.
+            archive.delete()
+            throw IllegalStateException("Checksum tidak cocok; unduhan dibuang. Coba lagi untuk mengunduh ulang bersih.")
+        }
         onProgress("Mengekstrak Ubuntu…")
         val staging = File(c.filesDir, "ubuntu.staging"); staging.deleteRecursively(); staging.mkdirs()
         extractTarGz(archive, staging)

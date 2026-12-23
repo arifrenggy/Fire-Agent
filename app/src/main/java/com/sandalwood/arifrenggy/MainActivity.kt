@@ -93,7 +93,7 @@ fun App() {
     var loading by remember { mutableStateOf(true) }
     var page by remember { mutableStateOf(Page.Chat) }
     var settingsPage by remember { mutableStateOf(SettingsPage.Home) }
-    var install by remember { mutableStateOf(Installer.state) }
+    var install by remember { mutableStateOf(Installer.restore(ctx)) }
     var engineReady by remember { mutableStateOf(Engine.engineReady(ctx)) }
     var showInstall by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)

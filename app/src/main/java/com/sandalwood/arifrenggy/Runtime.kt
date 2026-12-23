@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -25,6 +26,13 @@ data class InstallState(
     val error: String? = null,
     val done: Boolean = false,
 ) {
+    fun toJson(): String = JSONObject()
+        .put("stepStates", JSONArray(steps.map { it.state }))
+        .put("percent", percent)
+        .put("downloadText", downloadText ?: "")
+        .put("error", error ?: "")
+        .put("done", done).toString()
+
     companion object {
         fun defaultSteps() = listOf(
             InstallStep("Mengunduh Ubuntu"),
@@ -32,16 +40,42 @@ data class InstallState(
             InstallStep("Memasang mesin agent"),
             InstallStep("Memeriksa mesin"),
         )
+        fun fromJson(text: String): InstallState = runCatching {
+            val o = JSONObject(text)
+            val states = o.getJSONArray("stepStates")
+            val steps = defaultSteps().mapIndexed { i, st ->
+                if (i < states.length()) st.copy(state = states.getString(i)) else st }
+            InstallState(steps = steps, percent = o.optInt("percent", -1),
+                downloadText = o.optString("downloadText").ifBlank { null },
+                error = o.optString("error").ifBlank { null },
+                done = o.optBoolean("done", false))
+        }.getOrElse { InstallState() }
     }
 }
 
-/** Install orchestration for the popup. State survives leaving the screen. */
+/** Install orchestration for the popup. State survives leaving the screen
+ *  and an app kill: progress is persisted to disk and the download resumes. */
 object Installer {
     @Volatile var state = InstallState()
     @Volatile private var thread: Thread? = null
+    @Volatile private var appCtx: Context? = null
     var listener: ((InstallState) -> Unit)? = null
 
-    private fun update(s: InstallState) { state = s; listener?.invoke(s) }
+    private fun persist() {
+        val c = appCtx ?: return
+        runCatching { File(c.filesDir, "install-state.json").writeText(state.toJson()) }
+    }
+    private fun update(s: InstallState) { state = s; persist(); listener?.invoke(s) }
+
+    /** Last persisted progress, so reopening shows where the install stood. */
+    fun restore(c: Context): InstallState {
+        appCtx = c.applicationContext
+        if (thread == null) {
+            val f = File(c.filesDir, "install-state.json")
+            if (f.exists()) state = InstallState.fromJson(f.readText())
+        }
+        return state
+    }
     private fun step(index: Int, value: String, percent: Int = state.percent,
                      downloadText: String? = state.downloadText) {
         val steps = state.steps.mapIndexed { i, st ->
@@ -51,8 +85,10 @@ object Installer {
 
     fun start(c: Context) {
         if (state.running) return
+        appCtx = c.applicationContext
         AgentService.start(c)
-        update(InstallState(running = true))
+        // Keep restored step states; each step is marked again as it runs.
+        update(state.copy(running = true, error = null, done = false))
         thread = Thread {
             try {
                 if (!Engine.installed(c)) {
