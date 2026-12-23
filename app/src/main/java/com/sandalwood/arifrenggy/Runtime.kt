@@ -624,5 +624,7 @@ class AgentService : Service() {
             notify(c, 4, "Menyiapkan mesin", text, percent)
         fun notifyDone(c: Context, text: String) =
             notify(c, 2, "Fire Agent", text)
+        fun notifyApproval(c: Context, text: String) =
+            notify(c, 5, "Persetujuan diperlukan", text)
     }
 }

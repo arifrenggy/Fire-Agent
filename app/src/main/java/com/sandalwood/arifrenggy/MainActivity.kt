@@ -204,6 +204,28 @@ fun App() {
             onRetry = { Installer.start(ctx) },
             onClose = { showInstall = false })
     }
+    // Approval is a global, non-dismissible dialog, not an inline card
+    // inside ChatScreen: the inline card could sit below the keyboard
+    // or on another page while the engine waits, so the user never
+    // saw the app_settings approval request. This shows on any page.
+    ChatRunState.approval?.let { (id, ap) ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Persetujuan diperlukan") },
+            text = { Text(ap.command) },
+            confirmButton = {
+                Button(onClick = {
+                    ChatRunState.approval = null
+                    thread { Runtime.approve(ctx, id, ap.id, true) }
+                }) { Text("Setujui") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = {
+                    ChatRunState.approval = null
+                    thread { Runtime.approve(ctx, id, ap.id, false) }
+                }) { Text("Tolak") }
+            })
+    }
     fun newChat() {
         // Already on an untouched draft: stay there instead of stacking
         // empty sessions that bury the real chats in the drawer.
@@ -521,7 +543,12 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         answer.append(delta)
                         if (!background) streaming = answer.toString() },
                     onNote = { note -> notes = (notes + note).takeLast(6) },
-                    onApproval = { id, ap -> requestId = id; approval = id to ap },
+                    onApproval = { id, ap ->
+                        requestId = id; approval = id to ap
+                        notes = (notes + "Menunggu persetujuanmu: ${ap.command}")
+                            .takeLast(6)
+                        AgentService.notifyApproval(ctx, ap.command)
+                    },
                     onSettingsChange = { key, value ->
                         val applied = runCatching {
                             store.applyAgentSetting(key, value)
@@ -618,29 +645,6 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 }
             }
             items(if (ChatRunState.sessionId == current.id) notes else emptyList()) { note -> Text(note, color = Dim, fontSize = 13.sp) }
-        }
-    }
-    approval?.let { (id, ap) ->
-        Card(colors = CardDefaults.cardColors(containerColor = DangerBg),
-            shape = RoundedCornerShape(22.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Persetujuan diperlukan", fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(6.dp))
-                Text(ap.command, fontSize = 14.sp)
-                Spacer(Modifier.height(12.dp))
-                Row {
-                    Button(onClick = {
-                        approval = null
-                        thread { Runtime.approve(ctx, id, ap.id, true) }
-                    }) { Text("Setujui") }
-                    Spacer(Modifier.width(10.dp))
-                    OutlinedButton(onClick = {
-                        approval = null
-                        thread { Runtime.approve(ctx, id, ap.id, false) }
-                    }) { Text("Tolak") }
-                }
-            }
         }
     }
     var chatModel by remember { mutableStateOf(store.model) }
