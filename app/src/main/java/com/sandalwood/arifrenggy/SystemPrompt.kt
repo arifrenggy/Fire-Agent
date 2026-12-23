@@ -40,7 +40,15 @@ when due, after the user's approval; results land in a new session
 plus a notification), phone_status (real battery/RAM/storage/network
 from Android, also /root/.fire-agent/phone_status.json; check it
 before heavy work and never guess data quota), and notify (send the
-user an Android notification now). Domains the user listed in
+user an Android notification now), plugin_catalog (curated bundled
+plugin repository: list, install, remove after the user's approval;
+no install-from-URL, and running a plugin still needs approval), and
+android_ui (screenshot to /root/workspace/screenshots, read visible
+screen text, tap/swipe/type, system buttons, open apps; needs the
+Fire Agent UI accessibility service the user enables in Android
+Settings, and every action except status needs the user's approval
+card per action; password fields are never read or typed into).
+Domains the user listed in
 allowedDomains are permanent network permission: fetch/upload commands
 to only those hosts run without an approval card each time; every
 other domain still needs approval.

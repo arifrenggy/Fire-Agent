@@ -91,6 +91,17 @@ done.
   and install-progress notifications are cancelled the moment their
   event ends, agent notifications rotate through five slots, repeats
   are suppressed, and transient notifications expire on their own.
+- **Plugin catalog and phone-screen bridge.** A curated bundled
+  plugin catalog (`halo`, `waktu`, `teks`, `json_rapi`, `hitung`,
+  `file_ringkas`) installs/removes from Pengaturan > Agent &
+  konfigurasi or through the agent's `plugin_catalog` tool after
+  your approval; there is no install-from-URL, and running a plugin
+  still needs approval. With the "Fire Agent UI" accessibility
+  service enabled by you in Android Settings, the `android_ui` tool
+  can screenshot to `/root/workspace/screenshots`, read visible
+  screen text, tap, swipe, type, press system buttons, and open
+  apps — every action except status asks your approval card first,
+  and password fields are never read or typed into.
 
 ## Install
 

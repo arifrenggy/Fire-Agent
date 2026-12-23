@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Membiarkan agent Fire Agent melihat dan mengoperasikan layar hanya sesudah kamu menyetujui kartu persetujuan untuk tiap aksi. Kolom password tidak dibaca dan tidak diketik.</string>
+</resources>

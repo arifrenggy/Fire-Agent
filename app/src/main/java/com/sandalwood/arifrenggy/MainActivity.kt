@@ -1091,6 +1091,12 @@ fun AgentConfigSettings(store: Store) {
     var memoryInfo by remember { mutableStateOf("Memory: memeriksa…") }
     var status by remember { mutableStateOf("") }
     var plugins by remember { mutableStateOf<List<String>>(emptyList()) }
+    var catalog by remember {
+        mutableStateOf<List<Runtime.CatalogPlugin>>(emptyList()) }
+    var catalogInfo by remember {
+        mutableStateOf("Katalog plugin: memeriksa…") }
+    var androidUiInfo by remember {
+        mutableStateOf("Layar HP: memeriksa…") }
     var cacheInfo by remember { mutableStateOf("Cache: memeriksa…") }
     val scope = rememberCoroutineScope()
     fun readCacheInfo(): String {
@@ -1144,6 +1150,26 @@ fun AgentConfigSettings(store: Store) {
         plugins = loaded.first.first; cacheInfo = loaded.first.second
         phoneInfo = loaded.second
         scheduleInfo = loaded.third.first; memoryInfo = loaded.third.second
+        androidUiInfo = if (AndroidUiBridge.enabledInSettings(ctx))
+            "Layanan aksesibilitas Fire Agent UI menyala. Agent bisa " +
+                "screenshot, membaca isi layar, mengetuk, dan mengetik " +
+                "hanya sesudah kartu persetujuanmu untuk tiap aksi."
+        else "Layanan aksesibilitas Fire Agent UI belum menyala. " +
+            "Nyalakan sendiri di Pengaturan Android > Aksesibilitas " +
+            "supaya agent bisa melihat/mengoperasikan layar sesudah " +
+            "persetujuanmu."
+        val catalogResult = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO) { Runtime.pluginCatalog(ctx) }
+        catalogResult.onSuccess {
+            catalog = it
+            catalogInfo = "Katalog plugin bawaan (${it.size} plugin). " +
+                "Pasang/hapus dari sini, atau minta agent lewat tool " +
+                "plugin_catalog (meminta persetujuanmu). Menjalankan " +
+                "plugin tetap meminta persetujuan."
+        }.onFailure {
+            catalogInfo = "Katalog plugin belum terbaca: ${it.message}. " +
+                "Pastikan mesin jalan, lalu buka halaman ini lagi."
+        }
     }
     fun field(label: String, value: String, onChange: (String) -> Unit,
               singleLine: Boolean = true, hint: String = ""): @Composable () -> Unit = {
@@ -1237,6 +1263,108 @@ fun AgentConfigSettings(store: Store) {
         SettingsRow("⚿", "Akses agent ke pengaturan",
             "Agent membaca semua pengaturan dan mengubahnya hanya " +
                 "sesudah kartu persetujuanmu. API key tidak pernah dibuka.")
+    }
+    SettingsCard {
+        Spacer(Modifier.height(10.dp))
+        Text("Katalog plugin", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp))
+        Text(catalogInfo, color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        catalog.forEach { item ->
+            Row(Modifier.fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("${item.name} · ${item.file}",
+                        fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text(item.description + when {
+                        item.installed && item.matchesCatalog ->
+                            " Terpasang."
+                        item.installed ->
+                            " File ada dengan isi berbeda dari katalog."
+                        else -> " Belum terpasang."
+                    }, color = Dim, fontSize = 13.sp)
+                }
+                Spacer(Modifier.width(10.dp))
+                if (item.installed && item.matchesCatalog) {
+                    OutlinedButton(onClick = {
+                        status = "Menghapus plugin katalog ${item.name}…"
+                        scope.launch {
+                            val result = kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.Dispatchers.IO) {
+                                Runtime.pluginCatalogChange(
+                                    ctx, "remove", item.name)
+                            }
+                            result.onSuccess { status = it }
+                                .onFailure {
+                                    status = "Gagal: ${it.message}" }
+                            kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.Dispatchers.IO) {
+                                Runtime.pluginCatalog(ctx)
+                            }.onSuccess { catalog = it }
+                            plugins = readPlugins()
+                        }
+                    }) { Text("Hapus") }
+                } else if (!item.installed) {
+                    OutlinedButton(onClick = {
+                        status = "Memasang plugin katalog ${item.name}…"
+                        scope.launch {
+                            val result = kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.Dispatchers.IO) {
+                                Runtime.pluginCatalogChange(
+                                    ctx, "install", item.name)
+                            }
+                            result.onSuccess { status = it }
+                                .onFailure {
+                                    status = "Gagal: ${it.message}" }
+                            kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.Dispatchers.IO) {
+                                Runtime.pluginCatalog(ctx)
+                            }.onSuccess { catalog = it }
+                            plugins = readPlugins()
+                        }
+                    }) { Text("Pasang") }
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+    }
+    SettingsCard {
+        Spacer(Modifier.height(10.dp))
+        Text("Layar HP (screenshot & otomasi UI)",
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp))
+        Text(androidUiInfo, color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        Text("Screenshot tersimpan di /root/workspace/screenshots. " +
+            "Kolom password tidak dibaca dan tidak diketik agent.",
+            color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                AndroidUiBridge.openAccessibilitySettings(ctx)
+                status = "Pengaturan Android dibuka. Cari Aksesibilitas " +
+                    "> Fire Agent UI, lalu nyalakan. Kembali ke sini " +
+                    "untuk melihat statusnya."
+            }) { Text("Buka Aksesibilitas") }
+            OutlinedButton(onClick = {
+                status = "Mengambil screenshot uji…"
+                scope.launch {
+                    val result = kotlinx.coroutines.withContext(
+                        kotlinx.coroutines.Dispatchers.IO) {
+                        AndroidUiBridge.execute(
+                            ctx, "screenshot", JSONObject())
+                    }
+                    status = result
+                    androidUiInfo = if (
+                        AndroidUiBridge.enabledInSettings(ctx))
+                        "Layanan aksesibilitas Fire Agent UI menyala."
+                    else "Layanan aksesibilitas Fire Agent UI belum menyala."
+                }
+            }) { Text("Uji screenshot") }
+        }
+        Spacer(Modifier.height(10.dp))
     }
     SettingsCard {
         Spacer(Modifier.height(10.dp))

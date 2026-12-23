@@ -352,6 +352,89 @@ object Runtime {
         r.optString("requestId")
     }
 
+    data class CatalogPlugin(
+        val name: String, val file: String, val description: String,
+        val installed: Boolean, val matchesCatalog: Boolean)
+
+    /** Bundled plugin catalog from the engine (single source of
+     *  truth). The user tapping Pasang/Hapus in Pengaturan is the
+     *  consent; the agent's plugin_catalog tool needs the card. */
+    fun pluginCatalog(c: Context): Result<List<CatalogPlugin>> =
+        runCatching {
+            if (!startEngine(c) {}) error("Mesin belum jalan")
+            val r = post(c, "/plugin-catalog",
+                JSONObject().put("action", "list"))
+            val arr = r.optJSONArray("catalog") ?: JSONArray()
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                CatalogPlugin(o.optString("name"), o.optString("file"),
+                    o.optString("description"),
+                    o.optBoolean("installed"),
+                    o.optBoolean("installedMatchesCatalog"))
+            }
+        }
+
+    fun pluginCatalogChange(c: Context, action: String,
+                            name: String): Result<String> = runCatching {
+        if (!startEngine(c) {}) error("Mesin belum jalan")
+        val r = post(c, "/plugin-catalog",
+            JSONObject().put("action", action).put("name", name))
+        if (!r.optBoolean("ok"))
+            error(r.optString("error", "Katalog plugin menolak"))
+        if (action == "install")
+            "Plugin katalog $name terpasang (${r.optString("file")}). " +
+                "Menjalankannya tetap meminta persetujuanmu."
+        else "Plugin katalog $name dihapus."
+    }
+
+    // Approved android_ui requests can arrive twice (SSE event plus
+    // the 2-second poll); each id executes exactly once.
+    private val androidUiSeen =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** Execute one approved screen action and report the result to
+     *  the waiting engine tool call. Runs on its own thread because
+     *  screenshot/gesture wait on Android callbacks. */
+    fun executeAndroidUi(c: Context, id: String, action: String,
+                         args: JSONObject) {
+        if (id.isBlank() || !androidUiSeen.add(id)) return
+        if (androidUiSeen.size > 200) androidUiSeen.clear()
+        Thread {
+            val result = runCatching {
+                AndroidUiBridge.execute(c, action, args)
+            }.getOrElse { "Aksi layar gagal: ${it.message}" }
+            runCatching {
+                post(c, "/android-ui-result",
+                    JSONObject().put("id", id).put("result", result))
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /** Poll fallback for approved screen actions, mainly background
+     *  runs whose SSE events have no listener. */
+    fun pollAndroidUi(c: Context) {
+        val pending = runCatching {
+            val conn = URL("http://127.0.0.1:$ENGINE_PORT/android-ui-pending")
+                .openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 1200; conn.readTimeout = 1200
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-Sandalwood-Token",
+                Store(c).bridgeToken)
+            conn.doOutput = true
+            conn.outputStream.use { it.write("{}".toByteArray()) }
+            if (conn.responseCode != 200) return
+            JSONObject(conn.inputStream.bufferedReader().readText())
+                .optJSONArray("pending") ?: JSONArray()
+        }.getOrNull() ?: return
+        for (i in 0 until pending.length()) {
+            val item = pending.optJSONObject(i) ?: continue
+            executeAndroidUi(c, item.optString("id"),
+                item.optString("action"),
+                item.optJSONObject("args") ?: JSONObject())
+        }
+    }
+
     /** Settings saved in the app (or approved from the agent): rewrite
      *  config.yaml and tell the running engine to reload it with
      *  SIGUSR1, no restart needed. */
@@ -493,6 +576,10 @@ object Runtime {
                             event.optString("key"), event.opt("value"))
                         "notify" -> onNotify(event.optString("title"),
                             event.optString("text"))
+                        "android_ui_request" -> executeAndroidUi(c,
+                            event.optString("id"),
+                            event.optString("action"),
+                            event.optJSONObject("args") ?: JSONObject())
                         "error" -> { failure = event.optString("text"); finished = true }
                         "done" -> finished = true
                     }
@@ -817,6 +904,10 @@ class AgentService : Service() {
                             notifyApproval(this, pending.second.id,
                                 pending.second.command)
                         }
+                        // Approved screen actions from background
+                        // runs arrive here; foreground ones already
+                        // came by SSE and are deduped by id.
+                        Runtime.pollAndroidUi(this)
                     }
                 }
             }

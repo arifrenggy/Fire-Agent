@@ -106,6 +106,22 @@ class CoreTest {
         assertFalse(script.contains("/usr/local/bin/node"))
     }
 
+    @Test fun androidUiLogicValidatesCoordinatesAndPackages() {
+        assertTrue(AndroidUiLogic.validCoord(0.0))
+        assertTrue(AndroidUiLogic.validCoord(1000.0))
+        assertFalse(AndroidUiLogic.validCoord(1000.1))
+        assertFalse(AndroidUiLogic.validCoord(Double.NaN))
+        assertEquals(540f, AndroidUiLogic.toPixels(500.0, 1080), 0.01f)
+        assertEquals(0f, AndroidUiLogic.toPixels(-50.0, 1080), 0.01f)
+        assertTrue(AndroidUiLogic.validPackage("com.whatsapp"))
+        assertFalse(AndroidUiLogic.validPackage("bukan package"))
+        assertFalse(AndroidUiLogic.validPackage("tanpatitik"))
+        assertEquals(10, AndroidUiLogic.clampDelay(99))
+        assertEquals(0, AndroidUiLogic.clampDelay(-3))
+        assertTrue("screenshot" in AndroidUiLogic.actions)
+        assertTrue("quick_settings" in AndroidUiLogic.globals)
+    }
+
     @Test fun markdownBlocksAndInlineStyles() {
         val blocks = Markdown.parse(
             "# Judul\n\nHalo **tebal** dan `kode`.\n\n" +

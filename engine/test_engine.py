@@ -850,5 +850,160 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(sent[0]["text"], "Tugas beres")
 
 
+    def test_plugin_catalog_install_remove_and_no_overwrite(self):
+        import os
+        import subprocess
+        import sys
+        plugins = tempfile.mkdtemp()
+        original = engine.PLUGINS_DIR
+        engine.PLUGINS_DIR = plugins
+        self.addCleanup(setattr, engine, "PLUGINS_DIR", original)
+        catalog = engine.plugin_catalog_list()
+        self.assertEqual(
+            [c["name"] for c in catalog],
+            ["file_ringkas", "halo", "hitung", "json_rapi", "teks",
+             "waktu"])
+        self.assertFalse(any(c["installed"] for c in catalog))
+        # Agent install needs the approval card; rejection writes nothing.
+        run = engine.Run()
+        events = []
+        def reject(event):
+            events.append(event)
+            if event["type"] == "approval":
+                run.decide(event["id"], False)
+        result = engine.run_tool(
+            "plugin_catalog", {"action": "install", "name": "hitung"},
+            run, reject)
+        self.assertIn("menolak", result)
+        self.assertFalse(os.path.exists(plugins + "/hitung.py"))
+        # Approved install writes the exact catalog source and the
+        # plugin actually runs (safe arithmetic, no eval).
+        run2 = engine.Run()
+        def approve(event):
+            if event["type"] == "approval":
+                run2.decide(event["id"], True)
+        result = json.loads(engine.run_tool(
+            "plugin_catalog", {"action": "install", "name": "hitung"},
+            run2, approve))
+        self.assertTrue(result["ok"])
+        entry = engine.catalog_entry("hitung")
+        with open(plugins + "/hitung.py") as f:
+            self.assertEqual(f.read(), entry["source"])
+        out = subprocess.run(
+            [sys.executable, plugins + "/hitung.py",
+             json.dumps({"ekspresi": "2 + 3 * (4 - 1)"})],
+            capture_output=True, text=True, timeout=10, input="")
+        self.assertEqual(json.loads(out.stdout)["hasil"], 11)
+        out = subprocess.run(
+            [sys.executable, plugins + "/hitung.py",
+             json.dumps({"ekspresi": "__import__('os')"})],
+            capture_output=True, text=True, timeout=10, input="")
+        self.assertFalse(json.loads(out.stdout)["ok"])
+        # A different user file with a catalog name is never
+        # overwritten or removed by the catalog.
+        with open(plugins + "/teks.py", "w") as f:
+            f.write("# plugin saya sendiri\n")
+        self.assertFalse(engine.install_catalog_plugin("teks")["ok"])
+        self.assertFalse(engine.remove_catalog_plugin("teks")["ok"])
+        with open(plugins + "/teks.py") as f:
+            self.assertIn("saya sendiri", f.read())
+        # Remove only removes the exact catalog version.
+        self.assertTrue(engine.remove_catalog_plugin("hitung")["ok"])
+        self.assertFalse(os.path.exists(plugins + "/hitung.py"))
+        self.assertIn("tidak dikenal", engine.run_plugin_catalog(
+            {"action": "install", "name": "dari-url"},
+            engine.Run(), lambda e: None))
+
+    def test_android_ui_validation_and_approval_gate(self):
+        # Invalid requests are refused before any approval card.
+        for args in ({"action": "tap", "x": 500, "y": 1001},
+                     {"action": "global", "target": "power"},
+                     {"action": "open_app", "package": "bukan package"},
+                     {"action": "type_text", "text": ""},
+                     {"action": "terbang"}):
+            clean, refusal, _ = engine.validate_android_ui(args)
+            self.assertIsNone(clean, args)
+            self.assertTrue(refusal)
+        clean, text, log_text = engine.validate_android_ui(
+            {"action": "type_text", "text": "rahasia-uji"})
+        self.assertIn("rahasia-uji", text)  # card shows it in full
+        self.assertNotIn("rahasia-uji", log_text)  # log never does
+        # Rejected approval: no request reaches the app.
+        run = engine.Run()
+        events = []
+        def reject(event):
+            events.append(event)
+            if event["type"] == "approval":
+                run.decide(event["id"], False)
+        result = engine.run_tool(
+            "android_ui", {"action": "screenshot"}, run, reject)
+        self.assertIn("menolak", result)
+        self.assertFalse(any(e["type"] == "android_ui_request"
+                             for e in events))
+        self.assertEqual(engine.pending_android_ui(), [])
+
+    def test_android_ui_result_round_trip_and_endpoint_auth(self):
+        engine.TOKEN = "token-uji"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            def post(path, body, token="token-uji"):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=5)
+                conn.request("POST", path, body=json.dumps(body),
+                             headers={"Content-Type": "application/json",
+                                      "X-Sandalwood-Token": token})
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                conn.close()
+                return response.status, payload
+            # Catalog endpoint needs the bridge token.
+            status, _ = post("/plugin-catalog", {"action": "list"},
+                             token="salah")
+            self.assertEqual(status, 401)
+            status, body = post("/plugin-catalog", {"action": "list"})
+            self.assertEqual(status, 200)
+            self.assertEqual(len(body["catalog"]), 6)
+            # Approved android_ui request is pending, the app result
+            # completes exactly that tool call, unknown ids do not.
+            run = engine.Run(request_id="req-ui")
+            result = {}
+            def emit(event):
+                if event["type"] == "approval":
+                    run.decide(event["id"], True)
+            def work():
+                result["text"] = engine.run_tool(
+                    "android_ui", {"action": "tree"}, run, emit)
+            worker = threading.Thread(target=work)
+            worker.start()
+            pending = []
+            for _ in range(50):
+                pending = engine.pending_android_ui()
+                if pending:
+                    break
+                threading.Event().wait(0.1)
+            self.assertEqual(len(pending), 1)
+            request_id = pending[0]["id"]
+            status, body = post("/android-ui-pending", {})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["pending"][0]["id"], request_id)
+            self.assertNotIn("_event", body["pending"][0])
+            status, body = post("/android-ui-result",
+                                {"id": "tidak-ada", "result": "x"})
+            self.assertFalse(body["ok"])
+            status, body = post(
+                "/android-ui-result",
+                {"id": request_id, "result": "isi layar uji"})
+            self.assertTrue(body["ok"])
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result["text"], "isi layar uji")
+            self.assertEqual(engine.pending_android_ui(), [])
+        finally:
+            server.shutdown(); server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

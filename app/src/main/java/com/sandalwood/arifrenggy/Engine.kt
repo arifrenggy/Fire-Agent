@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.3.8"
+    const val ENGINE_VERSION = "0.3.9"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -203,6 +203,9 @@ object Engine {
             File(home, "session").isDirectory) { "gagal dibuat" } }
         attempt("folder plugin") { check(File(home, "plugins").mkdirs() ||
             File(home, "plugins").isDirectory) { "gagal dibuat" } }
+        attempt("folder screenshots") {
+            val dir = File(rootfs(c), "root/workspace/screenshots")
+            check(dir.mkdirs() || dir.isDirectory) { "gagal dibuat" } }
         attempt("config.yaml") {
             val body = AgentConfigYaml.build(store)
             val yaml = File(home, "config.yaml")
@@ -369,6 +372,19 @@ object Engine {
         - Memory lintas sesi lewat tool memory di
           /root/.fire-agent/memory.json: tugas berjalan, langkah,
           dan catatan disuntikkan ke konteks tiap chat.
+        - Katalog plugin bawaan lewat tool plugin_catalog dan
+          Pengaturan > Agent & konfigurasi > Katalog plugin: halo,
+          waktu, teks, json_rapi, hitung, file_ringkas. Pasang/hapus
+          oleh agent meminta kartu persetujuan; tidak ada pasang
+          plugin dari URL. Menjalankan plugin tetap meminta
+          persetujuan kecuali hash-nya diizinkan pengguna.
+        - Layar HP lewat tool android_ui: screenshot ke
+          /root/workspace/screenshots, baca isi layar (tree), ketuk
+          label/titik, geser, ketik teks, tombol sistem, buka
+          aplikasi. Perlu layanan aksesibilitas Fire Agent UI
+          dinyalakan pengguna sendiri di Pengaturan Android >
+          Aksesibilitas; tiap aksi selain status meminta kartu
+          persetujuan. Kolom password tidak dibaca/diketik.
         """.trimIndent() + "\n"
 
     /**
@@ -439,6 +455,11 @@ object Engine {
         Contoh bawaan: halo.py (tool plugin_halo) dan waktu.sh
         (tool plugin_waktu). Keduanya dipasang sekali dan tetap
         meminta persetujuan sebelum jalan.
+
+        Katalog plugin bawaan (halo, waktu, teks, json_rapi, hitung,
+        file_ringkas) bisa dipasang/dihapus dari Pengaturan > Agent &
+        konfigurasi > Katalog plugin, atau lewat tool plugin_catalog
+        sesudah persetujuan pengguna. Tidak ada pasang dari URL.
         """.trimIndent() + "\n"
 
     fun ensureBasePackages(c: Context, onProgress: (String) -> Unit): Boolean {

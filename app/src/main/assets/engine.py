@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.8"
+VERSION = "0.3.9"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -663,6 +663,300 @@ def plugin_tools(config):
     return tools
 
 
+# ------------------------------------------------------- plugin catalog
+# A curated, bundled repository: the only plugins installable in one
+# tap / one tool call are the ones shipped inside this engine file,
+# with their SHA-256 shown before approval. There is deliberately no
+# "install arbitrary code from a URL" path: downloading code from the
+# internet still goes through the terminal, where the dangerous-command
+# approval card shows the exact command. Installing a catalog plugin
+# does not allowlist it; running it still needs the approval card
+# unless the user put its hash in pluginAllowHashes.
+def _catalog_source(body):
+    return body.strip() + "\n"
+
+
+PLUGIN_CATALOG = {
+    "halo": {
+        "file": "halo.py",
+        "description": "Menyapa nama dari input JSON (contoh plugin).",
+        "source": _catalog_source("""
+# Contoh plugin Python: menyapa nama dari input JSON.
+import json
+import sys
+
+raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
+try:
+    data = json.loads(raw)
+except Exception:
+    data = {"input": raw}
+nama = data.get("nama") or data.get("name") or "Arif"
+print(json.dumps({
+    "ok": True,
+    "pesan": "Halo, %s! Plugin contoh Fire Agent jalan." % nama,
+    "input": data,
+}, ensure_ascii=False))
+"""),
+    },
+    "waktu": {
+        "file": "waktu.sh",
+        "description": "Waktu Ubuntu dan folder kerja sekarang.",
+        "source": _catalog_source("""
+# Contoh plugin shell: melaporkan waktu dan folder kerja Ubuntu.
+printf '{"ok":true,"waktu":"%s","folder":"%s"}\n' "$(date -Is)" "$PWD"
+"""),
+    },
+    "teks": {
+        "file": "teks.py",
+        "description": "Hitung kata/karakter/baris dan buat slug dari teks.",
+        "source": _catalog_source("""
+# Plugin teks: hitung kata, karakter, baris; buat slug.
+import json
+import re
+import sys
+
+raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
+try:
+    data = json.loads(raw)
+    teks = str(data.get("teks") or data.get("text") or "")
+except Exception:
+    teks = raw
+slug = re.sub(r"[^a-z0-9]+", "-", teks.lower()).strip("-")[:80]
+print(json.dumps({
+    "ok": True, "kata": len(teks.split()), "karakter": len(teks),
+    "baris": teks.count(chr(10)) + (1 if teks else 0), "slug": slug,
+}, ensure_ascii=False))
+"""),
+    },
+    "json_rapi": {
+        "file": "json_rapi.py",
+        "description": "Periksa JSON, rapikan atau padatkan, daftar kuncinya.",
+        "source": _catalog_source("""
+# Plugin JSON: periksa, rapikan/padatkan, daftar kunci tingkat atas.
+import json
+import sys
+
+raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
+try:
+    data = json.loads(raw)
+    isi = data.get("json", data) if isinstance(data, dict) else data
+    if isinstance(isi, str):
+        isi = json.loads(isi)
+    padat = bool(data.get("padat")) if isinstance(data, dict) else False
+    hasil = (json.dumps(isi, ensure_ascii=False, separators=(",", ":"))
+             if padat else json.dumps(isi, ensure_ascii=False, indent=2))
+    print(json.dumps({
+        "ok": True, "valid": True,
+        "kunci": sorted(isi) if isinstance(isi, dict) else [],
+        "hasil": hasil[:8000],
+    }, ensure_ascii=False))
+except Exception as e:
+    print(json.dumps({"ok": False, "valid": False, "error": str(e)},
+                     ensure_ascii=False))
+"""),
+    },
+    "hitung": {
+        "file": "hitung.py",
+        "description": "Hitung ekspresi aritmetika aman (+ - * / % ** kurung).",
+        "source": _catalog_source("""
+# Plugin hitung: aritmetika aman lewat AST, tanpa eval bebas.
+import ast
+import json
+import operator
+import sys
+
+OPS = {ast.Add: operator.add, ast.Sub: operator.sub,
+       ast.Mult: operator.mul, ast.Div: operator.truediv,
+       ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+       ast.Pow: operator.pow, ast.USub: operator.neg,
+       ast.UAdd: operator.pos}
+
+def nilai(node):
+    if isinstance(node, ast.Expression):
+        return nilai(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in OPS:
+        if isinstance(node.op, ast.Pow) and abs(nilai(node.right)) > 1000:
+            raise ValueError("pangkat terlalu besar")
+        return OPS[type(node.op)](nilai(node.left), nilai(node.right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in OPS:
+        return OPS[type(node.op)](nilai(node.operand))
+    raise ValueError("ekspresi tidak diizinkan")
+
+raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
+try:
+    data = json.loads(raw)
+    ekspresi = str(data.get("ekspresi") or data.get("expression") or "")
+except Exception:
+    ekspresi = raw
+try:
+    hasil = nilai(ast.parse(ekspresi, mode="eval"))
+    print(json.dumps({"ok": True, "ekspresi": ekspresi, "hasil": hasil},
+                     ensure_ascii=False))
+except Exception as e:
+    print(json.dumps({"ok": False, "ekspresi": ekspresi,
+                      "error": str(e)}, ensure_ascii=False))
+"""),
+    },
+    "file_ringkas": {
+        "file": "file_ringkas.py",
+        "description": "Ringkasan file workspace: jumlah, total ukuran, terbesar.",
+        "source": _catalog_source("""
+# Plugin file: ringkasan isi /root/workspace (hanya baca).
+import json
+import os
+import sys
+
+raw = sys.stdin.read() or (sys.argv[1] if len(sys.argv) > 1 else "{}")
+try:
+    data = json.loads(raw)
+except Exception:
+    data = {}
+akar = os.path.realpath(str(data.get("folder") or "/root/workspace"))
+if not (akar == "/root/workspace" or akar.startswith("/root/workspace/")):
+    print(json.dumps({"ok": False,
+                      "error": "folder harus di dalam /root/workspace"},
+                     ensure_ascii=False))
+    raise SystemExit
+berkas = []
+for dirpath, dirnames, filenames in os.walk(akar):
+    dirnames[:] = [d for d in dirnames if not os.path.islink(
+        os.path.join(dirpath, d))]
+    for nama in filenames:
+        jalur = os.path.join(dirpath, nama)
+        if os.path.islink(jalur):
+            continue
+        try:
+            berkas.append((os.path.getsize(jalur),
+                           os.path.relpath(jalur, akar)))
+        except OSError:
+            pass
+berkas.sort(reverse=True)
+print(json.dumps({
+    "ok": True, "folder": akar, "jumlahFile": len(berkas),
+    "totalBytes": sum(b[0] for b in berkas),
+    "terbesar": [{"file": b[1], "bytes": b[0]} for b in berkas[:10]],
+}, ensure_ascii=False))
+"""),
+    },
+}
+
+
+def catalog_entry(name):
+    entry = PLUGIN_CATALOG.get(str(name or "").strip().lower())
+    if entry is None:
+        return None
+    digest = hashlib.sha256(entry["source"].encode()).hexdigest()
+    return dict(entry, name=str(name).strip().lower(), sha256=digest)
+
+
+def plugin_catalog_list():
+    installed = {p["file"]: p for p in list_plugins()}
+    out = []
+    for name in sorted(PLUGIN_CATALOG):
+        entry = catalog_entry(name)
+        current = installed.get(entry["file"])
+        out.append({
+            "name": name, "file": entry["file"],
+            "description": entry["description"],
+            "sha256": entry["sha256"],
+            "installed": current is not None,
+            "installedMatchesCatalog": bool(
+                current and current["sha256"] == entry["sha256"]),
+            "tool": "plugin_" + name,
+        })
+    return out
+
+
+def install_catalog_plugin(name):
+    """Write one bundled catalog plugin. Refuses to overwrite a
+    different file with the same name, so a user's own plugin is
+    never silently replaced by the catalog version."""
+    entry = catalog_entry(name)
+    if entry is None:
+        return {"ok": False, "error": "Plugin katalog tidak dikenal: %s. "
+                "Pilihan: %s" % (name, ", ".join(sorted(PLUGIN_CATALOG)))}
+    os.makedirs(PLUGINS_DIR, exist_ok=True)
+    path = os.path.join(PLUGINS_DIR, entry["file"])
+    if os.path.islink(path):
+        return {"ok": False, "error": "%s adalah tautan; tidak ditimpa."
+                % entry["file"]}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            if f.read() == entry["source"]:
+                return {"ok": True, "alreadyInstalled": True,
+                        "name": entry["name"], "file": entry["file"],
+                        "sha256": entry["sha256"],
+                        "tool": "plugin_" + entry["name"]}
+        return {"ok": False, "error":
+                "%s sudah ada dengan isi berbeda; tidak ditimpa. "
+                "Hapus atau ganti namanya dulu bila memang mau versi "
+                "katalog." % entry["file"]}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(entry["source"])
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+    log_event("plugin", "katalog dipasang: %s (%s)" %
+              (entry["name"], entry["file"]))
+    return {"ok": True, "name": entry["name"], "file": entry["file"],
+            "sha256": entry["sha256"], "tool": "plugin_" + entry["name"],
+            "note": "Terpasang. Menjalankannya tetap meminta kartu "
+                    "persetujuan kecuali hash-nya diizinkan pengguna."}
+
+
+def remove_catalog_plugin(name):
+    entry = catalog_entry(name)
+    if entry is None:
+        return {"ok": False, "error": "Plugin katalog tidak dikenal: %s"
+                % name}
+    path = os.path.join(PLUGINS_DIR, entry["file"])
+    if not os.path.exists(path):
+        return {"ok": True, "alreadyAbsent": True, "name": entry["name"],
+                "file": entry["file"]}
+    if os.path.islink(path) or not os.path.isfile(path):
+        return {"ok": False, "error": "%s bukan file plugin biasa; "
+                "tidak dihapus." % entry["file"]}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        if f.read() != entry["source"]:
+            return {"ok": False, "error":
+                    "%s isinya bukan versi katalog; tidak dihapus dari "
+                    "katalog supaya plugin buatan pengguna aman."
+                    % entry["file"]}
+    os.remove(path)
+    log_event("plugin", "katalog dihapus: %s (%s)" %
+              (entry["name"], entry["file"]))
+    return {"ok": True, "name": entry["name"], "file": entry["file"]}
+
+
+def run_plugin_catalog(args, run, emit):
+    action = str(args.get("action", "list")).lower()
+    if action == "list":
+        return json.dumps({"catalog": plugin_catalog_list()},
+                          ensure_ascii=False, indent=2)
+    name = str(args.get("name", "")).strip().lower()
+    entry = catalog_entry(name)
+    if entry is None:
+        return ("Plugin katalog tidak dikenal: %s. Pilihan: %s"
+                % (name, ", ".join(sorted(PLUGIN_CATALOG))))
+    if action in ("install", "remove"):
+        verb = "Pasang" if action == "install" else "Hapus"
+        emit({"type": "tool",
+              "text": "%s plugin katalog %s" % (verb, name)})
+        refusal = ask_approval(
+            run, emit,
+            "%s plugin katalog %s (%s, sha256 %s…). %s"
+            % (verb, name, entry["file"], entry["sha256"][:12],
+               entry["description"]))
+        if refusal:
+            return refusal
+        result = (install_catalog_plugin(name) if action == "install"
+                  else remove_catalog_plugin(name))
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    return "Action plugin_catalog tidak dikenal: " + action
+
+
 # ------------------------------------------------------------------ cache
 _CACHE_LOCK = threading.Lock()
 
@@ -1140,6 +1434,180 @@ def run_phone_status():
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
+# --------------------------------------------------------- android UI
+# Bridge to the Android accessibility service. The engine cannot see
+# or touch the phone screen; the app can, but only after the user
+# enables "Fire Agent UI" in Android accessibility settings, and every
+# action except status still needs the signed approval card first.
+# The approved request is handed to the app (SSE event plus a poll
+# fallback for background runs); the app executes it and posts the
+# result back with the bridge token, which nothing inside Ubuntu
+# knows, so a result cannot be forged from the agent's terminal.
+ANDROID_UI_ACTIONS = ("status", "screenshot", "tree", "tap_text",
+                      "tap", "swipe", "type_text", "global", "open_app")
+ANDROID_UI_GLOBALS = ("back", "home", "recents", "notifications",
+                      "quick_settings")
+PENDING_ANDROID_UI = {}
+_ANDROID_UI_LOCK = threading.Lock()
+
+
+def _ui_coord(value, name):
+    try:
+        number = float(value)
+    except Exception:
+        return None, "%s harus angka 0-1000 (koordinat relatif layar)." % name
+    if not 0 <= number <= 1000:
+        return None, "%s harus 0-1000 (koordinat relatif layar)." % name
+    return number, None
+
+
+def validate_android_ui(args):
+    """Normalize one android_ui request or explain why it is invalid.
+    Returns (clean_args, approval_text, log_text); clean_args is None
+    when invalid and approval_text holds the refusal for the model."""
+    action = str(args.get("action", "status")).lower()
+    if action not in ANDROID_UI_ACTIONS:
+        return None, ("Action android_ui tidak dikenal: %s. Pilihan: %s"
+                      % (action, ", ".join(ANDROID_UI_ACTIONS))), ""
+    clean = {"action": action}
+    delay = _clamp_int(args.get("delaySeconds"), 0, 0, 10)
+    if delay:
+        clean["delaySeconds"] = delay
+    delay_text = (" sesudah jeda %d detik (beri waktu pindah aplikasi)"
+                  % delay) if delay else ""
+    if action == "status":
+        return clean, "", ""
+    if action == "screenshot":
+        text = ("Ambil screenshot layar HP sekarang%s dan simpan ke "
+                "/root/workspace/screenshots/." % delay_text)
+        return clean, text, "screenshot layar HP"
+    if action == "tree":
+        text = ("Baca teks dan tombol yang tampil di layar HP "
+                "sekarang%s (kolom password disembunyikan)."
+                % delay_text)
+        return clean, text, "baca isi layar HP"
+    if action == "tap_text":
+        target = str(args.get("text", "")).strip()[:200]
+        if not target:
+            return None, "tap_text perlu text tombol/label yang diketuk.", ""
+        clean["text"] = target
+        return clean, ("Ketuk elemen layar berlabel %r%s."
+                       % (target, delay_text)), "ketuk elemen layar"
+    if action in ("tap", "swipe"):
+        keys = (("x", "y") if action == "tap"
+                else ("x1", "y1", "x2", "y2"))
+        for key in keys:
+            value, error = _ui_coord(args.get(key), key)
+            if error:
+                return None, error, ""
+            clean[key] = value
+        if action == "tap":
+            return clean, ("Ketuk layar di titik relatif (%g, %g) dari "
+                           "1000x1000%s."
+                           % (clean["x"], clean["y"], delay_text)), \
+                "ketuk layar"
+        clean["durationMs"] = _clamp_int(args.get("durationMs"), 300,
+                                         50, 3000)
+        return clean, ("Geser layar dari (%g, %g) ke (%g, %g)%s."
+                       % (clean["x1"], clean["y1"], clean["x2"],
+                          clean["y2"], delay_text)), "geser layar"
+    if action == "type_text":
+        text = str(args.get("text", ""))
+        if not text:
+            return None, "type_text perlu text yang diketik.", ""
+        if len(text) > 2000:
+            return None, "type_text maksimal 2000 karakter sekali jalan.", ""
+        clean["text"] = text
+        clean["replace"] = bool(args.get("replace"))
+        shown = text if len(text) <= 300 else text[:300] + "…"
+        return clean, ("Ketik teks ini ke kolom yang sedang fokus%s: %r"
+                       % (" (mengganti isi lama)" if clean["replace"]
+                          else "", shown)), \
+            "ketik teks %d karakter ke layar" % len(text)
+    if action == "global":
+        target = str(args.get("target", "")).lower()
+        if target not in ANDROID_UI_GLOBALS:
+            return None, ("global perlu target salah satu: %s"
+                          % ", ".join(ANDROID_UI_GLOBALS)), ""
+        clean["target"] = target
+        labels = {"back": "Kembali (Back)", "home": "Home",
+                  "recents": "aplikasi terakhir (Recents)",
+                  "notifications": "panel notifikasi",
+                  "quick_settings": "panel pengaturan cepat"}
+        return clean, ("Tekan tombol sistem %s%s."
+                       % (labels[target], delay_text)), \
+            "tombol sistem " + target
+    if action == "open_app":
+        package = str(args.get("package", "")).strip()
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+",
+                            package):
+            return None, ("open_app perlu package aplikasi yang valid, "
+                          "contoh com.whatsapp."), ""
+        clean["package"] = package
+        return clean, ("Buka aplikasi %s di HP%s."
+                       % (package, delay_text)), "buka aplikasi " + package
+    return None, "Action android_ui tidak dikenal: " + action, ""
+
+
+def pending_android_ui():
+    with _ANDROID_UI_LOCK:
+        return sorted(PENDING_ANDROID_UI.values(),
+                      key=lambda r: r["since"])
+
+
+def complete_android_ui(request_id, result):
+    """Deliver the app's result to the waiting tool call. Only ids
+    the engine itself issued (after approval) can complete."""
+    with _ANDROID_UI_LOCK:
+        slot = PENDING_ANDROID_UI.pop(str(request_id or ""), None)
+    if slot is None:
+        return False
+    slot["_event_result"] = str(result or "")[:12000]
+    slot["_event"].set()
+    return True
+
+
+def run_android_ui(args, run, emit):
+    clean, approval_text, log_text = validate_android_ui(args)
+    if clean is None:
+        return approval_text
+    action = clean["action"]
+    emit({"type": "tool", "text": "Layar HP: " + action})
+    if action != "status":
+        refusal = ask_approval(run, emit, approval_text,
+                               log_description=log_text)
+        if refusal:
+            return refusal
+    request_id = uuid.uuid4().hex
+    slot = {"id": request_id, "requestId": run.request_id,
+            "action": action, "args": clean, "since": int(time.time()),
+            "_event": threading.Event(), "_event_result": ""}
+    run.android_ui[request_id] = [slot["_event"], slot]
+    with _ANDROID_UI_LOCK:
+        PENDING_ANDROID_UI[request_id] = slot
+    emit({"type": "android_ui_request", "id": request_id,
+          "action": action, "args": clean})
+    log_event("layar-hp", "%s diminta ke aplikasi" % action)
+    try:
+        # The app executes on its side (screenshot is async there);
+        # 90 seconds covers the optional 10-second switch-app delay.
+        done = slot["_event"].wait(timeout=90)
+    finally:
+        with _ANDROID_UI_LOCK:
+            PENDING_ANDROID_UI.pop(request_id, None)
+        run.android_ui.pop(request_id, None)
+    if run.stopped.is_set():
+        return "Dihentikan pengguna."
+    if not done:
+        return ("Aplikasi tidak menjawab permintaan layar HP dalam 90 "
+                "detik. Pastikan layanan aksesibilitas Fire Agent UI "
+                "menyala di Pengaturan Android > Aksesibilitas, lalu "
+                "coba android_ui action=status.")
+    result = slot["_event_result"]
+    log_event("layar-hp", "%s selesai: %s" % (action, result[:200]))
+    return result or "Aplikasi selesai tanpa hasil tertulis."
+
+
 def run_notify(args, emit):
     title = str(args.get("title", "Fire Agent")).strip()[:80] or "Fire Agent"
     text = str(args.get("text", "")).strip()[:500]
@@ -1229,6 +1697,53 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {},
                        "required": []}}},
     {"type": "function", "function": {
+        "name": "plugin_catalog",
+        "description": ("Curated bundled plugin repository. "
+                        "action=list shows catalog plugins, whether "
+                        "installed, and their SHA-256. action=install "
+                        "or remove by name asks the user's approval "
+                        "first; installing never allowlists a plugin, "
+                        "running it still needs approval. Only bundled "
+                        "catalog plugins can be installed this way; "
+                        "there is no install-from-URL."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["list", "install", "remove"]},
+            "name": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "android_ui",
+        "description": ("See and operate the phone screen through "
+                        "the Fire Agent UI accessibility service, "
+                        "which the user must enable in Android "
+                        "Settings > Accessibility. action=status "
+                        "checks it. screenshot saves a PNG to "
+                        "/root/workspace/screenshots/, tree reads "
+                        "visible text/buttons (password fields hidden), "
+                        "tap_text/tap/swipe/type_text/global/open_app "
+                        "operate the screen. Every action except "
+                        "status asks the user's approval card first, "
+                        "per action. Coordinates are relative "
+                        "0-1000. delaySeconds (0-10) gives the user "
+                        "time to switch apps after approving."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["status", "screenshot", "tree",
+                                "tap_text", "tap", "swipe", "type_text",
+                                "global", "open_app"]},
+            "text": {"type": "string"},
+            "x": {"type": "number"}, "y": {"type": "number"},
+            "x1": {"type": "number"}, "y1": {"type": "number"},
+            "x2": {"type": "number"}, "y2": {"type": "number"},
+            "durationMs": {"type": "integer"},
+            "delaySeconds": {"type": "integer"},
+            "replace": {"type": "boolean"},
+            "target": {"type": "string",
+                       "enum": ["back", "home", "recents",
+                                "notifications", "quick_settings"]},
+            "package": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
         "name": "notify",
         "description": ("Send an Android notification to the user now, "
                         "for example when a background task finishes or "
@@ -1259,6 +1774,7 @@ class Run:
         self.events = []
         self.used_tools = False
         self.approvals = {}  # approval id -> [Event, decision]
+        self.android_ui = {}  # request id -> [Event, result]
         self.process = None  # tool subprocess currently running, if any
 
     def stop(self):
@@ -1267,6 +1783,8 @@ class Run:
         while the next run starts in the same workspace (audit high 5)."""
         self.stopped.set()
         for slot in list(self.approvals.values()):
+            slot[0].set()
+        for slot in list(self.android_ui.values()):
             slot[0].set()
         proc = self.process
         if proc is not None and proc.poll() is None:
@@ -1411,11 +1929,13 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
     raise last or GatewayError("Tidak ada rute provider.")
 
 
-def ask_approval(run, emit, description):
+def ask_approval(run, emit, description, log_description=None):
     """Approval card round-trip. Returns None when approved, else the
-    tool result text explaining the refusal to the model."""
+    tool result text explaining the refusal to the model. The card
+    shows `description` in full; the log gets `log_description` when
+    the full text must not be persisted (typed text, screen content)."""
     approval_id = uuid.uuid4().hex
-    log_approval("diminta: " + description)
+    log_approval("diminta: " + (log_description or description))
     run.begin_approval(approval_id, description)
     emit({"type": "approval", "id": approval_id, "command": description})
     approved, timed_out = run.wait_approval(approval_id)
@@ -1570,6 +2090,7 @@ def run_app_settings(args, run, emit):
             "versionFile": VERSION_FILE, "workspace": run.workspace,
             "memory": MEMORY_PATH, "schedules": SCHEDULES_PATH,
             "phoneStatus": PHONE_STATUS_PATH,
+            "screenshots": WORKSPACE + "/screenshots",
             "phone": PHONE}
         snapshot["memory"] = load_memory()
         snapshot["schedules"] = load_schedules()
@@ -1581,6 +2102,12 @@ def run_app_settings(args, run, emit):
         snapshot["plugins"] = [
             {"name": p["name"], "file": p["file"], "sha256": p["sha256"]}
             for p in list_plugins()]
+        snapshot["pluginCatalog"] = plugin_catalog_list()
+        snapshot["androidUi"] = {
+            "actions": list(ANDROID_UI_ACTIONS),
+            "note": "Perlu layanan aksesibilitas Fire Agent UI "
+                    "dinyalakan pengguna; tiap aksi selain status "
+                    "meminta kartu persetujuan."}
         snapshot["secrets"] = ("API key tersimpan terenkripsi di Android "
                                "Keystore; yang terlihat hanya hasKey. Token "
                                "jembatan dan kunci persetujuan tidak dibuka.")
@@ -1660,6 +2187,10 @@ def run_tool(name, args, run, emit):
         return run_phone_status()
     if name == "notify":
         return run_notify(args, emit)
+    if name == "plugin_catalog":
+        return run_plugin_catalog(args, run, emit)
+    if name == "android_ui":
+        return run_android_ui(args, run, emit)
     if name.startswith("plugin_"):
         return run_plugin(name[len("plugin_"):], args, run, emit)
     if name == "terminal":
@@ -1880,6 +2411,38 @@ class Handler(BaseHTTPRequestHandler):
             # Poll fallback for the approval dialog: signed decisions
             # still only arrive through /approve.
             self.send_json({"ok": True, "pending": pending_approvals()})
+            return
+        if self.path == "/plugin-catalog":
+            # The user tapping Pasang/Hapus in Pengaturan is the
+            # consent; the agent's plugin_catalog tool goes through
+            # the approval card instead. Same bundled catalog either
+            # way, never arbitrary code from a URL.
+            action = str(request.get("action", "list")).lower()
+            if action == "list":
+                self.send_json({"ok": True,
+                                "catalog": plugin_catalog_list()})
+            elif action == "install":
+                result = install_catalog_plugin(request.get("name", ""))
+                self.send_json(result, 200 if result["ok"] else 400)
+            elif action == "remove":
+                result = remove_catalog_plugin(request.get("name", ""))
+                self.send_json(result, 200 if result["ok"] else 400)
+            else:
+                self.send_json({"ok": False,
+                                "error": "action tidak dikenal"}, 400)
+            return
+        if self.path == "/android-ui-pending":
+            # Poll fallback so background runs (no SSE listener) can
+            # still hand an approved screen action to the app.
+            pending = [{k: v for k, v in r.items()
+                        if not k.startswith("_")}
+                       for r in pending_android_ui()]
+            self.send_json({"ok": True, "pending": pending})
+            return
+        if self.path == "/android-ui-result":
+            ok = complete_android_ui(request.get("id", ""),
+                                     request.get("result", ""))
+            self.send_json({"ok": ok})
             return
         if self.path == "/approval-test":
             # Deterministic approval proof without the model: the
