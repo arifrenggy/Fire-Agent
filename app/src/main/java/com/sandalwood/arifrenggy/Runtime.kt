@@ -530,6 +530,26 @@ object Runtime {
 
     data class Approval(val id: String, val command: String)
 
+    /** One visible tool call card in chat: start, then result. */
+    data class ToolCall(val id: String, val name: String,
+                        val summary: String, val running: Boolean = true,
+                        val ok: Boolean = true, val result: String = "",
+                        val durationMs: Long = 0)
+
+    /** Persisted form of visible tool cards in a session. */
+    fun formatToolCalls(calls: List<ToolCall>): String =
+        calls.joinToString("\n") { call ->
+            val mark = when {
+                call.running -> "…"
+                call.ok -> "✓"
+                else -> "✗"
+            }
+            "$mark ${call.name} ${call.summary}" +
+                if (call.result.isNotBlank())
+                    "\n  " + call.result.replace("\n", "\n  ")
+                else ""
+        }
+
     /** Streams one chat run. Callbacks run on the calling thread.
      *  requestId comes from the caller so Stop works from the first second. */
     fun chat(c: Context, store: Store, history: List<ChatMessage>, requestId: String,
@@ -537,11 +557,14 @@ object Runtime {
              onDelta: (String) -> Unit, onNote: (String) -> Unit,
              onApproval: (String, Approval) -> Unit,
              onSettingsChange: (String, Any?) -> Unit = { _, _ -> },
-             onNotify: (String, String) -> Unit = { _, _ -> }
+             onNotify: (String, String) -> Unit = { _, _ -> },
+             onTool: (ToolCall) -> Unit = {}
     ): Result<String> = runCatching {
         if (!startEngine(c) { onNote(it) }) error("Mesin belum jalan. Periksa Pengaturan > Mesin.")
         val messages = JSONArray()
-        history.forEach { m ->
+        // Persisted tool-call cards are for the user to see; they are
+        // not conversation turns and never go back to the model.
+        history.filter { it.role != "tool" }.forEach { m ->
             messages.put(JSONObject()
                 .put("role", if (m.role == "user") "user" else "assistant")
                 .put("content", m.text))
@@ -577,7 +600,20 @@ object Runtime {
                         .getOrNull() ?: continue
                     when (event.optString("type")) {
                         "delta" -> onDelta(event.optString("text"))
-                        "note", "tool" -> onNote(event.optString("text"))
+                        "note" -> onNote(event.optString("text"))
+                        "tool" -> Unit // replaced by structured cards
+                        "tool_call" -> onTool(ToolCall(
+                            id = event.optString("id"),
+                            name = event.optString("name"),
+                            summary = event.optString("summary")))
+                        "tool_result" -> onTool(ToolCall(
+                            id = event.optString("id"),
+                            name = event.optString("name"),
+                            summary = "",
+                            running = false,
+                            ok = event.optBoolean("ok", true),
+                            result = event.optString("result"),
+                            durationMs = event.optLong("durationMs")))
                         "approval" -> onApproval(requestId,
                             Approval(event.optString("id"), event.optString("command")))
                         "settings_change" -> onSettingsChange(
@@ -737,6 +773,7 @@ object Scheduler {
                     "Jadwal: $title"
                 store.saveSessions(all)
                 val answer = StringBuilder()
+                val collectedTools = mutableListOf<Runtime.ToolCall>()
                 val rid = java.util.UUID.randomUUID().toString()
                 val result = Runtime.chat(c, store, history, rid,
                     sessionId = sessionId,
@@ -751,12 +788,27 @@ object Scheduler {
                         Thread { Runtime.reloadConfig(c) }.start()
                     },
                     onNotify = { t, text ->
-                        AgentService.notifyAgent(c, t, text) })
+                        AgentService.notifyAgent(c, t, text) },
+                    onTool = { call ->
+                        val existing = collectedTools.indexOfFirst {
+                            it.id == call.id }
+                        if (existing >= 0) {
+                            val old = collectedTools[existing]
+                            collectedTools[existing] = old.copy(
+                                running = call.running, ok = call.ok,
+                                result = call.result,
+                                durationMs = call.durationMs)
+                        } else collectedTools += call
+                    })
                 val finalText = when {
                     answer.isNotBlank() -> answer.toString()
                     result.isFailure ->
                         "Gagal: ${result.exceptionOrNull()?.message}"
                     else -> "Jadwal selesai tanpa jawaban tertulis."
+                }
+                if (collectedTools.isNotEmpty()) {
+                    store.appendMessage(sessionId, ChatMessage("tool",
+                        Runtime.formatToolCalls(collectedTools)))
                 }
                 store.appendMessage(sessionId,
                     ChatMessage("agent", finalText))

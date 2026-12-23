@@ -510,6 +510,7 @@ object ChatRunState {
     var working by mutableStateOf(false)
     var streaming by mutableStateOf("")
     var notes by mutableStateOf<List<String>>(emptyList())
+    var toolCalls by mutableStateOf<List<Runtime.ToolCall>>(emptyList())
     var approval by mutableStateOf<Pair<String, Runtime.Approval>?>(null)
     // Id the user just answered: the engine poll must not resurrect
     // that dialog in the gap before the engine unregisters it.
@@ -518,6 +519,61 @@ object ChatRunState {
     var sessionId by mutableStateOf<String?>(null)
     var backgroundWorking by mutableStateOf(false)
     var backgroundSessionId by mutableStateOf<String?>(null)
+}
+
+/** Persisted tool-call record: which tools really ran in a turn. */
+@Composable
+fun ToolCallsCard(text: String) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .background(CardWhite).padding(horizontal = 14.dp, vertical = 10.dp)) {
+        Text("⚙ Tool calls", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            color = Accent)
+        Spacer(Modifier.height(4.dp))
+        SelectionContainer {
+            Text(text, fontSize = 12.sp, lineHeight = 17.sp,
+                fontFamily = FontFamily.Monospace, color = Ink)
+        }
+    }
+}
+
+/** One live tool call while the agent works: name, arguments, status. */
+@Composable
+fun LiveToolCallCard(call: Runtime.ToolCall) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .background(CardWhite).padding(horizontal = 14.dp, vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (call.running) {
+                CircularProgressIndicator(Modifier.size(14.dp), color = Accent,
+                    strokeWidth = 2.dp)
+            } else {
+                Text(if (call.ok) "✓" else "✗", fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (call.ok) Color(0xFF2E7D32)
+                        else Color(0xFFB3261E))
+            }
+            Spacer(Modifier.width(8.dp))
+            Text("⚙ ${call.name}", fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold)
+            if (!call.running && call.durationMs > 0) {
+                Spacer(Modifier.width(8.dp))
+                Text("${call.durationMs} ms", fontSize = 11.sp, color = Dim)
+            }
+        }
+        if (call.summary.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            SelectionContainer {
+                Text(call.summary, fontSize = 12.sp, lineHeight = 17.sp,
+                    fontFamily = FontFamily.Monospace, color = Ink)
+            }
+        }
+        if (call.result.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(call.result, fontSize = 12.sp, lineHeight = 17.sp,
+                color = Dim, maxLines = 6)
+        }
+    }
 }
 
 @Composable
@@ -532,12 +588,14 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     var working by ChatRunState::working
     var streaming by ChatRunState::streaming
     var notes by ChatRunState::notes
+    var toolCalls by ChatRunState::toolCalls
     var approval by ChatRunState::approval
     var requestId by ChatRunState::requestId
     val current = sessions.firstOrNull { it.id == currentId }
     val listState = rememberLazyListState()
-    LaunchedEffect(current?.messages?.size, streaming) {
-        val count = (current?.messages?.size ?: 0) + if (streaming.isNotEmpty()) 1 else 0
+    LaunchedEffect(current?.messages?.size, streaming, toolCalls.size) {
+        val count = (current?.messages?.size ?: 0) + toolCalls.size +
+            if (streaming.isNotEmpty()) 1 else 0
         if (count > 0) listState.animateScrollToItem(count - 1)
     }
     fun send() {
@@ -545,7 +603,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         val text = input.trim()
         if (text.isEmpty() || working || ChatRunState.backgroundWorking) return
         val background = store.backgroundMode
-        input = ""; notes = emptyList(); streaming = ""
+        input = ""; notes = emptyList(); toolCalls = emptyList(); streaming = ""
         // Persist by session id against a fresh read, so this run can
         // never overwrite sessions created while it is working.
         val history = store.appendMessage(session.id, ChatMessage("user", text))
@@ -563,6 +621,14 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         requestId = rid
         thread {
             val answer = StringBuilder()
+            val collectedTools = mutableListOf<Runtime.ToolCall>()
+            var toolsPersisted = false
+            fun persistTools() {
+                if (toolsPersisted || collectedTools.isEmpty()) return
+                toolsPersisted = true
+                val text = Runtime.formatToolCalls(collectedTools)
+                store.appendMessage(session.id, ChatMessage("tool", text))
+            }
             try {
                 AgentService.start(ctx)
                 val result = Runtime.chat(ctx, store, history, rid,
@@ -588,16 +654,30 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         AgentService.notifyAgent(ctx, title, text)
                         notes = (notes + "Notifikasi: $title — $text")
                             .takeLast(6)
+                    },
+                    onTool = { call ->
+                        val existing = collectedTools.indexOfFirst {
+                            it.id == call.id }
+                        if (existing >= 0) {
+                            val old = collectedTools[existing]
+                            collectedTools[existing] = old.copy(
+                                running = call.running, ok = call.ok,
+                                result = call.result,
+                                durationMs = call.durationMs)
+                        } else collectedTools += call
+                        toolCalls = collectedTools.toList()
                     })
                 val finalText = when {
                     answer.isNotBlank() -> answer.toString()
                     result.isFailure -> "Gagal: ${result.exceptionOrNull()?.message}"
                     else -> "Agent selesai tanpa jawaban tertulis."
                 }
+                persistTools()
                 store.appendMessage(session.id, ChatMessage("agent", finalText))
                 AgentService.notifyDone(ctx, finalText)
             } catch (e: Exception) {
                 runCatching {
+                    persistTools()
                     store.appendMessage(session.id,
                         ChatMessage("agent", "Gagal: ${e.message}"))
                 }
@@ -611,6 +691,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 ChatRunState.backgroundWorking = false
                 ChatRunState.backgroundSessionId = null
                 onSessionsChanged()
+                // Persisted tool cards now live in the session itself.
+                toolCalls = emptyList()
             }
         }
     }
@@ -702,7 +784,9 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             }
             itemsIndexed(current.messages,
                 key = { index, m -> "${current.id}-$index-${m.time}" }) { _, m ->
-                if (m.role == "user") {
+                if (m.role == "tool") {
+                    if (store.showToolCalls) ToolCallsCard(m.text)
+                } else if (m.role == "user") {
                     Row(Modifier.fillMaxWidth(), Arrangement.End) {
                         Box(Modifier.fillMaxWidth(0.82f)
                             .clip(RoundedCornerShape(24.dp)).background(Bubble)
@@ -722,6 +806,11 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     CircularProgressIndicator(Modifier.size(16.dp), color = Dim, strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
                     Text("Agent bekerja…", color = Dim)
+                }
+            }
+            if (ChatRunState.sessionId == current.id && store.showToolCalls) {
+                items(toolCalls, key = { it.id }) { call ->
+                    LiveToolCallCard(call)
                 }
             }
             items(if (ChatRunState.sessionId == current.id &&
@@ -834,7 +923,7 @@ fun SessionSettingsSheet(store: Store, session: ChatSession,
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Tool calls", fontSize = 16.sp)
-                        Text("Catatan tool yang dipakai agent di antara pesan.",
+                        Text("Kartu tool yang benar-benar dipakai agent, terlihat di chat dan tersimpan di sesi.",
                             color = Dim, fontSize = 13.sp)
                     }
                     Switch(checked = showTools, onCheckedChange = {
@@ -847,7 +936,7 @@ fun SessionSettingsSheet(store: Store, session: ChatSession,
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Lipat giliran selesai", fontSize = 16.sp)
-                        Text("Catatan tool disembunyikan sesudah agent menjawab.",
+                        Text("Catatan kecil disembunyikan sesudah agent menjawab; kartu tool tetap terlihat.",
                             color = Dim, fontSize = 13.sp)
                     }
                     Switch(checked = fold, onCheckedChange = {

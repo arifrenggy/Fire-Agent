@@ -328,6 +328,11 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Tool calls terlihat 0.4.0: setiap tool yang benar-benar
+          dipanggil agent tampil sebagai kartu di chat (nama,
+          argumen ringkas, status jalan/selesai/gagal, hasil singkat)
+          dan tersimpan di sesi, jadi klaim edit file bisa dicek dari
+          kartu write_file/terminal yang sungguhan.
         - Mekanisme Hermes 0.4.0: verifikasi bukan lagi cuma aturan
           prompt. Mesin mencatat setiap edit file/perintah dan
           menahan jawaban akhir sampai ada bukti segar (baca ulang

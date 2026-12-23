@@ -103,6 +103,11 @@ done.
   apps — every action except status asks your approval card first,
   and password fields are never read or typed into.
 
+- **Visible tool calls.** Every tool the agent really calls shows
+  as a card in chat (name, argument summary, running/done/failed
+  status, short result) and is persisted in the session, so a claim
+  like "file edited" can be checked against the actual
+  `write_file`/`terminal` cards.
 - **Hermes-pattern mechanisms.** Verification is enforced by the
   engine, not only requested in the prompt: edits are recorded in a
   ledger and a final answer is held back until fresh evidence

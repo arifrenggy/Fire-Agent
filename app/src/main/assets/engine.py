@@ -3134,7 +3134,7 @@ def run_plugin(stem, args, run, emit):
 
 
 
-def run_tool(name, args, run, emit):
+def _run_tool_inner(name, args, run, emit):
     run.used_tools = True
     run.events.append("%s %s" % (name, args.get("command")
                                  or args.get("path") or args.get("key") or ""))
@@ -3259,6 +3259,54 @@ def run_tool(name, args, run, emit):
             return f"Gagal menulis: {e}"
     return "Tool tidak dikenal: " + name
 
+
+
+def _tool_summary(name, args):
+    args = args or {}
+    if name == "terminal":
+        return "$ " + str(args.get("command", ""))[:300]
+    if name == "write_file":
+        return "%s (%d karakter)" % (
+            args.get("path", ""), len(str(args.get("content", ""))))
+    if name == "read_file":
+        return str(args.get("path", ""))
+    if name == "app_settings":
+        return "%s %s" % (args.get("action", ""), args.get("key", ""))
+    if name == "android_ui":
+        # Never show typed text or screen content in the card.
+        return str(args.get("action", ""))
+    if name.startswith("plugin_"):
+        return str(args.get("input", ""))[:200]
+    parts = []
+    for key in ("action", "name", "id", "query", "text", "title", "command",
+                "port"):
+        if args.get(key) not in (None, ""):
+            parts.append("%s=%s" % (key, str(args[key])[:160]))
+    return redact_log(" ".join(parts))[:300]
+
+
+def run_tool(name, args, run, emit):
+    """Visible tool calls: every call emits a structured start/result
+    pair the app renders as a card in chat and persists in the
+    session, so the user can see exactly which tools really ran —
+    the inside agent once claimed file edits that never happened,
+    with nothing visible to check against."""
+    call_id = uuid.uuid4().hex[:12]
+    summary = redact_log(_tool_summary(name, args))
+    emit({"type": "tool_call", "id": call_id, "name": name,
+          "summary": summary})
+    started = time.time()
+    result = _run_tool_inner(name, args, run, emit)
+    text = str(result or "")
+    failed = text.startswith((
+        "Gagal", "Pengguna menolak", "Waktu persetujuan habis",
+        "Tool tidak dikenal", "Perintah ini ada di daftar larangan",
+        "Jalur terlindungi"))
+    emit({"type": "tool_result", "id": call_id, "name": name,
+          "ok": not failed,
+          "durationMs": int((time.time() - started) * 1000),
+          "result": redact_log(text)[:600]})
+    return result
 
 def agent_loop(request, run, emit):
     """One chat/background run. Returns the final answer text."""

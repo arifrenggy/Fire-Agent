@@ -62,7 +62,11 @@ object Sessions {
             .append("\n\nDiekspor dari Fire Agent.\n")
         for (m in session.messages) {
             append("\n## ")
-                .append(if (m.role == "user") "Kamu" else "Fire Agent")
+                .append(when (m.role) {
+                    "user" -> "Kamu"
+                    "tool" -> "Tool calls"
+                    else -> "Fire Agent"
+                })
                 .append("\n\n").append(m.text.trim()).append("\n")
         }
     }

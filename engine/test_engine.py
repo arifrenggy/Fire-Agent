@@ -846,8 +846,12 @@ class EngineTest(unittest.TestCase):
             "notify", {"title": "Selesai", "text": "Tugas beres"},
             engine.Run(), sent.append)
         self.assertIn("dikirim", result)
-        self.assertEqual([e["type"] for e in sent], ["notify"])
-        self.assertEqual(sent[0]["text"], "Tugas beres")
+        # Visible tool calls wrap every tool in start/result events.
+        self.assertEqual([e["type"] for e in sent],
+                         ["tool_call", "notify", "tool_result"])
+        self.assertEqual(sent[0]["name"], "notify")
+        self.assertTrue(sent[2]["ok"])
+        self.assertEqual(sent[1]["text"], "Tugas beres")
 
 
     def test_plugin_catalog_install_remove_and_no_overwrite(self):
@@ -1223,6 +1227,27 @@ class EngineTest(unittest.TestCase):
             for name in ("process", "skill", "todo", "checkpoint",
                          "session_search"):
                 self.assertIn(name, names_off)
+
+    def test_visible_tool_call_events_hide_file_content(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            run = engine.Run()
+            run.workspace = folder + "/workspace"
+            events = []
+            target = folder + "/workspace/rahasia.txt"
+            engine.run_tool(
+                "write_file",
+                {"path": target, "content": "isi sangat rahasia"},
+                run, events.append)
+            kinds = [e["type"] for e in events]
+            self.assertIn("tool_call", kinds)
+            self.assertIn("tool_result", kinds)
+            call = next(e for e in events if e["type"] == "tool_call")
+            self.assertEqual(call["name"], "write_file")
+            self.assertIn("rahasia.txt", call["summary"])
+            self.assertNotIn("isi sangat rahasia", call["summary"])
+            result = next(e for e in events if e["type"] == "tool_result")
+            self.assertTrue(result["ok"])
 
 
 if __name__ == "__main__":
