@@ -24,4 +24,15 @@ class CoreTest {
     @Test fun installStepsCoverPopup() {
         assertEquals(4, InstallState.defaultSteps().size)
     }
+    @Test fun freeModelCandidatesPreferFreeSuffix() {
+        val models = listOf("oc/some-model", "groq/llama-3.3-70b", "oc/deepseek-v4-flash-free")
+        assertEquals(listOf("oc/deepseek-v4-flash-free", "oc/some-model"),
+            NineRouter.freeCandidates(models))
+        assertTrue(NineRouter.freeCandidates(listOf("groq/llama")).isEmpty())
+    }
+    @Test fun nineRouterErrorTextReadsNestedError() {
+        // org.json is stubbed in local unit tests, so only the plain-text
+        // fallback is asserted here; nested parsing is exercised on device.
+        assertEquals("plain failure", NineRouter.errorText("plain failure"))
+    }
 }

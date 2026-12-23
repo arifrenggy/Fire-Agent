@@ -78,3 +78,21 @@ didata di tahap layar yang memakainya.
 2 sampai 6. Layar sesuai tabel. Tiap layar: commit, push, CI hijau, uji di HP.
 
 Tahap 1 tidak dimulai sebelum tahap 0 lulus.
+
+## Keadaan tahap 0 (0.2.2)
+
+Alat ujinya sudah ada di aplikasi, Pengaturan > Mesin > Uji tahap 0:
+
+1. **Pasang Node 22 + 9Router 0.6.5**: Node ARM64 resmi diverifikasi
+   checksum, 9Router dipin dari npm. Unduhan berjalan di HP, jadi
+   memakai data seluler Arif.
+2. **Jalankan & periksa**: 9Router diikat ke 127.0.0.1:20128 saja,
+   password dashboard acak per install (tersimpan terenkripsi, bukan
+   bawaan), login lewat API lokal, kunci lokal dibuat otomatis, jumlah
+   provider dan model terbaca dari API.
+3. **Uji satu model gratis**: model `-free`/`oc/` dicoba satu per satu
+   lewat `/v1/chat/completions`; kegagalan tiap model ditampilkan apa
+   adanya di status dan log yang bisa disalin.
+
+Chat masih memakai Fire Engine sampai tahap 0 lulus di HP. Hasil uji
+Arif (status + log) adalah bukti penutup tahap 0.

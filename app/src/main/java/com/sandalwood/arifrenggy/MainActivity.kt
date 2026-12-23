@@ -568,9 +568,12 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     SettingsRow("↻", "Pasang / periksa ulang mesin",
                         "Popup install berjalan otomatis") { onReinstall() }
                 }
-                Text("Hanya satu proses mesin tetap yang berjalan: Fire Engine " +
-                    "dengan gateway provider di dalamnya. Tidak ada dashboard web.",
+                Text("Chat masih memakai Fire Engine. Rencana v3 menggantinya " +
+                    "dengan Hermes asli + 9Router asli, sesudah uji tahap 0 di " +
+                    "bawah ini lulus di HP ini: 9Router terpasang dan satu " +
+                    "model gratis menjawab.",
                     color = Dim, modifier = Modifier.padding(20.dp))
+                NineRouterStage0()
             }
             SettingsPage.Permissions -> {
                 SettingsCard {
@@ -611,6 +614,77 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
             SettingsPage.Home -> Unit
         }
     }
+}
+
+/** Plan v3 stage 0, run by Arif on the phone: install the real 9Router,
+ *  start it on localhost only, log in, make the local key, list models,
+ *  and prove one free model answers. Log is selectable for copying. */
+@Composable
+fun NineRouterStage0() {
+    val ctx = LocalContext.current
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf(
+        when {
+            NineRouter.up() -> "9Router jalan di 127.0.0.1:${NineRouter.PORT}"
+            NineRouter.installed(ctx) -> "9Router ${NineRouter.VERSION} terpasang, belum jalan"
+            else -> "9Router belum terpasang"
+        }) }
+    var log by remember { mutableStateOf("") }
+    fun run(label: String, block: ((String) -> Unit) -> String) {
+        if (busy) return
+        busy = true; status = "$label…"
+        thread {
+            val lines = mutableListOf<String>()
+            val result = runCatching { block { line ->
+                lines += line; log = lines.takeLast(30).joinToString("\n") } }
+            status = result.getOrElse { it.message ?: "$label gagal" }
+            busy = false
+        }
+    }
+    SettingsCard {
+        SettingsRow("⬢", "Uji tahap 0 · 9Router asli", status)
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("↓", "Pasang Node 22 + 9Router ${NineRouter.VERSION}",
+            "Unduhan sekitar 75 MB lebih, pakai data seluler") {
+            run("Memasang 9Router") { onLine ->
+                check(NineRouter.install(ctx, onLine)) { "9Router gagal dipasang. Lihat log di bawah." }
+                "9Router ${NineRouter.VERSION} terpasang"
+            }
+        }
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("▶", "Jalankan & periksa",
+            "Hanya 127.0.0.1, password acak, kunci lokal otomatis") {
+            run("Menjalankan 9Router") { onLine ->
+                check(NineRouter.start(ctx, onLine)) { "9Router belum jalan. Lihat log di bawah." }
+                val cookie = NineRouter.login(ctx).getOrThrow()
+                onLine("Login API berhasil")
+                val key = NineRouter.localKey(ctx, cookie).getOrThrow()
+                onLine("Kunci lokal siap")
+                val providers = NineRouter.providerCount(cookie).getOrDefault(-1)
+                val models = NineRouter.models(key).getOrThrow()
+                onLine("Model terbaca: ${models.size}")
+                "9Router jalan · provider tersambung: " +
+                    (if (providers >= 0) "$providers" else "tidak terbaca") +
+                    " · model: ${models.size}"
+            }
+        }
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("✓", "Uji satu model gratis",
+            "Syarat tahap 0 lulus sebelum mesin diganti") {
+            run("Menguji model gratis") { onLine ->
+                check(NineRouter.start(ctx, onLine)) { "9Router belum jalan. Lihat log di bawah." }
+                val cookie = NineRouter.login(ctx).getOrThrow()
+                val key = NineRouter.localKey(ctx, cookie).getOrThrow()
+                val models = NineRouter.models(key).getOrThrow()
+                "Tahap 0 lulus · " + NineRouter.testFreeModel(key, models, onLine).getOrThrow()
+            }
+        }
+    }
+    if (log.isNotBlank())
+        androidx.compose.foundation.text.selection.SelectionContainer {
+            Text(log, color = Dim, fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        }
 }
 
 @Composable
