@@ -710,5 +710,53 @@ class EngineTest(unittest.TestCase):
 
 
 
+    def test_approval_test_endpoint_waits_for_signed_decision(self):
+        # Deterministic approval proof without the model: the app's
+        # "Uji kartu persetujuan" button must create a pending
+        # approval the poll can see, and deciding it must clear it.
+        engine.TOKEN = "token-uji"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(path, token="token-uji"):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=5)
+                conn.request("POST", path, body="{}",
+                             headers={"Content-Type": "application/json",
+                                      "X-Sandalwood-Token": token})
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                conn.close()
+                return response.status, payload
+            status, _ = post("/approval-test", token="salah")
+            self.assertEqual(status, 401)
+            status, body = post("/approval-test")
+            self.assertEqual(status, 200)
+            self.assertTrue(body["ok"])
+            request_id = body["requestId"]
+            pending = []
+            for _ in range(50):
+                pending = [x for x in engine.pending_approvals()
+                           if x["requestId"] == request_id]
+                if pending:
+                    break
+                threading.Event().wait(0.1)
+            self.assertEqual(len(pending), 1)
+            self.assertIn("Uji kartu persetujuan", pending[0]["command"])
+            run = engine.RUNS[request_id]
+            self.assertTrue(run.decide(pending[0]["id"], True))
+            for _ in range(50):
+                if request_id not in engine.RUNS:
+                    break
+                threading.Event().wait(0.1)
+            self.assertNotIn(request_id, engine.RUNS)
+            self.assertEqual(
+                [x for x in engine.pending_approvals()
+                 if x["requestId"] == request_id], [])
+        finally:
+            server.shutdown(); server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1288,6 +1288,22 @@ fun AgentConfigSettings(store: Store) {
         }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
             Text("Salin perintah uji untuk agent")
         }
+        OutlinedButton(onClick = {
+            status = "Meminta mesin membuat persetujuan uji…"
+            scope.launch {
+                val result = kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.Dispatchers.IO) {
+                    Runtime.testApproval(ctx)
+                }
+                status = if (result.isSuccess)
+                    "Persetujuan uji dibuat. Dialog persetujuan harus " +
+                        "muncul di tengah layar; pilih Setujui atau Tolak."
+                else "Uji persetujuan gagal: " +
+                    "${result.exceptionOrNull()?.message}"
+            }
+        }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+            Text("Uji kartu persetujuan")
+        }
         Spacer(Modifier.height(6.dp))
     }
     if (status.isNotBlank())

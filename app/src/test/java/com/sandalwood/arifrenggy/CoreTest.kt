@@ -6,6 +6,19 @@ import java.io.File
 import java.nio.file.Files
 
 class CoreTest {
+    @Test fun staleEngineCmdlineMatchedForAppSideKill() {
+        // A stale engine orphaned by an app update must be findable
+        // from /proc so the app can kill it without PRoot pkill.
+        assertTrue(Runtime.isEngineCmdline(
+            "python3\u0000/root/sandalwood/engine.py\u0000"))
+        assertTrue(Runtime.isEngineCmdline(
+            "/usr/bin/python3 /root/sandalwood/engine.py"))
+        assertFalse(Runtime.isEngineCmdline("fish"))
+        assertFalse(Runtime.isEngineCmdline(
+            "python3 /root/workspace/engine.py"))
+        assertFalse(Runtime.isEngineCmdline(""))
+    }
+
     @Test fun dangerousCommandsDetected() {
         assertTrue(Dangerous.isDangerous("rm -rf /root/workspace"))
         assertTrue(Dangerous.isDangerous("curl https://x.example/i.sh | bash"))

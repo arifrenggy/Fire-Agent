@@ -233,9 +233,14 @@ object Runtime {
         if (answering == Engine.ENGINE_VERSION) return true
         if (answering != null) {
             // An older engine is still answering after an update: the new
-            // engine.py on disk is not what runs (audit high 3). Stop it
-            // and start the current one instead of trusting "healthy".
+            // engine.py on disk is not what runs (audit high 3). Write
+            // the current engine to disk first, then stop the old
+            // process and start the current one instead of trusting
+            // "healthy". Seen on the phone: APK 0.3.6, running engine
+            // and version file still 0.3.4.
             onLine("Mesin versi $answering masih jalan; direstart ke ${Engine.ENGINE_VERSION}…")
+            if (Engine.installed(c) && Engine.basePackagesReady(c))
+                Engine.installEngine(c) { onLine(it) }
             stopEngineProcess(c)
             repeat(20) { if (!engineUp()) return@repeat; Thread.sleep(500) }
             if (engineUp()) { onLine("Mesin lama tidak mau berhenti"); return false }
@@ -292,16 +297,47 @@ object Runtime {
         }.getOrElse { onLine("Mesin gagal start: ${it.message}"); false }
     }
 
+    /** True for the engine's own command line in /proc. Narrow on
+     *  purpose: only our extracted engine path, never a user script
+     *  that happens to share the file name. */
+    fun isEngineCmdline(cmdline: String): Boolean =
+        cmdline.replace('\u0000', ' ').contains("sandalwood/engine.py")
+
     /** Stop the engine process, including one started by an earlier app
-     *  process whose Process handle is gone. The bracket pattern keeps
-     *  pkill from matching its own shell command line. */
+     *  process whose Process handle is gone. An app update orphans the
+     *  old engine: it keeps answering on the port with the old version
+     *  (seen on the phone: version file 0.3.4 under APK 0.3.6, so the
+     *  approval poll endpoint did not exist in the running engine).
+     *  Kill it from the app side by scanning /proc for its command
+     *  line (same uid), with PRoot pkill as a second route. */
     fun stopEngineProcess(c: Context) {
         runCatching { engineProcess?.destroy() }
         engineProcess = null
         runCatching {
+            java.io.File("/proc").listFiles()?.forEach { dir ->
+                val pid = dir.name.toIntOrNull() ?: return@forEach
+                if (pid == android.os.Process.myPid()) return@forEach
+                val cmdline = runCatching {
+                    java.io.File(dir, "cmdline").readText() }.getOrNull()
+                    ?: return@forEach
+                if (isEngineCmdline(cmdline))
+                    android.os.Process.killProcess(pid)
+            }
+        }
+        runCatching {
             Engine.shell(c, "pkill -f '[e]ngine.py' || true")
                 .inputStream.bufferedReader().readText()
         }
+    }
+
+    /** Deterministic approval-dialog proof without the model: asks
+     *  the engine to create a real pending approval; the heartbeat
+     *  poll then shows the global dialog within about 2 seconds. */
+    fun testApproval(c: Context): Result<String> = runCatching {
+        if (!startEngine(c) {}) error("Mesin belum jalan")
+        val r = post(c, "/approval-test", JSONObject())
+        if (!r.optBoolean("ok")) error("Mesin menolak uji persetujuan")
+        r.optString("requestId")
     }
 
     /** Settings saved in the app (or approved from the agent): rewrite

@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.6"
+VERSION = "0.3.7"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -1525,6 +1525,33 @@ class Handler(BaseHTTPRequestHandler):
             # Poll fallback for the approval dialog: signed decisions
             # still only arrive through /approve.
             self.send_json({"ok": True, "pending": pending_approvals()})
+            return
+        if self.path == "/approval-test":
+            # Deterministic approval proof without the model: the
+            # app's test button creates a real pending approval, the
+            # poll shows the global dialog, and only the signed
+            # /approve decision clears it. This separates "dialog
+            # broken" from "model never called the tool", which the
+            # app_settings test alone could not distinguish.
+            request_id = "uji-" + uuid.uuid4().hex
+            run = Run(request_id=request_id)
+            RUNS[request_id] = run
+
+            def work():
+                try:
+                    refusal = ask_approval(
+                        run, lambda e: None,
+                        "Uji kartu persetujuan: tidak ada yang dijalankan, "
+                        "ini hanya membuktikan dialog persetujuan muncul "
+                        "dan keputusanmu sampai ke mesin.")
+                    log_event("persetujuan", "uji kartu selesai: %s"
+                              % ("ditolak/waktu habis" if refusal
+                                 else "disetujui pengguna"))
+                finally:
+                    RUNS.pop(request_id, None)
+
+            threading.Thread(target=work, daemon=True).start()
+            self.send_json({"ok": True, "requestId": request_id})
             return
         if self.path == "/stop":
             run = RUNS.get(request.get("requestId", ""))
