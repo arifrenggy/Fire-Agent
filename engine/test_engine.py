@@ -259,6 +259,29 @@ class EngineTest(unittest.TestCase):
             finally:
                 engine.LOG_PATH = original
 
+    def test_approval_log_separate_and_redacted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original_log = engine.LOG_PATH
+            original_approval = engine.APPROVAL_LOG_PATH
+            engine.LOG_PATH = str(pathlib.Path(folder) / "agent.log")
+            engine.APPROVAL_LOG_PATH = str(
+                pathlib.Path(folder) / "approvals.log")
+            try:
+                engine.log_approval("diminta: rm x api_key=rahasia789")
+                engine.log_approval("disetujui pengguna")
+                text = pathlib.Path(engine.APPROVAL_LOG_PATH).read_text()
+                self.assertIn("diminta", text)
+                self.assertIn("disetujui pengguna", text)
+                self.assertNotIn("rahasia789", text)
+                self.assertIn("[disembunyikan]", text)
+            finally:
+                engine.LOG_PATH = original_log
+                engine.APPROVAL_LOG_PATH = original_approval
+        self.assertEqual(engine.path_policy(
+            "/root/.fire-agent/approvals.log", False), "allow")
+        self.assertEqual(engine.path_policy(
+            "/root/.fire-agent/approvals.log", True), "deny")
+
     def test_agent_log_readable_but_not_writable_by_file_tools(self):
         self.assertEqual(
             engine.path_policy("/root/.fire-agent/agent.log", False), "allow")

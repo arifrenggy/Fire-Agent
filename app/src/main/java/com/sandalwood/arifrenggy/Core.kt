@@ -27,6 +27,38 @@ data class ChatSession(val id: String, var title: String, val messages: MutableL
 /** Sessions newest first; empty drafts other than the open one are dropped
  *  so tapping "new chat" repeatedly cannot bury real chats under blanks. */
 object Sessions {
+    /** Drawer search matches the title and message contents. */
+    fun matches(session: ChatSession, query: String): Boolean {
+        val q = query.trim()
+        return q.isBlank() || session.title.contains(q, true) ||
+            session.messages.any { it.text.contains(q, true) }
+    }
+
+    /** One-line context around the first message hit, for the drawer. */
+    fun snippet(session: ChatSession, query: String): String {
+        val q = query.trim()
+        if (q.isBlank()) return ""
+        val hit = session.messages.firstOrNull {
+            it.text.contains(q, true) } ?: return ""
+        val flat = hit.text.replace(Regex("\\s+"), " ").trim()
+        val at = flat.indexOf(q, ignoreCase = true).coerceAtLeast(0)
+        val start = (at - 28).coerceAtLeast(0)
+        val end = (at + q.length + 42).coerceAtMost(flat.length)
+        return (if (start > 0) "…" else "") + flat.substring(start, end) +
+            (if (end < flat.length) "…" else "")
+    }
+
+    /** Whole conversation as Markdown for the Android share sheet. */
+    fun exportMarkdown(session: ChatSession): String = buildString {
+        append("# ").append(session.title.ifBlank { "Obrolan Fire Agent" })
+            .append("\n\nDiekspor dari Fire Agent.\n")
+        for (m in session.messages) {
+            append("\n## ")
+                .append(if (m.role == "user") "Kamu" else "Fire Agent")
+                .append("\n\n").append(m.text.trim()).append("\n")
+        }
+    }
+
     fun sorted(sessions: List<ChatSession>): MutableList<ChatSession> =
         sessions.sortedByDescending { it.updatedAt }.toMutableList()
 

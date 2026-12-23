@@ -400,10 +400,14 @@ fun WorkspaceExplorer() {
  * refreshes while open and shows the last 500 lines, copyable as-is.
  */
 @Composable
-fun AgentLogScreen() {
+fun AgentLogScreen(fileName: String = "agent.log",
+                   title: String = "Log agent",
+                   description: String =
+                       "Agent bisa membaca file ini untuk debug sendiri. " +
+                       "API key dan token disembunyikan sebelum ditulis.") {
     val ctx = LocalContext.current
-    val logFile = remember {
-        File(Engine.rootfs(ctx), "root/.fire-agent/agent.log")
+    val logFile = remember(fileName) {
+        File(Engine.rootfs(ctx), "root/.fire-agent/$fileName")
     }
     var lines by remember { mutableStateOf<List<String>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
@@ -426,18 +430,14 @@ fun AgentLogScreen() {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Log agent", fontSize = 18.sp,
+                Text(title, fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold)
-                Text("/root/.fire-agent/agent.log",
+                Text("/root/.fire-agent/$fileName",
                     color = Dim, fontSize = 12.sp)
             }
             TextButton(onClick = { refreshTick++ }) { Text("Muat ulang") }
         }
-        Text(
-            "Agent bisa membaca file ini untuk debug sendiri. " +
-                "API key dan token disembunyikan sebelum ditulis.",
-            color = Dim, fontSize = 13.sp, lineHeight = 19.sp,
-        )
+        Text(description, color = Dim, fontSize = 13.sp, lineHeight = 19.sp)
         Spacer(Modifier.height(12.dp))
         if (loading) {
             Row(verticalAlignment = Alignment.CenterVertically) {

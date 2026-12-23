@@ -67,6 +67,15 @@ done.
   Pengaturan > Log agent shows `/root/.fire-agent/agent.log`, the same
   fixed log the agent can read to debug itself. Provider keys and tokens
   are redacted before anything is written to it, and it rotates by size.
+  Pengaturan > Log persetujuan shows the separate approval log
+  (`approvals.log`): requested, approved, rejected, or timed out.
+- **Search, export, plugin reload, cache control.** Drawer search
+  matches chat titles and message contents with a snippet; the open
+  chat exports as Markdown through the Android share sheet. Plugins
+  reload from Pengaturan > Agent & konfigurasi without restarting the
+  app, and the same page shows the answer-cache size and clears it.
+  The background notification uses the flame mark and shows whether
+  the engine is ready or actively working.
 
 ## Install
 

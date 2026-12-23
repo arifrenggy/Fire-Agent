@@ -518,15 +518,24 @@ class AgentService : Service() {
     private fun foregroundNotification(open: PendingIntent,
                                        stop: PendingIntent): Notification =
         NotificationCompat.Builder(this, "agent")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Fire Agent")
             .setContentText(when {
-                HeartbeatState.healthy -> "Mesin agent jalan di latar belakang"
+                HeartbeatState.healthy && HeartbeatState.activeRuns > 0 ->
+                    "Agent bekerja · ${HeartbeatState.activeRuns} tugas aktif"
+                HeartbeatState.healthy ->
+                    "Mesin jalan · siap · versi ${HeartbeatState.version}"
                 HeartbeatState.status == "belum terpasang" ->
                     "Menyiapkan mesin agent"
                 else -> "Mesin agent: ${HeartbeatState.status}"
             })
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                "Status mesin: ${HeartbeatState.status}. " +
+                    "Heartbeat diperiksa tiap 10 detik dan mesin " +
+                    "direstart otomatis bila crash. Ketuk untuk membuka " +
+                    "Fire Agent, atau Berhenti untuk menghentikan monitor."))
             .setContentIntent(open).setOngoing(true)
+            .setOnlyAlertOnce(true)
             .addAction(android.R.drawable.ic_media_pause, "Berhenti", stop).build()
 
     /**
@@ -568,8 +577,10 @@ class AgentService : Service() {
                             else failures + 1
                     }
                 }
-                if (HeartbeatState.status != lastStatus) {
-                    lastStatus = HeartbeatState.status
+                val statusKey = HeartbeatState.status + "/" +
+                    HeartbeatState.activeRuns
+                if (statusKey != lastStatus) {
+                    lastStatus = statusKey
                     runCatching {
                         getSystemService(NotificationManager::class.java)
                             .notify(1, foregroundNotification(open, stop))
@@ -601,8 +612,10 @@ class AgentService : Service() {
             val open = PendingIntent.getActivity(c, 1,
                 Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
             val b = NotificationCompat.Builder(c, "done")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
                 .setContentTitle(title).setContentText(text.take(160))
+                .setStyle(NotificationCompat.BigTextStyle()
+                    .bigText(text.take(1000)))
                 .setContentIntent(open).setAutoCancel(percent < 0)
             if (percent >= 0) b.setProgress(100, percent, false).setOngoing(true)
             nm.notify(id, b.build())

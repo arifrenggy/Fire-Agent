@@ -52,6 +52,7 @@ import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 import java.io.File
+import org.json.JSONObject
 import kotlin.concurrent.thread
 import kotlinx.coroutines.launch
 
@@ -90,6 +91,7 @@ enum class SettingsPage(val label: String) {
     Home("Pengaturan"), ProviderModel("Provider & Model"),
     AgentConfig("Agent & konfigurasi"),
     Files("File workspace"), AgentLog("Log agent"),
+    ApprovalLog("Log persetujuan"),
     Engine("Mesin"), Permissions("Izin"), About("Tentang")
 }
 
@@ -229,19 +231,36 @@ fun App() {
                     Spacer(Modifier.height(20.dp))
                     Text("OBROLAN TERSIMPAN", color = Dim, fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))
-                    val shown = sessions.filter {
-                        search.isBlank() || it.title.contains(search, true) }
+                    val shown = sessions.filter { Sessions.matches(it, search) }
                     if (shown.isEmpty())
-                        Text("Belum ada obrolan tersimpan.", color = Dim)
+                        Text(if (search.isBlank()) "Belum ada obrolan tersimpan."
+                            else "Tidak ada obrolan yang cocok dengan pencarian.",
+                            color = Dim)
                     LazyColumn(Modifier.weight(1f)) {
                         items(shown, key = { it.id }) { s ->
                             DrawerRow("●", s.title, s.id == currentId,
-                                subtitle = if (s.messages.isEmpty()) "Belum ada pesan"
-                                    else "${s.messages.size} pesan tersimpan") {
+                                subtitle = Sessions.snippet(s, search).ifBlank {
+                                    if (s.messages.isEmpty()) "Belum ada pesan"
+                                    else "${s.messages.size} pesan tersimpan" }) {
                                 currentId = s.id; page = Page.Chat
                                 scope.launch { drawer.close() }
                             }
                         }
+                    }
+                    val currentSession = sessions.firstOrNull { it.id == currentId }
+                    TextButton(onClick = {
+                        currentSession?.let { session ->
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/markdown"
+                                putExtra(Intent.EXTRA_SUBJECT, session.title)
+                                putExtra(Intent.EXTRA_TEXT,
+                                    Sessions.exportMarkdown(session))
+                            }
+                            ctx.startActivity(Intent.createChooser(
+                                send, "Ekspor obrolan"))
+                        }
+                    }, enabled = currentSession?.messages?.isNotEmpty() == true) {
+                        Text("Ekspor obrolan ini (Markdown)")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircleButton("⚙", "Pengaturan") {
@@ -250,7 +269,7 @@ fun App() {
                         }
                         Spacer(Modifier.width(10.dp))
                         OutlinedTextField(search, { search = it },
-                            placeholder = { Text("Cari") }, singleLine = true,
+                            placeholder = { Text("Cari judul atau isi pesan") }, singleLine = true,
                             shape = RoundedCornerShape(28.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = Line, unfocusedBorderColor = Line,
@@ -738,6 +757,10 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                 SettingsRow("≣", "Log agent",
                     "Catatan mesin di /root/.fire-agent/agent.log") {
                     onNavigate(SettingsPage.AgentLog) }
+                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("✓", "Log persetujuan",
+                    "Diminta, disetujui, ditolak, waktu habis") {
+                    onNavigate(SettingsPage.ApprovalLog) }
             }
             SettingsCard {
                 SettingsRow("▣", "Mesin", "Ubuntu, status, pasang ulang") {
@@ -763,11 +786,18 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
     }
     if (page == SettingsPage.Files) { WorkspaceExplorer(); return }
     if (page == SettingsPage.AgentLog) { AgentLogScreen(); return }
+    if (page == SettingsPage.ApprovalLog) {
+        AgentLogScreen("approvals.log", "Log persetujuan",
+            "Setiap kartu persetujuan dicatat di sini: diminta, " +
+                "disetujui, ditolak, atau waktu habis. Secret disembunyikan.")
+        return
+    }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         when (page) {
             SettingsPage.ProviderModel -> ProviderModelSettings(store)
             SettingsPage.AgentConfig -> AgentConfigSettings(store)
-            SettingsPage.Files, SettingsPage.AgentLog -> Unit
+            SettingsPage.Files, SettingsPage.AgentLog,
+            SettingsPage.ApprovalLog -> Unit
             SettingsPage.Engine -> {
                 SettingsCard {
                     SettingsRow(if (HeartbeatState.healthy) "●" else "○", "Status mesin",
@@ -864,15 +894,29 @@ fun AgentConfigSettings(store: Store) {
     var pluginHashes by remember { mutableStateOf(store.pluginAllowHashes) }
     var status by remember { mutableStateOf("") }
     var plugins by remember { mutableStateOf<List<String>>(emptyList()) }
+    var cacheInfo by remember { mutableStateOf("Cache: memeriksa…") }
     val scope = rememberCoroutineScope()
+    fun readCacheInfo(): String {
+        val file = File(Engine.rootfs(ctx), "root/.fire-agent/cache.json")
+        if (!file.exists()) return "Cache: belum ada file cache.json"
+        val count = runCatching {
+            JSONObject(file.readText()).length() }.getOrDefault(0)
+        return "Cache: $count jawaban tersimpan · " +
+            "${file.length() / 1024} KB di cache.json"
+    }
+    fun readPlugins(): List<String> {
+        val dir = File(Engine.rootfs(ctx), "root/.fire-agent/plugins")
+        return (dir.listFiles()?.filter {
+            it.isFile && (it.name.endsWith(".py") || it.name.endsWith(".sh"))
+        }?.map { it.name }?.sorted()) ?: emptyList()
+    }
     LaunchedEffect(Unit) {
-        plugins = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val loaded = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO) {
             Engine.syncAgentFiles(ctx)
-            val dir = File(Engine.rootfs(ctx), "root/.fire-agent/plugins")
-            (dir.listFiles()?.filter {
-                it.isFile && (it.name.endsWith(".py") || it.name.endsWith(".sh"))
-            }?.map { it.name }?.sorted()) ?: emptyList()
+            readPlugins() to readCacheInfo()
         }
+        plugins = loaded.first; cacheInfo = loaded.second
     }
     fun field(label: String, value: String, onChange: (String) -> Unit,
               singleLine: Boolean = true, hint: String = ""): @Composable () -> Unit = {
@@ -995,6 +1039,56 @@ fun AgentConfigSettings(store: Store) {
                 thread { Runtime.reloadConfig(ctx) }
             }) { Text(if (background) "Matikan mode latar" else "Tes mode latar") }
         }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                status = "Memuat ulang plugin…"
+                scope.launch {
+                    val result = kotlinx.coroutines.withContext(
+                        kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            Engine.syncAgentFiles(ctx)
+                            val failures = Runtime.reloadConfig(ctx)
+                            readPlugins() to failures
+                        }
+                    }
+                    result.onSuccess { (names, failures) ->
+                        plugins = names
+                        status = if (failures.isEmpty())
+                            "Plugin dimuat ulang tanpa restart: " +
+                                if (names.isEmpty()) "belum ada plugin."
+                                else names.joinToString(", ") + "."
+                        else "Plugin terbaca (${names.joinToString(", ")}), " +
+                            "tetapi reload mesin gagal: " +
+                            failures.joinToString("; ")
+                    }.onFailure {
+                        status = "Muat ulang plugin gagal: ${it.message}"
+                    }
+                }
+            }) { Text("Muat ulang plugin") }
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val result = kotlinx.coroutines.withContext(
+                        kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            val file = File(Engine.rootfs(ctx),
+                                "root/.fire-agent/cache.json")
+                            file.parentFile?.mkdirs()
+                            file.writeText("{}\n")
+                            readCacheInfo()
+                        }
+                    }
+                    result.onSuccess {
+                        cacheInfo = it
+                        status = "Cache jawaban dibersihkan."
+                    }.onFailure {
+                        status = "Cache gagal dibersihkan: ${it.message}"
+                    }
+                }
+            }) { Text("Bersihkan cache") }
+        }
+        Text(cacheInfo, color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
         OutlinedButton(onClick = {
             val perintah = "Uji tiga fitur ini satu per satu dan " +
                 "laporkan buktinya: (1) jalankan tool plugin_halo " +

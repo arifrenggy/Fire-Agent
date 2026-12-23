@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -49,6 +49,7 @@ PLUGINS_DIR = os.environ.get("FIRE_AGENT_PLUGINS_DIR", FIRE_HOME + "/plugins")
 CACHE_PATH = os.environ.get("FIRE_AGENT_CACHE", FIRE_HOME + "/cache.json")
 RELEASE_NOTES_PATH = FIRE_HOME + "/release_notes.md"
 HEARTBEAT_PATH = FIRE_HOME + "/heartbeat.json"
+APPROVAL_LOG_PATH = FIRE_HOME + "/approvals.log"
 VERSION_FILE = os.environ.get("FIRE_AGENT_VERSION_FILE", "/etc/fire_agent_version")
 STARTED_AT = time.time()
 # Fixed, agent-readable debug log. It lives outside the workspace so the
@@ -71,22 +72,35 @@ def redact_log(text):
     return value
 
 
+def _append_log(path, event, detail=""):
+    line = "%s %-18s %s" % (
+        time.strftime("%Y-%m-%d %H:%M:%S"), str(event)[:18],
+        redact_log(detail).replace("\n", " ")[:1000])
+    with _LOG_LOCK:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > 512 * 1024:
+            with open(path, "rb") as f:
+                f.seek(-256 * 1024, os.SEEK_END)
+                tail = f.read().split(b"\n", 1)[-1]
+            with open(path, "wb") as f:
+                f.write(tail)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line.rstrip() + "\n")
+
+
 def log_event(event, detail=""):
     """Append one bounded, redacted line to the agent-readable log."""
     try:
-        line = "%s %-18s %s" % (
-            time.strftime("%Y-%m-%d %H:%M:%S"), str(event)[:18],
-            redact_log(detail).replace("\n", " ")[:1000])
-        with _LOG_LOCK:
-            os.makedirs(os.path.dirname(LOG_PATH) or ".", exist_ok=True)
-            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 512 * 1024:
-                with open(LOG_PATH, "rb") as f:
-                    f.seek(-256 * 1024, os.SEEK_END)
-                    tail = f.read().split(b"\n", 1)[-1]
-                with open(LOG_PATH, "wb") as f:
-                    f.write(tail)
-            with open(LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(line.rstrip() + "\n")
+        _append_log(LOG_PATH, event, detail)
+    except Exception:
+        pass
+
+
+def log_approval(detail):
+    """Approval decisions get their own auditable, redacted log."""
+    log_event("persetujuan", detail)
+    try:
+        _append_log(APPROVAL_LOG_PATH, "persetujuan", detail)
     except Exception:
         pass
 
@@ -423,7 +437,7 @@ def _under(path, root):
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
-AGENT_READABLE = (LOG_PATH, CONFIG_PATH, FIRE_HOME + "/config.json",
+AGENT_READABLE = (LOG_PATH, APPROVAL_LOG_PATH, CONFIG_PATH, FIRE_HOME + "/config.json",
                   RELEASE_NOTES_PATH, VERSION_FILE, HEARTBEAT_PATH,
                   CACHE_PATH)
 
@@ -1052,21 +1066,21 @@ def ask_approval(run, emit, description):
     """Approval card round-trip. Returns None when approved, else the
     tool result text explaining the refusal to the model."""
     approval_id = uuid.uuid4().hex
-    log_event("persetujuan", "diminta: " + description)
+    log_approval("diminta: " + description)
     run.begin_approval(approval_id)
     emit({"type": "approval", "id": approval_id, "command": description})
     approved, timed_out = run.wait_approval(approval_id)
     if approved and not run.stopped.is_set():
-        log_event("persetujuan", "disetujui pengguna")
+        log_approval("disetujui pengguna")
         emit({"type": "note", "text": "Disetujui pengguna."})
         return None
     if timed_out and not run.stopped.is_set():
-        log_event("persetujuan", "waktu habis; tidak dijalankan")
+        log_approval("waktu habis; tidak dijalankan")
         emit({"type": "note",
               "text": "Waktu persetujuan habis; tidak dijalankan."})
         return ("Waktu persetujuan habis; tidak dijalankan. "
                 "Tanyakan pengguna lagi bila ini masih perlu.")
-    log_event("persetujuan", "ditolak atau dihentikan")
+    log_approval("ditolak atau dihentikan")
     return "Pengguna menolak. Jangan jalankan; jelaskan pilihan lain."
 
 

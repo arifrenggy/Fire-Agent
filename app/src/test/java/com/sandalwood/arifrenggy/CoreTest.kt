@@ -188,6 +188,22 @@ class CoreTest {
         }
     }
 
+    @Test fun searchMatchesContentAndExportMarkdown() {
+        val session = ChatSession("1", "Rencana", mutableListOf(
+            ChatMessage("user", "Tolong cek plugin halo", 1000),
+            ChatMessage("agent", "Plugin **halo** jalan.", 2000)))
+        assertTrue(Sessions.matches(session, "rencana"))
+        assertTrue(Sessions.matches(session, "PLUGIN HALO"))
+        assertFalse(Sessions.matches(session, "tidak ada"))
+        assertTrue(Sessions.snippet(session, "plugin halo")
+            .contains("plugin halo", true))
+        val exported = Sessions.exportMarkdown(session)
+        assertTrue(exported.startsWith("# Rencana"))
+        assertTrue(exported.contains("## Kamu"))
+        assertTrue(exported.contains("## Fire Agent"))
+        assertTrue(exported.contains("Plugin **halo** jalan."))
+    }
+
     @Test fun logTailAndSizeFormatting() {
         val file = Files.createTempFile("fire-agent", ".log").toFile()
         try {
