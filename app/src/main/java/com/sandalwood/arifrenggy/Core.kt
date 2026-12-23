@@ -344,8 +344,10 @@ object Markdown {
                 blocks += MarkdownBlock.Code(language, body.joinToString("\n"))
                 continue
             }
-            heading.matchEntire(trimmed)?.let {
-                blocks += MarkdownBlock.Heading(it.groupValues[1].length, it.groupValues[2])
+            val headingMatch = heading.matchEntire(trimmed)
+            if (headingMatch != null) {
+                blocks += MarkdownBlock.Heading(
+                    headingMatch.groupValues[1].length, headingMatch.groupValues[2])
                 i++; continue
             }
             if (rule.matches(trimmed)) {
@@ -364,12 +366,16 @@ object Markdown {
                 blocks += MarkdownBlock.Table(headers, rows)
                 continue
             }
-            bullet.matchEntire(line)?.let {
-                blocks += MarkdownBlock.ListItem(it.groupValues[1]); i++; continue
+            val bulletMatch = bullet.matchEntire(line)
+            if (bulletMatch != null) {
+                blocks += MarkdownBlock.ListItem(bulletMatch.groupValues[1])
+                i++; continue
             }
-            numbered.matchEntire(line)?.let {
+            val numberedMatch = numbered.matchEntire(line)
+            if (numberedMatch != null) {
                 blocks += MarkdownBlock.ListItem(
-                    it.groupValues[2], it.groupValues[1].toIntOrNull())
+                    numberedMatch.groupValues[2],
+                    numberedMatch.groupValues[1].toIntOrNull())
                 i++; continue
             }
             if (quote.matches(line)) {
