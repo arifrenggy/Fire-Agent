@@ -1608,6 +1608,20 @@ fun AgentConfigSettings(store: Store) {
         }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
             Text("Uji kartu persetujuan")
         }
+        OutlinedButton(onClick = {
+            status = "Menguji tool file & terminal di mesin…"
+            scope.launch {
+                val result = kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.Dispatchers.IO) {
+                    Runtime.testTools(ctx)
+                }
+                status = result.getOrElse {
+                    "Uji tool gagal: ${it.message}"
+                }
+            }
+        }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+            Text("Uji tool file & terminal")
+        }
         Spacer(Modifier.height(6.dp))
     }
     if (status.isNotBlank())

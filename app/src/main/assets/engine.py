@@ -25,7 +25,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -447,9 +447,13 @@ PROTECTED_PREFIXES = (
 PROTECTED_FILES = ("/root/.bashrc", "/root/.bash_profile", "/root/.profile")
 
 
-def _resolved(path):
-    if not path or not os.path.isabs(path):
-        path = os.path.join(WORKSPACE, path or "")
+def _resolved(path, workspace=None):
+    # Relative paths belong to the run's workspace (the working
+    # directory setting), not always the global default: a model
+    # writing "catatan.txt" while the workspace is elsewhere must
+    # find the file where list_files and terminal see it.
+    if not path or not os.path.isabs(str(path)):
+        path = os.path.join(workspace or WORKSPACE, str(path or ""))
     return os.path.realpath(path)
 
 
@@ -465,7 +469,7 @@ AGENT_READABLE = (LOG_PATH, APPROVAL_LOG_PATH, CONFIG_PATH, FIRE_HOME + "/config
 
 def path_policy(path, write, workspace=None):
     """Returns 'allow', 'approval', or 'deny' for a file tool path."""
-    resolved = _resolved(path)
+    resolved = _resolved(path, workspace)
     if not write and (resolved in [_resolved(p) for p in AGENT_READABLE]
                       or _under(resolved, _resolved(SESSION_DIR))
                       or _under(resolved, _resolved(PLUGINS_DIR))
@@ -2481,20 +2485,81 @@ def frozen_system_context(session_id, system):
 TOOLS = [
     {"type": "function", "function": {
         "name": "terminal",
-        "description": "Run a shell command in Ubuntu. Working directory /root/workspace. Phone storage is /root/phone when permission is granted.",
+        "description": ("REQUIRED for running anything: execute a shell "
+                        "command in Ubuntu and return its real output "
+                        "and exit status. Describing a command in chat "
+                        "does NOT run it. Working directory is the "
+                        "workspace (/root/workspace by default); phone "
+                        "storage is /root/phone when permission is "
+                        "granted. Dangerous commands automatically show "
+                        "the user an approval card, so call this instead "
+                        "of asking permission in text."),
         "parameters": {"type": "object", "properties": {
-            "command": {"type": "string"}}, "required": ["command"]}}},
+            "command": {"type": "string",
+                        "description": "Exact shell command to run"}},
+            "required": ["command"]}}},
     {"type": "function", "function": {
         "name": "read_file",
-        "description": "Read a text file by absolute path.",
+        "description": ("REQUIRED to see a file: read a text file and "
+                        "return its real content. Never claim a file "
+                        "exists or guess its content without calling "
+                        "this. Path may be absolute or relative to the "
+                        "workspace."),
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string"}}, "required": ["path"]}}},
     {"type": "function", "function": {
         "name": "write_file",
-        "description": "Write a text file by absolute path, creating folders.",
+        "description": ("REQUIRED to create or replace a file: write "
+                        "content to path, creating folders. Typing code "
+                        "or file content in your chat reply does NOT "
+                        "create any file; only this tool does. Path may "
+                        "be absolute or relative to the workspace."),
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "edit_file",
+        "description": ("Edit an existing file by replacing exact "
+                        "old_text with new_text. Prefer this over "
+                        "rewriting a whole file. old_text must match "
+                        "the file exactly; read the file first. Fails "
+                        "without changing anything when old_text is "
+                        "missing or matches more than once (unless "
+                        "replace_all is true)."),
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "old_text": {"type": "string"},
+            "new_text": {"type": "string"},
+            "replace_all": {"type": "boolean"}},
+            "required": ["path", "old_text", "new_text"]}}},
+    {"type": "function", "function": {
+        "name": "list_files",
+        "description": ("List files and folders at a path (default the "
+                        "workspace) with sizes. Use this to check what "
+                        "really exists instead of guessing or claiming "
+                        "a project/folder was created."),
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "recursive": {"type": "boolean"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "search_files",
+        "description": ("Search file contents under a folder for a "
+                        "text query and return matching file:line "
+                        "results. Use it to find code/text instead of "
+                        "guessing where something is."),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"},
+            "path": {"type": "string"}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "delete_file",
+        "description": ("Delete one file. Always shows the user an "
+                        "approval card first, so call this instead of "
+                        "asking permission in text or using rm for a "
+                        "single file. A checkpoint snapshot is kept."),
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}}, "required": ["path"]}}},
     {"type": "function", "function": {
         "name": "app_settings",
         "description": ("Read all Fire Agent app settings (provider, model, "
@@ -2518,7 +2583,10 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["get", "set", "list_keys"]},
             "key": {"type": "string"},
-            "value": {"description": "New value for action=set"}},
+            "value": {"anyOf": [{"type": "string"}, {"type": "number"},
+                                 {"type": "boolean"},
+                                 {"type": "array", "items": {"type": "string"}}],
+                      "description": "New value for action=set"}},
             "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "memory",
@@ -2796,7 +2864,45 @@ def pending_approvals():
                       key=lambda p: p["since"])
 
 
-def stream_completion(route, messages, emit, tools=None):
+def _merge_tool_call(tool_calls, tc, index_hint=0):
+    """Merge one streamed tool-call fragment into the slot table.
+
+    Providers disagree on shape: delta.tool_calls fragments, a whole
+    message.tool_calls in the final chunk, legacy function_call, and
+    arguments as a dict instead of a JSON string all occur in the
+    wild. Dropping any of them looks exactly like "the agent never
+    runs commands" on the phone, so every shape lands here."""
+    if not isinstance(tc, dict):
+        return
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+    index = tc.get("index", index_hint)
+    if not isinstance(index, int):
+        index = index_hint
+    slot = tool_calls.setdefault(index, {"id": "", "name": "",
+                                         "arguments": ""})
+    if tc.get("id"):
+        slot["id"] = str(tc["id"])
+    name = fn.get("name") or ""
+    if name:
+        # A whole-message call repeats the full name; fragments append.
+        if slot["name"] and name.startswith(slot["name"]):
+            slot["name"] = name
+        elif name not in slot["name"]:
+            slot["name"] += name
+    arguments = fn.get("arguments")
+    if arguments is None:
+        arguments = fn.get("parameters")
+    if isinstance(arguments, (dict, list)):
+        slot["arguments"] = json.dumps(arguments, ensure_ascii=False)
+    elif arguments:
+        text = str(arguments)
+        if slot["arguments"] and text.startswith(slot["arguments"]):
+            slot["arguments"] = text
+        else:
+            slot["arguments"] += text
+
+
+def stream_completion(route, messages, emit, tools=None, tool_choice=None):
     """One provider call, streaming. Returns (text, tool_calls)."""
     provider, model, key = route["provider"], route["model"], route.get("key", "")
     info = PROVIDERS.get(provider)
@@ -2806,12 +2912,21 @@ def stream_completion(route, messages, emit, tools=None):
             "gateway belum bisa memakai tokennya. Pilih Groq, OpenRouter, atau OpenCode.")
     payload = {"model": model, "messages": messages,
                "tools": tools if tools is not None else TOOLS, "stream": True}
+    if tool_choice:
+        payload["tool_choice"] = tool_choice
     text_parts = []
     tool_calls = {}
+    finish_reason = ""
+    plain_body = []
     with http_json(info["base"] + "/chat/completions", key, payload) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
             if not line.startswith("data:"):
+                # Some providers answer plain JSON despite stream=true;
+                # keep it instead of discarding the whole answer.
+                plain_body.append(line)
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
@@ -2823,27 +2938,58 @@ def stream_completion(route, messages, emit, tools=None):
             choices = chunk.get("choices") or []
             if not choices:
                 continue
-            delta = choices[0].get("delta") or {}
-            content = delta.get("content")
-            if content:
-                text_parts.append(content)
-                emit({"type": "delta", "text": content})
-            for tc in delta.get("tool_calls") or []:
-                slot = tool_calls.setdefault(tc.get("index", 0),
-                                             {"id": "", "name": "", "arguments": ""})
-                if tc.get("id"):
-                    slot["id"] = tc["id"]
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    slot["name"] += fn["name"]
-                if fn.get("arguments"):
-                    slot["arguments"] += fn["arguments"]
+            choice = choices[0] or {}
+            if choice.get("finish_reason"):
+                finish_reason = str(choice["finish_reason"])
+            for part in (choice.get("delta") or {},
+                         choice.get("message") or {}):
+                if not isinstance(part, dict):
+                    continue
+                content = part.get("content")
+                if isinstance(content, list):
+                    content = "".join(
+                        str(c.get("text", "")) for c in content
+                        if isinstance(c, dict))
+                if content and not text_parts:
+                    text_parts.append(str(content))
+                    emit({"type": "delta", "text": str(content)})
+                elif content and part is (choice.get("delta") or {}):
+                    text_parts.append(str(content))
+                    emit({"type": "delta", "text": str(content)})
+                for i, tc in enumerate(part.get("tool_calls") or []):
+                    _merge_tool_call(tool_calls, tc, i)
+                if isinstance(part.get("function_call"), dict):
+                    _merge_tool_call(
+                        tool_calls,
+                        {"function": part["function_call"]}, 0)
+    if plain_body and not text_parts and not tool_calls:
+        try:
+            chunk = json.loads("".join(plain_body))
+            choice = (chunk.get("choices") or [{}])[0] or {}
+            message = choice.get("message") or choice.get("delta") or {}
+            if message.get("content"):
+                text_parts.append(str(message["content"]))
+                emit({"type": "delta", "text": str(message["content"])})
+            for i, tc in enumerate(message.get("tool_calls") or []):
+                _merge_tool_call(tool_calls, tc, i)
+            if isinstance(message.get("function_call"), dict):
+                _merge_tool_call(tool_calls,
+                                 {"function": message["function_call"]}, 0)
+            finish_reason = str(choice.get("finish_reason") or finish_reason)
+        except ValueError:
+            pass
     calls = [tool_calls[k] for k in sorted(tool_calls) if tool_calls[k]["name"]]
+    # Diagnosis on the phone: agent.log must show whether the model
+    # actually emitted tool calls or only narrated.
+    log_event("provider", "%s/%s finish=%s tool_calls=%d teks=%d%s" % (
+        provider, model, finish_reason or "-", len(calls),
+        len("".join(text_parts)),
+        " tool_choice=" + tool_choice if tool_choice else ""))
     return "".join(text_parts), calls
 
 
 def gateway_chat(routes, messages, emit, transport=stream_completion,
-                 tools=None):
+                 tools=None, tool_choice=None):
     """Try routes in order; fall back on rate limit / server / network errors.
 
     Fallback only before the first delta: once partial text has reached
@@ -2859,7 +3005,17 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
             emit(event)
 
         try:
-            return transport(route, messages, tracking_emit, tools) if tools is not None else transport(route, messages, tracking_emit)
+            # Older/test transports take fewer arguments; decide by
+            # signature up front so their errors still flow through
+            # the fallback logic below instead of bypassing it.
+            import inspect
+            arity = len(inspect.signature(transport).parameters)
+            if arity >= 5:
+                return transport(route, messages, tracking_emit, tools,
+                                 tool_choice)
+            if arity == 4:
+                return transport(route, messages, tracking_emit, tools)
+            return transport(route, messages, tracking_emit)
         except GatewayError as e:
             last = e
             retryable = e.status in (0, 408, 429) or e.status >= 500
@@ -3134,6 +3290,96 @@ def run_plugin(stem, args, run, emit):
 
 
 
+# Tool/argument spellings other agents and models habitually emit.
+# On the phone a write_file call with file_path instead of path used
+# to resolve to the workspace directory and fail, after which the
+# model narrated success. Normalizing here makes the intended call
+# succeed; approvals and path policy still apply unchanged.
+TOOL_NAME_ALIASES = {
+    "bash": "terminal", "shell": "terminal", "run_command": "terminal",
+    "execute_command": "terminal", "exec": "terminal",
+    "run_shell": "terminal", "command": "terminal",
+    "read": "read_file", "cat_file": "read_file", "open_file": "read_file",
+    "write": "write_file", "create_file": "write_file",
+    "save_file": "write_file",
+    "edit": "edit_file", "patch": "edit_file", "patch_file": "edit_file",
+    "replace_in_file": "edit_file",
+    "delete": "delete_file", "remove_file": "delete_file",
+    "rm_file": "delete_file", "unlink": "delete_file",
+    "list": "list_files", "ls": "list_files", "list_dir": "list_files",
+    "list_directory": "list_files",
+    "search": "search_files", "grep": "search_files",
+    "search_file": "search_files", "find_files": "search_files",
+}
+TOOL_REQUIRED = {
+    "terminal": ("command",), "read_file": ("path",),
+    "write_file": ("path", "content"), "edit_file": ("path", "old_text",
+                                                     "new_text"),
+    "delete_file": ("path",), "search_files": ("query",),
+    "session_search": ("query",), "notify": ("text",),
+}
+
+
+def normalize_tool_call(name, args):
+    """Canonical (name, args) or an explicit retryable error string
+    as the second element's marker: returns (name, args, error)."""
+    name = TOOL_NAME_ALIASES.get(str(name or "").strip(),
+                                str(name or "").strip())
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except ValueError:
+            return name, {}, ("Argumen tool %s bukan JSON objek yang "
+                              "valid; panggil ulang tool ini dengan "
+                              "argumen JSON yang benar." % name)
+    if not isinstance(args, dict):
+        return name, {}, ("Argumen tool %s wajib objek JSON; panggil "
+                          "ulang dengan argumen yang benar." % name)
+    # Aliases are context-aware: "text" is write_file content but
+    # notify/todo text in its own right, "target" is an android_ui
+    # enum, and stealing either broke those tools.
+    file_tools = {"read_file", "write_file", "edit_file",
+                  "delete_file", "list_files", "search_files"}
+    normalized = {}
+    for key, value in args.items():
+        canonical = key
+        if key in ("file_path", "filepath", "filename", "file",
+                   "directory", "dir", "folder") and name in file_tools:
+            canonical = "path"
+        elif key == "target" and name in file_tools:
+            canonical = "path"
+        elif key in ("text", "data", "body") and name == "write_file":
+            canonical = "content"
+        elif key in ("cmd", "shell_command", "script") and \
+                name in ("terminal", "process"):
+            canonical = "command"
+        elif key in ("old", "old_string", "search_text", "pattern",
+                     "keyword") and name == "edit_file":
+            canonical = "old_text"
+        elif key in ("new", "new_string", "replacement") and \
+                name == "edit_file":
+            canonical = "new_text"
+        elif key in ("pattern", "keyword") and \
+                name in ("search_files", "session_search"):
+            canonical = "query"
+        if canonical not in normalized:
+            normalized[canonical] = value
+    if name == "terminal" and isinstance(normalized.get("command"), list):
+        normalized["command"] = " ".join(
+            str(part) for part in normalized["command"])
+    for required in TOOL_REQUIRED.get(name, ()):
+        value = normalized.get(required)
+        if value is None or (isinstance(value, str) and not value.strip()
+                             and required != "content"):
+            return name, normalized, (
+                "Argumen wajib '%s' untuk tool %s belum diisi; "
+                "panggil ulang tool ini sekarang dengan argumen "
+                "lengkap. Jangan mengklaim pekerjaan selesai tanpa "
+                "hasil tool." % (required, name))
+    return name, normalized, ""
+
+
+
 def _run_tool_inner(name, args, run, emit):
     run.used_tools = True
     run.events.append("%s %s" % (name, args.get("command")
@@ -3220,7 +3466,7 @@ def _run_tool_inner(name, args, run, emit):
             if refusal:
                 return refusal
         try:
-            with open(_resolved(path), encoding="utf-8", errors="replace") as f:
+            with open(_resolved(path, run.workspace), encoding="utf-8", errors="replace") as f:
                 content = f.read()[-12000:]
             record_verification(run, "baca ulang " + path,
                                 reread_path=path)
@@ -3244,7 +3490,7 @@ def _run_tool_inner(name, args, run, emit):
                 % (path, len(content)))
             if refusal:
                 return refusal
-        resolved = _resolved(path)
+        resolved = _resolved(path, run.workspace)
         make_checkpoint(run, resolved)
         try:
             os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
@@ -3257,6 +3503,155 @@ def _run_tool_inner(name, args, run, emit):
                     "menahan jawaban akhir tanpa bukti itu.")
         except Exception as e:
             return f"Gagal menulis: {e}"
+    if name == "edit_file":
+        path = args.get("path", "")
+        emit({"type": "tool", "text": "Edit " + path})
+        policy = path_policy(path, write=True, workspace=run.workspace)
+        if policy == "deny":
+            return ("Jalur terlindungi; mengedit file ini ditolak, "
+                    "termasuk kode mesin dan file startup shell.")
+        if policy == "approval":
+            refusal = ask_approval(
+                run, emit, "Edit file di luar workspace: " + path)
+            if refusal:
+                return refusal
+        resolved = _resolved(path, run.workspace)
+        try:
+            with open(resolved, encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except Exception as e:
+            return f"Gagal membaca untuk edit: {e}"
+        old_text, new_text = str(args.get("old_text", "")), \
+            str(args.get("new_text", ""))
+        count = content.count(old_text)
+        if count == 0:
+            return ("old_text tidak ditemukan persis di %s; baca ulang "
+                    "file ini lalu edit dengan teks yang benar-benar "
+                    "ada. File tidak diubah." % resolved)
+        if count > 1 and not args.get("replace_all"):
+            return ("old_text muncul %d kali di %s; beri konteks yang "
+                    "lebih panjang atau replace_all=true. File tidak "
+                    "diubah." % (count, resolved))
+        make_checkpoint(run, resolved)
+        try:
+            with open(resolved, "w", encoding="utf-8") as f:
+                f.write(content.replace(
+                    old_text, new_text,
+                    -1 if args.get("replace_all") else 1))
+        except Exception as e:
+            return f"Gagal mengedit: {e}"
+        record_edit(run, resolved)
+        return ("Teredit: %s (%d penggantian). Verifikasi wajib: baca "
+                "ulang dan jalankan uji/build/curl yang membuktikan "
+                "hasilnya sebelum bilang selesai."
+                % (resolved, count if args.get("replace_all") else 1))
+    if name == "list_files":
+        path = args.get("path") or run.workspace
+        emit({"type": "tool", "text": "Daftar " + str(path)})
+        policy = path_policy(path, write=False, workspace=run.workspace)
+        if policy == "deny":
+            return "Jalur terlindungi; daftar file ini ditolak."
+        if policy == "approval":
+            refusal = ask_approval(
+                run, emit, "Daftar file di luar workspace: " + str(path))
+            if refusal:
+                return refusal
+        resolved = _resolved(path, run.workspace)
+        if os.path.isfile(resolved):
+            return "%s\t%d byte" % (resolved, os.path.getsize(resolved))
+        if not os.path.isdir(resolved):
+            return "Tidak ada folder/file: " + resolved
+        lines, seen = [], 0
+        skip = {".git", "node_modules", "vendor", "__pycache__"}
+        for root, dirs, files in os.walk(resolved):
+            dirs[:] = sorted(d for d in dirs if d not in skip)
+            depth = root[len(resolved):].count(os.sep)
+            if not args.get("recursive") and depth > 0:
+                dirs[:] = []
+                continue
+            if depth > 4:
+                dirs[:] = []
+                continue
+            for entry in sorted(dirs):
+                lines.append(os.path.join(root, entry) + "/")
+            for entry in sorted(files):
+                full = os.path.join(root, entry)
+                try:
+                    size = os.path.getsize(full)
+                except OSError:
+                    size = 0
+                lines.append("%s\t%d byte" % (full, size))
+                seen += 1
+                if seen >= 300:
+                    lines.append("… (dipotong, 300 file pertama)")
+                    return "\n".join(lines) or "(folder kosong)"
+            if not args.get("recursive"):
+                break
+        return "\n".join(lines) or "(folder kosong)"
+    if name == "search_files":
+        query = str(args.get("query", ""))
+        path = args.get("path") or run.workspace
+        emit({"type": "tool", "text": "Cari %s di %s" % (query, path)})
+        policy = path_policy(path, write=False, workspace=run.workspace)
+        if policy == "deny":
+            return "Jalur terlindungi; pencarian ini ditolak."
+        if policy == "approval":
+            refusal = ask_approval(
+                run, emit, "Cari file di luar workspace: " + str(path))
+            if refusal:
+                return refusal
+        resolved = _resolved(path, run.workspace)
+        skip = {".git", "node_modules", "vendor", "__pycache__"}
+        hits, scanned = [], 0
+        candidates = [resolved] if os.path.isfile(resolved) else []
+        if os.path.isdir(resolved):
+            for root, dirs, files in os.walk(resolved):
+                dirs[:] = [d for d in dirs if d not in skip]
+                candidates += [os.path.join(root, f) for f in files]
+        for full in candidates:
+            if scanned >= 2000 or len(hits) >= 100:
+                break
+            try:
+                if os.path.getsize(full) > 1024 * 1024:
+                    continue
+                with open(full, encoding="utf-8", errors="strict") as f:
+                    scanned += 1
+                    for number, line in enumerate(f, 1):
+                        if query in line:
+                            hits.append("%s:%d: %s" % (
+                                full, number, line.strip()[:200]))
+                            if len(hits) >= 100:
+                                break
+            except (OSError, UnicodeDecodeError):
+                continue
+        return ("\n".join(hits) if hits else
+                "Tidak ditemukan %r di %s (%d file teks diperiksa)."
+                % (query, resolved, scanned))
+    if name == "delete_file":
+        path = args.get("path", "")
+        emit({"type": "tool", "text": "Hapus " + path})
+        policy = path_policy(path, write=True, workspace=run.workspace)
+        if policy == "deny":
+            return "Jalur terlindungi; menghapus file ini ditolak."
+        resolved = _resolved(path, run.workspace)
+        if os.path.isdir(resolved):
+            return ("delete_file hanya untuk satu file, bukan folder: "
+                    + resolved + ". Untuk folder pakai terminal; "
+                    "perintah merusak akan meminta kartu persetujuan.")
+        if not os.path.exists(resolved):
+            return "File tidak ada, tidak ada yang dihapus: " + resolved
+        refusal = ask_approval(run, emit, "Hapus file: " + resolved)
+        if refusal:
+            return refusal
+        make_checkpoint(run, resolved)
+        try:
+            os.remove(resolved)
+        except Exception as e:
+            return f"Gagal menghapus: {e}"
+        # The engine itself just proved the file is gone; that is the
+        # verification for this target, without clearing other edits.
+        run.edited_targets.pop(resolved, None)
+        return "Terhapus: " + resolved + " (snapshot checkpoint tersimpan)."
     return "Tool tidak dikenal: " + name
 
 
@@ -3268,8 +3663,11 @@ def _tool_summary(name, args):
     if name == "write_file":
         return "%s (%d karakter)" % (
             args.get("path", ""), len(str(args.get("content", ""))))
-    if name == "read_file":
+    if name in ("read_file", "edit_file", "delete_file",
+                "list_files"):
         return str(args.get("path", ""))
+    if name == "search_files":
+        return "%s di %s" % (args.get("query", ""), args.get("path", ""))
     if name == "app_settings":
         return "%s %s" % (args.get("action", ""), args.get("key", ""))
     if name == "android_ui":
@@ -3291,22 +3689,139 @@ def run_tool(name, args, run, emit):
     session, so the user can see exactly which tools really ran —
     the inside agent once claimed file edits that never happened,
     with nothing visible to check against."""
+    name, args, arg_error = normalize_tool_call(name, args)
     call_id = uuid.uuid4().hex[:12]
     summary = redact_log(_tool_summary(name, args))
     emit({"type": "tool_call", "id": call_id, "name": name,
           "summary": summary})
     started = time.time()
-    result = _run_tool_inner(name, args, run, emit)
+    result = arg_error or _run_tool_inner(name, args, run, emit)
     text = str(result or "")
     failed = text.startswith((
         "Gagal", "Pengguna menolak", "Waktu persetujuan habis",
         "Tool tidak dikenal", "Perintah ini ada di daftar larangan",
-        "Jalur terlindungi"))
+        "Jalur terlindungi", "Argumen wajib", "Argumen tool",
+        "old_text", "File tidak ada", "Tidak ada folder"))
     emit({"type": "tool_result", "id": call_id, "name": name,
           "ok": not failed,
           "durationMs": int((time.time() - started) * 1000),
           "result": redact_log(text)[:600]})
     return result
+
+# No-tool action guard (Hermes kanban_stop pattern): some models
+# narrate the next step, claim the work done, and stop with no tool
+# calls at all. On the phone that read as "the agent cannot read,
+# create, delete, edit, or run anything". A plain-text reply is not
+# a terminal state for an action request: the engine buffers the
+# claim, injects a bounded synthetic nudge, and forces a real tool
+# call on the retry instead of exiting cleanly.
+_ACTION_RE = re.compile(
+    r"\b(buat(kan)?|bikin(kan)?|create|edit|ubah(kan)?|ganti(kan)?|"
+    r"hapus(kan)?|delete|remove|tulis(kan)?|write|jalankan|run|"
+    r"install|pasang(kan)?|download|unduh|cek|periksa|check|baca|"
+    r"read|tampilkan|list|serve|perbaiki|fix|tambah(kan)?|add|"
+    r"rename|pindah(kan)?|salin|copy|build|uji|test|restart|"
+    r"hentikan|stop|mulai|start|deploy|upload|unggah|kirim(kan)?|"
+    r"buatkan|kerjakan|lakukan|eksekusi|execute)\b", re.IGNORECASE)
+_CLAIM_RE = re.compile(
+    r"(selesai|sudah\s+(dibuat|ditulis|diedit|dihapus|diinstall|"
+    r"terinstall|dijalankan|jadi|aktif|berhasil|terverifikasi)|"
+    r"sudah\s+saya\s+(buat|edit|hapus|jalankan|install|tulis|"
+    r"perbaiki)|berhasil\s+(dibuat|ditulis|diedit|dihapus|"
+    r"diinstall|dijalankan)|proyek\s+(sudah\s+)?jadi|"
+    r"landing\s+page[^.]*aktif|terverifikasi|"
+    r"file[^.]*sudah\s+(ada|jadi|tertulis))", re.IGNORECASE)
+
+
+def request_needs_tools(messages):
+    """True when the last user turn asks for an action on the phone,
+    as opposed to a pure question the model can answer from text."""
+    for message in reversed(messages or []):
+        if message.get("role") != "user":
+            continue
+        content = str(message.get("content") or "")
+        if content.startswith("[Verifikasi wajib") or \
+                content.startswith("[Mesin:"):
+            continue
+        return bool(_ACTION_RE.search(content))
+    return False
+
+
+def answer_claims_done(text):
+    return bool(_CLAIM_RE.search(text or ""))
+
+
+def parse_text_tool_calls(text, valid_names):
+    """Tool calls some models emit as text instead of the API field
+    (<tool_call>{...}</tool_call>, Qwen-style function tags, DeepSeek
+    DSML invokes). Only names in the real tool list are returned, and
+    they run through the same run_tool path with the same approvals,
+    so a textual call gains no extra power."""
+    calls, cleaned = [], text or ""
+    patterns = [
+        re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>",
+                   re.DOTALL),
+        re.compile(r"```(?:tool_call|tool|function_call)\s*\n"
+                   r"(\{.*?\})\s*```", re.DOTALL),
+    ]
+    for pattern in patterns:
+        for match in pattern.finditer(cleaned):
+            try:
+                data = json.loads(match.group(1))
+            except ValueError:
+                continue
+            name = TOOL_NAME_ALIASES.get(
+                str(data.get("name") or ""), str(data.get("name") or ""))
+            if name not in valid_names:
+                continue
+            arguments = data.get("arguments", data.get("parameters", {}))
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, ensure_ascii=False)
+            calls.append({"id": uuid.uuid4().hex, "name": name,
+                          "arguments": arguments})
+        if calls:
+            cleaned = pattern.sub("", cleaned).strip()
+            return calls, cleaned
+    # Qwen-style: <tool_call><function=terminal><parameter=command>ls
+    qwen = re.compile(
+        r"<tool_call>\s*<function=([\w-]+)>(.*?)</function>\s*"
+        r"</tool_call>", re.DOTALL)
+    for match in qwen.finditer(cleaned):
+        name = TOOL_NAME_ALIASES.get(match.group(1), match.group(1))
+        if name not in valid_names:
+            continue
+        arguments = {}
+        for param in re.finditer(
+                r"<parameter=([\w-]+)>(.*?)</parameter>",
+                match.group(2), re.DOTALL):
+            arguments[param.group(1)] = param.group(2).strip()
+        calls.append({"id": uuid.uuid4().hex, "name": name,
+                      "arguments": json.dumps(arguments,
+                                              ensure_ascii=False)})
+    if calls:
+        return calls, qwen.sub("", cleaned).strip()
+    # DeepSeek DSML invokes.
+    dsml = re.compile(
+        r"<[^>]*DSML[^>]*invoke\s+name=\"([\w-]+)\"[^>]*>(.*?)"
+        r"</[^>]*DSML[^>]*invoke>", re.DOTALL)
+    for match in dsml.finditer(cleaned):
+        name = TOOL_NAME_ALIASES.get(match.group(1), match.group(1))
+        if name not in valid_names:
+            continue
+        arguments = {}
+        for param in re.finditer(
+                r"<[^>]*DSML[^>]*parameter\s+name=\"([\w-]+)\""
+                r"[^>]*>(.*?)</[^>]*DSML[^>]*parameter>",
+                match.group(2), re.DOTALL):
+            arguments[param.group(1)] = param.group(2).strip()
+        calls.append({"id": uuid.uuid4().hex, "name": name,
+                      "arguments": json.dumps(arguments,
+                                              ensure_ascii=False)})
+    if calls:
+        return calls, dsml.sub("", cleaned).strip()
+    return [], cleaned
+
+
 
 def agent_loop(request, run, emit):
     """One chat/background run. Returns the final answer text."""
@@ -3346,7 +3861,11 @@ def agent_loop(request, run, emit):
     messages += history
     messages = compress_messages(messages)
     save_session(run, request, "berjalan")
-    cached = cache_lookup(routes, messages, config)
+    needs_tools = request_needs_tools(messages)
+    # A cached text answer must never stand in for an action: the
+    # phone saw fabricated 'selesai' answers replayed with no tool
+    # ever running. Action requests always reach the model/tools.
+    cached = None if needs_tools else cache_lookup(routes, messages, config)
     if cached:
         emit({"type": "note",
               "text": "Jawaban dari cache lokal (pertanyaan dan model sama)."})
@@ -3354,6 +3873,9 @@ def agent_loop(request, run, emit):
         save_session(run, request, "selesai-cache", cached)
         return cached
     tools = build_tools(config, run.settings)
+    tool_names = {t["function"]["name"] for t in tools}
+    action_attempts = 0
+    tool_choice_next = None
     final_text = ""
     for _ in range(config["agent"]["max_steps"]):
         if run.stopped.is_set():
@@ -3365,7 +3887,8 @@ def agent_loop(request, run, emit):
         # its unverified claim never reaches the user; the engine
         # injects one bounded follow-up demanding real proof instead.
         buffered = []
-        if pending_verification(run):
+        if pending_verification(run) or (
+                needs_tools and not run.used_tools):
             def step_emit(event, buffered=buffered):
                 if event.get("type") == "delta":
                     buffered.append(event)
@@ -3373,12 +3896,85 @@ def agent_loop(request, run, emit):
                     emit(event)
         else:
             step_emit = emit
-        text, calls = gateway_chat(routes, messages, step_emit, tools=tools)
+        try:
+            text, calls = gateway_chat(
+                routes, messages, step_emit, tools=tools,
+                tool_choice=tool_choice_next)
+        except TypeError:
+            text, calls = gateway_chat(routes, messages, step_emit,
+                                       tools=tools)
+        except GatewayError as e:
+            if tool_choice_next and e.status == 400:
+                # Provider rejects tool_choice=required; retry the
+                # same step without it, the nudge text still applies.
+                log_event("provider",
+                          "tool_choice ditolak provider, ulangi tanpa: "
+                          + str(e)[:200])
+                text, calls = gateway_chat(routes, messages, step_emit,
+                                           tools=tools)
+            else:
+                raise
+        tool_choice_next = None
+        if not calls and text:
+            text_calls, cleaned = parse_text_tool_calls(text, tool_names)
+            if text_calls:
+                log_event("tool", "tool call teks diparsing: "
+                          + ", ".join(c["name"] for c in text_calls))
+                calls, text = text_calls, cleaned
+                buffered = []
+                if text:
+                    emit({"type": "delta", "text": text})
         if calls:
             for event in buffered:
                 emit(event)
         final_text = text or final_text
         if not calls:
+            if needs_tools and not run.used_tools \
+                    and action_attempts < 2 \
+                    and not run.stopped.is_set():
+                action_attempts += 1
+                emit({"type": "note", "text":
+                      "Mesin menahan jawaban: permintaan ini butuh "
+                      "aksi, tetapi model belum memanggil tool. "
+                      "Meminta model menjalankan tool sungguhan."})
+                log_event("tool", "jawaban tanpa tool ditahan "
+                          "(percobaan %d): %s"
+                          % (action_attempts, (text or "")[:200]))
+                messages.append({"role": "assistant",
+                                 "content": text or ""})
+                messages.append({"role": "user", "content":
+                    "[Mesin: kamu belum memanggil tool apa pun pada "
+                    "giliran ini, jadi belum ada file yang dibaca/"
+                    "dibuat/diedit/dihapus dan belum ada perintah "
+                    "yang dijalankan. Menulis perintah atau kode di "
+                    "chat tidak menjalankannya. Sekarang panggil "
+                    "tool yang tepat (terminal, read_file, "
+                    "write_file, edit_file, list_files, "
+                    "search_files, delete_file, atau tool lain yang "
+                    "sesuai) dan kerjakan tugasnya sungguhan. Jangan "
+                    "bertanya 'setuju saya jalankan?' di teks: "
+                    "perintah berbahaya otomatis memunculkan kartu "
+                    "persetujuan. Jangan mengklaim selesai sebelum "
+                    "hasil tool kembali.]"})
+                tool_choice_next = "required"
+                continue
+            if needs_tools and not run.used_tools \
+                    and (answer_claims_done(text)
+                         or not (text or "").strip()):
+                for event in buffered:
+                    emit(event)
+                buffered = []
+                warning = ("\n\nCatatan mesin: tidak ada tool yang "
+                           "dijalankan pada giliran ini, jadi klaim "
+                           "di atas belum terbukti. Minta lagi dengan "
+                           "perintah yang jelas, atau cek Pengaturan "
+                           "> Agent & konfigurasi > Uji tool file & "
+                           "terminal.")
+                emit({"type": "delta", "text": warning})
+                text = (text or "") + warning
+                final_text = text
+                save_session(run, request, "tanpa-tool", text)
+                return text
             pending = pending_verification(run)
             if pending and run.verify_followups < 2 \
                     and not run.stopped.is_set():
@@ -3416,7 +4012,7 @@ def agent_loop(request, run, emit):
                 for event in buffered:
                     emit(event)
             log_event("chat", "selesai")
-            if not run.used_tools:
+            if not run.used_tools and not needs_tools:
                 cache_store(routes, messages, text, config)
             save_session(run, request, "selesai", text)
             return text
@@ -3446,6 +4042,54 @@ def agent_loop(request, run, emit):
             "\n\nBelum diverifikasi: " + ", ".join(pending[:10]) + ".")
     save_session(run, request, "batas-langkah", final_text)
     return final_text
+
+def run_tool_test(workspace=None):
+    """Deterministic file/terminal proof without the model, for the
+    Settings test button: write, read, edit, list, search, terminal,
+    delete on a scratch file in the workspace. This separates
+    "engine tools broken" from "model never called a tool", which
+    chat claims alone cannot distinguish. Delete approval is decided
+    here because the user pressing the test button is the consent;
+    the scratch file is ours and a checkpoint snapshot is kept."""
+    workspace = workspace or WORKSPACE
+    os.makedirs(workspace, exist_ok=True)
+    run = Run(request_id="uji-tool")
+    run.workspace = workspace
+    target = os.path.join(workspace, ".fire-agent-tool-test.txt")
+    marker = "uji-tool-" + uuid.uuid4().hex[:8]
+    steps = []
+
+    def emit(event):
+        if event.get("type") == "approval":
+            run.decide(event["id"], True)
+
+    def step(name, args, expect):
+        result = str(run_tool(name, args, run, emit))
+        ok = expect in result
+        steps.append({"name": name, "ok": ok,
+                      "detail": redact_log(result)[:300]})
+        return result
+
+    step("write_file", {"path": target,
+                        "content": marker + "\nbaris uji\n"}, "Tertulis")
+    step("read_file", {"path": target}, marker)
+    step("edit_file", {"path": target, "old_text": "baris uji",
+                       "new_text": "baris teredit"}, "Teredit")
+    step("list_files", {"path": workspace}, ".fire-agent-tool-test.txt")
+    step("search_files", {"query": marker, "path": workspace},
+         ".fire-agent-tool-test.txt")
+    step("terminal", {"command": "echo " + marker}, marker)
+    step("delete_file", {"path": target}, "Terhapus")
+    if os.path.exists(target):
+        steps.append({"name": "delete_check", "ok": False,
+                      "detail": "file uji masih ada sesudah delete"})
+    log_event("uji-tool", " ".join(
+        "%s=%s" % (s["name"], "ok" if s["ok"] else "GAGAL")
+        for s in steps))
+    return {"ok": all(s["ok"] for s in steps), "steps": steps,
+            "workspace": workspace, "version": VERSION}
+
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -3559,6 +4203,11 @@ class Handler(BaseHTTPRequestHandler):
             ok = complete_android_ui(request.get("id", ""),
                                      request.get("result", ""))
             self.send_json({"ok": ok})
+            return
+        if self.path == "/tool-test":
+            self.send_json(run_tool_test(
+                _valid_workdir(request.get("workingDirectory")
+                               or CONFIG["working_directory"])))
             return
         if self.path == "/approval-test":
             # Deterministic approval proof without the model: the

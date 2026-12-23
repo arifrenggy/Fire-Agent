@@ -108,6 +108,19 @@ done.
   status, short result) and is persisted in the session, so a claim
   like "file edited" can be checked against the actual
   `write_file`/`terminal` cards.
+- **File and terminal tools that cannot be faked.** The agent reads,
+  creates, edits, lists, searches, and deletes files through
+  `read_file`, `write_file`, `edit_file`, `list_files`,
+  `search_files`, and `delete_file` (deletes always ask your
+  approval card), and runs commands through `terminal`. An action
+  request answered with narration and no tool call is held back by
+  the engine, which nudges the model and forces a real tool call on
+  the retry (Hermes stop-guard pattern); tool calls emitted as text
+  and differing provider streaming shapes are parsed instead of
+  dropped, and cached text answers never stand in for an action.
+  Pengaturan > Agent & konfigurasi > Uji fitur > "Uji tool file &
+  terminal" proves the whole write/read/edit/list/search/terminal/
+  delete cycle directly in the engine, without the model.
 - **Hermes-pattern mechanisms.** Verification is enforced by the
   engine, not only requested in the prompt: edits are recorded in a
   ledger and a final answer is held back until fresh evidence

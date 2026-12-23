@@ -360,6 +360,27 @@ object Runtime {
         r.optString("requestId")
     }
 
+    /** Deterministic file/terminal proof without the model: the
+     *  engine writes, reads, edits, lists, searches, runs a terminal
+     *  echo, and deletes a scratch file in the workspace. Separates
+     *  "engine tools broken" from "model never called a tool". */
+    fun testTools(c: Context): Result<String> = runCatching {
+        if (!startEngine(c) {}) error("Mesin belum jalan")
+        val r = post(c, "/tool-test", JSONObject()
+            .put("workingDirectory", Store(c).workingDirectory))
+        val steps = r.optJSONArray("steps") ?: JSONArray()
+        val lines = List(steps.length()) { i ->
+            val step = steps.getJSONObject(i)
+            (if (step.optBoolean("ok")) "✓ " else "✗ ") +
+                step.optString("name") + ": " + step.optString("detail")
+        }
+        (if (r.optBoolean("ok"))
+            "Uji tool file & terminal LULUS di mesin " +
+                r.optString("version") + ":\n"
+         else "Uji tool file & terminal GAGAL:\n") +
+            lines.joinToString("\n")
+    }
+
     data class CatalogPlugin(
         val name: String, val file: String, val description: String,
         val installed: Boolean, val matchesCatalog: Boolean)
@@ -562,12 +583,23 @@ object Runtime {
     ): Result<String> = runCatching {
         if (!startEngine(c) { onNote(it) }) error("Mesin belum jalan. Periksa Pengaturan > Mesin.")
         val messages = JSONArray()
-        // Persisted tool-call cards are for the user to see; they are
-        // not conversation turns and never go back to the model.
-        history.filter { it.role != "tool" }.forEach { m ->
-            messages.put(JSONObject()
-                .put("role", if (m.role == "user") "user" else "assistant")
-                .put("content", m.text))
+        // Persisted tool-call cards go back as grounded engine
+        // records, clearly marked, so the model sees which tools
+        // really ran and what they returned. Sending only its own
+        // past claims taught it to narrate instead of calling tools
+        // (the Laravel files that were "edited" only in chat).
+        history.forEach { m ->
+            if (m.role == "tool") {
+                messages.put(JSONObject().put("role", "assistant")
+                    .put("content",
+                        "[Catatan mesin: tool yang benar-benar " +
+                        "dijalankan pada giliran sebelumnya]\n" +
+                        m.text))
+            } else {
+                messages.put(JSONObject()
+                    .put("role", if (m.role == "user") "user" else "assistant")
+                    .put("content", m.text))
+            }
         }
         val body = JSONObject().put("requestId", requestId)
             .put("sessionId", sessionId)

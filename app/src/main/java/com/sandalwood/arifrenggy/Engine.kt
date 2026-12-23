@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.4.0"
+    const val ENGINE_VERSION = "0.4.1"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -328,6 +328,20 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Perbaikan total tool file & terminal 0.4.1: agent di dalam
+          sempat mengklaim edit/buat file dan menjalankan perintah
+          yang tidak pernah terjadi. Sekarang ada tool edit_file,
+          list_files, search_files, dan delete_file (hapus selalu
+          kartu persetujuan) di samping read_file, write_file, dan
+          terminal. Mesin menahan jawaban aksi yang tidak memanggil
+          tool sama sekali lalu memaksa panggilan tool sungguhan
+          (pola Hermes), memarsing tool call yang dikirim model
+          sebagai teks dan bentuk streaming provider yang berbeda,
+          menerima ejaan argumen file_path/cmd, dan tidak lagi
+          menyajikan cache untuk permintaan aksi. Tombol Uji tool
+          file & terminal di Pengaturan > Agent & konfigurasi > Uji
+          fitur membuktikan siklus tulis/baca/edit/daftar/cari/
+          terminal/hapus langsung di mesin, tanpa model.
         - Tool calls terlihat 0.4.0: setiap tool yang benar-benar
           dipanggil agent tampil sebagai kartu di chat (nama,
           argumen ringkas, status jalan/selesai/gagal, hasil singkat)

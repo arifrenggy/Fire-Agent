@@ -1249,6 +1249,183 @@ class EngineTest(unittest.TestCase):
             result = next(e for e in events if e["type"] == "tool_result")
             self.assertTrue(result["ok"])
 
+    def test_file_tools_full_cycle_and_aliases(self):
+        # Phone evidence 2026-12-23: the inside agent claimed file
+        # edits/creates that never happened and the user concluded it
+        # cannot read/create/delete/edit or run commands at all. The
+        # core file surface must cover the whole cycle directly, and
+        # argument spellings other agents use (file_path, cmd) must
+        # not silently turn into empty-path failures.
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            run = engine.Run()
+            run.workspace = folder + "/workspace"
+            target = folder + "/workspace/catatan.txt"
+            self.assertIn("Tertulis", engine.run_tool(
+                "write_file", {"file_path": target,
+                               "text": "halo dunia\nbaris kedua\n"},
+                run, lambda e: None))
+            self.assertIn("halo dunia", engine.run_tool(
+                "read_file", {"file_path": target}, run, lambda e: None))
+            self.assertIn("Teredit", engine.run_tool(
+                "edit_file", {"path": target, "old_text": "dunia",
+                              "new_text": "Fire Agent"},
+                run, lambda e: None))
+            self.assertIn("Fire Agent", pathlib.Path(target).read_text())
+            self.assertIn("catatan.txt", engine.run_tool(
+                "list_files", {"path": folder + "/workspace"},
+                run, lambda e: None))
+            self.assertIn("catatan.txt", engine.run_tool(
+                "search_files", {"query": "Fire Agent",
+                                 "path": folder + "/workspace"},
+                run, lambda e: None))
+            self.assertIn("uji-terminal", engine.run_tool(
+                "bash", {"cmd": "echo uji-terminal"}, run, lambda e: None))
+            # Missing arguments are an explicit retryable error, never
+            # an empty command that reports success.
+            self.assertIn("wajib", engine.run_tool(
+                "terminal", {}, run, lambda e: None))
+            self.assertIn("wajib", engine.run_tool(
+                "write_file", {"path": target}, run, lambda e: None))
+            # Delete always asks approval; approved delete really goes.
+            events = []
+
+            def approve(event):
+                events.append(event)
+                if event["type"] == "approval":
+                    run.decide(event["id"], True)
+
+            self.assertIn("Terhapus", engine.run_tool(
+                "delete_file", {"path": target}, run, approve))
+            self.assertFalse(pathlib.Path(target).exists())
+            # Relative paths resolve in the run workspace.
+            engine.run_tool(
+                "write_file", {"path": "relatif.txt", "content": "x"},
+                run, lambda e: None)
+            self.assertTrue(pathlib.Path(
+                folder + "/workspace/relatif.txt").exists())
+
+    def test_stream_parser_provider_shapes(self):
+        # Providers do not all stream delta.tool_calls: some send
+        # message.tool_calls in the final chunk, legacy function_call,
+        # dict arguments, or a plain JSON body despite stream=true.
+        # Dropping those shapes looks exactly like "the agent never
+        # runs commands" on the phone.
+        shapes = [
+            [b'data: {"choices":[{"delta":{},"message":{"tool_calls":'
+             b'[{"id":"1","function":{"name":"terminal",'
+             b'"arguments":{"command":"ls"}}}]}}]}\n', b"data: [DONE]\n"],
+            [b'data: {"choices":[{"delta":{"function_call":'
+             b'{"name":"read_file","arguments":"{\\"path\\":\\"/x\\"}"}}}]}\n',
+             b"data: [DONE]\n"],
+            [b'{"choices":[{"message":{"content":"halo","tool_calls":'
+             b'[{"id":"2","function":{"name":"list_files",'
+             b'"arguments":"{}"}}]}}]}'],
+        ]
+        for lines in shapes:
+            original = engine.http_json
+            engine.http_json = lambda *a, **k: _FakeResponse(lines)
+            self.addCleanup(setattr, engine, "http_json", original)
+            text, calls = engine.stream_completion(
+                {"provider": "openrouter", "model": "m", "key": "k"},
+                [], lambda e: None, tools=[])
+            self.assertEqual(len(calls), 1, lines)
+            self.assertTrue(calls[0]["name"])
+            json.loads(calls[0]["arguments"])
+
+    def test_text_tool_calls_parsed(self):
+        text = ('Saya jalankan sekarang.\n<tool_call>{"name": "terminal",'
+                ' "arguments": {"command": "ls -la"}}</tool_call>')
+        calls, cleaned = engine.parse_text_tool_calls(
+            text, {"terminal", "read_file"})
+        self.assertEqual(calls[0]["name"], "terminal")
+        self.assertEqual(json.loads(calls[0]["arguments"])["command"],
+                         "ls -la")
+        self.assertNotIn("tool_call", cleaned)
+        # Unknown names in text are never executed.
+        calls, _ = engine.parse_text_tool_calls(
+            '<tool_call>{"name":"rm_rf","arguments":{}}</tool_call>',
+            {"terminal"})
+        self.assertEqual(calls, [])
+
+    def test_no_tool_action_guard_nudges_then_forces(self):
+        # Hermes kanban_stop pattern: a model that narrates an action
+        # and stops with no tool calls gets a bounded synthetic nudge
+        # instead of a clean exit. The fabricated claim must not reach
+        # the user, and the retry must demand a real tool call.
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            target = folder + "/workspace/bukti.txt"
+            responses = [
+                ("Selesai! File bukti.txt sudah dibuat.", []),
+                ("", [{"id": "1", "name": "write_file",
+                       "arguments": json.dumps(
+                           {"path": target, "content": "bukti\n"})}],
+                 "required"),
+                ("", [{"id": "2", "name": "read_file",
+                       "arguments": json.dumps({"path": target})}],
+                 "required"),
+                ("Selesai dan terverifikasi: isi file bukti.", []),
+            ]
+            seen = []
+            original = engine.gateway_chat
+
+            def fake_gateway(routes, messages, emit, tools=None,
+                             tool_choice=None):
+                seen.append((json.loads(json.dumps(messages)),
+                             tool_choice))
+                item = responses.pop(0)
+                text, calls = item[0], item[1]
+                if text:
+                    emit({"type": "delta", "text": text})
+                return text, calls
+
+            engine.gateway_chat = fake_gateway
+            self.addCleanup(setattr, engine, "gateway_chat", original)
+            run = engine.Run(session_id="uji-guard",
+                             request_id="req-guard")
+            events = []
+            result = engine.agent_loop(
+                {"routes": [{"provider": "openrouter", "model": "m"}],
+                 "messages": [{"role": "user",
+                               "content": "buatkan file bukti.txt"}],
+                 "system": "sistem",
+                 "settings": {"workingDirectory": folder + "/workspace"},
+                 "sessionId": "uji-guard", "requestId": "req-guard"},
+                run, events.append)
+            deltas = "".join(e.get("text", "") for e in events
+                             if e["type"] == "delta")
+            self.assertNotIn("sudah dibuat", deltas)
+            self.assertIn("terverifikasi", result)
+            self.assertTrue(pathlib.Path(target).exists())
+            self.assertEqual(seen[1][1], "required")
+            self.assertTrue(any(
+                "belum memanggil tool" in str(m.get("content"))
+                for m in seen[1][0]))
+
+    def test_tool_test_endpoint_cycle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            result = engine.run_tool_test(folder + "/workspace")
+            self.assertTrue(result["ok"], result)
+            names = [s["name"] for s in result["steps"]]
+            for name in ("write_file", "read_file", "edit_file",
+                         "list_files", "search_files", "terminal",
+                         "delete_file"):
+                self.assertIn(name, names)
+            self.assertTrue(all(s["ok"] for s in result["steps"]))
+
+
+class _FakeResponse:
+    def __init__(self, lines):
+        self.lines = lines
+
+    def __enter__(self):
+        return iter(self.lines)
+
+    def __exit__(self, *args):
+        return False
+
 
 if __name__ == "__main__":
     unittest.main()
