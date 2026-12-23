@@ -9,9 +9,12 @@ done.
 
 ## What it does
 
-- **Chat first.** A clean chat screen, saved conversations in the drawer,
-  streaming answers rendered as Markdown (headings, lists, tables, code),
-  a copy-answer button, and a stop button. Only planned features are shown.
+- **Chat first.** A clean chat screen with no bottom tabs, saved
+  conversations in the drawer, streaming answers rendered as Markdown
+  (headings, lists, tables, code), a copy-answer button, and a stop
+  button. The Terminal lives in the chat three-dot menu; Pengaturan
+  (Settings) opens from the drawer, the gear icon, or the same
+  three-dot menu. Only planned features are shown.
 - **One engine process.** Fire Engine runs inside Ubuntu through
   PRoot: the agent loop and the provider gateway in a single Python
   process. No second gateway process, no web dashboard.
@@ -26,8 +29,9 @@ done.
   Nothing else is installed or started for them. Updating from 0.2.7 or
   earlier removes the old separate gateway process, its package, its
   data folder, and its stored secrets once, on first start.
-- **A real terminal.** A PTY terminal into the same Ubuntu, for watching
-  the agent work or taking over yourself. Antigravity CLI signs in there
+- **A real terminal.** A PTY terminal into the same Ubuntu, opened from
+  the chat three-dot menu, for watching the agent work or taking over
+  yourself. Antigravity CLI signs in there
   with `agy`; its Google login is not an API key, so chat models come
   from the gateway providers.
 - **Approval for dangerous commands.** Commands that can destroy work
@@ -105,7 +109,12 @@ done.
 
 - **Visible tool calls.** Every tool the agent really calls shows
   as a card in chat (name, argument summary, running/done/failed
-  status, short result) and is persisted in the session, so a claim
+  status, short result), interleaved with the agent's text in the
+  order things happened, live and when the session is reopened.
+  Cards start collapsed; tap one to open it and copy its Command and
+  Output. What you copy is a redacted summary, not the full text:
+  commands are capped at 300 characters and tool output at 600, and
+  secrets are masked. Cards are persisted in the session, so a claim
   like "file edited" can be checked against the actual
   `write_file`/`terminal` cards.
 - **File and terminal tools that cannot be faked.** The agent reads,
