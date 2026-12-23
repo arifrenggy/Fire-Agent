@@ -83,6 +83,15 @@ class Store(c: Context) {
         get() = prefs.getString("fallbackModel", "") ?: ""
         set(v) = prefs.edit().putString("fallbackModel", v).apply()
 
+    /** Last stage-0 result and log, so install status survives leaving
+     *  the page or closing the app instead of resetting to blank. */
+    var stage0Status: String
+        get() = prefs.getString("stage0Status", "") ?: ""
+        set(v) = prefs.edit().putString("stage0Status", v).apply()
+    var stage0Log: String
+        get() = prefs.getString("stage0Log", "") ?: ""
+        set(v) = prefs.edit().putString("stage0Log", v).apply()
+
     fun apiKey(providerId: String): String =
         prefs.getString("key-$providerId", "")?.takeIf { it.isNotBlank() }
             ?.let { KeyVault.decrypt(it) } ?: ""

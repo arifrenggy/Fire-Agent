@@ -487,14 +487,18 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             }
         }
     }
-    if (!engineReady || store.model.isBlank()) {
+    var chatModel by remember { mutableStateOf(store.model) }
+    var chatProvider by remember { mutableStateOf(store.provider) }
+    LaunchedEffect(Unit) { chatModel = store.model; chatProvider = store.provider }
+    if (!engineReady || chatModel.isBlank()) {
         TextButton(onClick = onOpenSettings,
             modifier = Modifier.padding(horizontal = 12.dp)) {
             Text(if (!engineReady) "Mesin belum siap · lihat Pengaturan"
                  else "Pilih provider dan model dulu di Pengaturan", color = Accent)
         }
     } else {
-        Text("Model: ${store.model}", color = Dim, fontSize = 12.sp,
+        val label = Provider.entries.firstOrNull { it.id == chatProvider }?.label ?: chatProvider
+        Text("Model: $chatModel · $label", color = Dim, fontSize = 12.sp,
             modifier = Modifier.padding(horizontal = 22.dp))
     }
     Row(Modifier.fillMaxWidth().padding(14.dp),
@@ -665,13 +669,26 @@ fun NineRouterStage0() {
     var busy by remember { mutableStateOf(false) }
     var action by remember { mutableStateOf("") }
     var stage by remember { mutableStateOf("") }
+    val store = remember { Store(ctx) }
+    var installedNow by remember { mutableStateOf(NineRouter.installed(ctx)) }
     var status by remember { mutableStateOf(
-        when {
-            NineRouter.up() -> "9Router jalan di 127.0.0.1:${NineRouter.PORT}"
-            NineRouter.installed(ctx) -> "9Router ${NineRouter.VERSION} terpasang, belum jalan"
-            else -> "9Router belum terpasang"
+        store.stage0Status.ifBlank {
+            if (installedNow) "9Router ${NineRouter.VERSION} terpasang, belum jalan"
+            else "9Router belum terpasang"
         }) }
-    var logLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var logLines by remember { mutableStateOf(
+        store.stage0Log.lines().filter { it.isNotBlank() }) }
+    // up() is a network call: never on the main thread, where Android
+    // would throw and the status would silently read as not running.
+    LaunchedEffect(Unit) {
+        thread {
+            installedNow = NineRouter.installed(ctx)
+            if (NineRouter.up())
+                status = "9Router jalan di 127.0.0.1:${NineRouter.PORT}"
+            else if (installedNow && store.stage0Status.isBlank())
+                status = "9Router ${NineRouter.VERSION} terpasang, belum jalan"
+        }
+    }
     var showLog by remember { mutableStateOf(false) }
     var visitedStages by remember { mutableStateOf<Set<String>>(emptySet()) }
     val installStages = listOf(
@@ -695,15 +712,23 @@ fun NineRouterStage0() {
                 if (clean.isNotBlank()) {
                     lines += clean.take(240)
                     logLines = lines.takeLast(200)
+                    store.stage0Log = logLines.joinToString("\n")
                 }
             } }
             status = result.getOrElse { it.message ?: "$label gagal" }
+            store.stage0Status = status
+            installedNow = NineRouter.installed(ctx)
             if (result.isSuccess && label == "Memasang 9Router") stage = "Selesai"
             busy = false
         }
     }
     SettingsCard {
-        SettingsRow("⬢", "Uji tahap 0 · 9Router asli", status)
+        SettingsRow("⬢", "Uji tahap 0 · 9Router asli",
+            "Status: " + when {
+                busy -> "$action… ${stage.ifBlank { "berjalan" }}"
+                installedNow -> "terpasang · $status"
+                else -> "belum terpasang · $status"
+            })
         if (busy) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -809,7 +834,10 @@ fun ProviderSettings(store: Store) {
         Row(Modifier.padding(16.dp)) {
             Button(onClick = {
                 if (keyText.isNotBlank()) store.setApiKey(provider.id, keyText)
+                val changed = store.provider != provider.id
                 store.provider = provider.id; keyText = ""
+                // A model chosen under another provider must not ride along.
+                if (changed && store.model.isNotBlank()) store.model = ""
                 status = "Provider ${provider.label} disimpan. Pilih model di halaman Model."
             }) { Text("Simpan provider") }
             Spacer(Modifier.width(10.dp))
@@ -852,7 +880,17 @@ fun ModelSettings(store: Store) {
         Provider.entries.filter { it.needsKey }.forEachIndexed { i, p ->
             if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
             SettingsRow(if (providerId == p.id) "●" else "○", p.label) {
-                providerId = p.id; models = emptyList() }
+                if (providerId != p.id) {
+                    providerId = p.id; models = emptyList()
+                    // The old model belongs to the old provider; keeping it
+                    // would send a mismatched pair to chat.
+                    if (store.provider != p.id) {
+                        model = ""
+                        status = "Provider ${p.label} dipilih. Pilih modelnya, " +
+                            "ketukan langsung tersimpan dan dipakai di Chat."
+                    }
+                }
+            }
         }
     }
     OutlinedTextField(model, { model = it }, label = { Text("Model ${provider.label}") },
@@ -877,21 +915,36 @@ fun ModelSettings(store: Store) {
             }
         }) { Text("Baca daftar model") }
     }
+    if (status.isNotBlank())
+        Text(status, color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     if (models.isNotEmpty()) SettingsCard {
         models.take(60).forEachIndexed { i, m ->
             if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-            SettingsRow(if (m == model) "●" else "○", m) { model = m }
+            SettingsRow(if (m == model) "●" else "○", m) {
+                model = m
+                // Tapping a model saves it at once; before this the choice
+                // lived only on this screen and chat kept the old model.
+                store.provider = providerId; store.model = m
+                status = "Model dipilih dan tersimpan: $m · ${provider.label}. " +
+                    "Langsung dipakai di Chat."
+            }
         }
     }
     Text("Cadangan bila provider utama kena batas", fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
     SettingsCard {
         SettingsRow(if (fallbackProvider.isEmpty()) "●" else "○", "Tanpa cadangan") {
-            fallbackProvider = ""; fallbackModel = "" }
+            fallbackProvider = ""; fallbackModel = ""
+            store.fallbackProvider = ""; store.fallbackModel = ""
+            status = "Cadangan dimatikan dan tersimpan."
+        }
         Provider.entries.filter { it.needsKey }.forEach { p ->
             HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
             SettingsRow(if (fallbackProvider == p.id) "●" else "○", p.label) {
-                fallbackProvider = p.id }
+                fallbackProvider = p.id; store.fallbackProvider = p.id
+                status = "Provider cadangan ${p.label} tersimpan. " +
+                    "Isi model cadangan lalu ketuk Simpan model."
+            }
         }
     }
     if (fallbackProvider.isNotEmpty())
@@ -899,8 +952,6 @@ fun ModelSettings(store: Store) {
             label = { Text("Model cadangan") }, singleLine = true,
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
-    if (status.isNotBlank())
-        Text(status, color = Dim, modifier = Modifier.padding(20.dp))
 }
 
 @Composable
