@@ -7,8 +7,13 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.math.BigInteger
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -37,15 +42,22 @@ enum class Provider(val id: String, val label: String, val needsKey: Boolean, va
         "Login akun Google lewat Terminal dengan perintah agy. Gateway belum bisa memakai tokennya, jadi model chat memakai provider lain dulu."),
 }
 
+/** Mirror of the engine's dangerous-command gate (engine.py). The
+ *  engine is the enforcing side; this copy exists for UI/tests and
+ *  must not drift narrower than the engine's. */
 object Dangerous {
     private val patterns = listOf(
-        Regex("""\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b"""),
+        Regex("""\brm\b[^|;&]*(\s-[a-z]*[rf][a-z]*\b|\s--(recursive|force)\b)"""),
+        Regex("""\bfind\b[^|;&]*\s-(delete|exec\s+rm)\b"""),
         Regex("""\b(mkfs|fdisk|shred)\b|\bdd\s+if="""),
-        Regex("""\b(chmod|chown)\s+-R\b"""),
+        Regex("""\b(chmod|chown)\b[^|;&]*(\s-[a-z]*R|\s--recursive\b)"""),
         Regex("""\b(apt|apt-get|dpkg)\s+(remove|purge)\b"""),
-        Regex("""\bcurl\b.*\|\s*(ba)?sh\b"""),
-        Regex(""">\s*/(etc|usr|bin|sbin)/"""),
-        Regex("""\b(shutdown|reboot|poweroff)\b""")
+        Regex("""\b(pkill|killall)\b"""),
+        Regex("""\b(curl|wget)\b.*\|\s*(ba)?sh\b"""),
+        Regex("""(>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b)[^|;&]*/(etc|usr|bin|sbin|root/sandalwood|root/\.hermes)/"""),
+        Regex("""\b(shutdown|reboot|poweroff)\b"""),
+        Regex("""\b(python3?|node|perl|ruby)\b.*\b(rmtree|os\.remove|os\.unlink|fs\.rm|unlinkSync|killpg|os\.kill)\b"""),
+        Regex("""/proc/\d+/(environ|mem|fd)\b""")
     )
     fun isDangerous(command: String): Boolean = patterns.any { it.containsMatchIn(command) }
 }
@@ -79,6 +91,79 @@ object KeyVault {
     }.getOrDefault("")
 }
 
+/**
+ * Approval signing key in the Android Keystore (audit 2026-12-23,
+ * critical 1). The private key never leaves the Keystore and never
+ * enters Ubuntu, so nothing the agent runs in its terminal can forge
+ * the user's approval. The engine only receives the public key and
+ * verifies each decision's signature.
+ */
+object ApprovalKey {
+    private const val ALIAS = "fire-approval-signing"
+
+    private fun keyPair(): java.security.KeyPair {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(ALIAS, null) as? KeyStore.PrivateKeyEntry)?.let {
+            return java.security.KeyPair(it.certificate.publicKey, it.privateKey)
+        }
+        val gen = KeyPairGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+        gen.initialize(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
+            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            .setDigests(KeyProperties.DIGEST_SHA256).build())
+        return gen.generateKeyPair()
+    }
+
+    private fun fixed32(value: BigInteger): ByteArray {
+        val raw = value.toByteArray()
+        return when {
+            raw.size == 32 -> raw
+            raw.size > 32 -> raw.copyOfRange(raw.size - 32, raw.size)
+            else -> ByteArray(32 - raw.size) + raw
+        }
+    }
+
+    /** Uncompressed point X||Y, base64url. Safe to pass through the
+     *  engine's environment: it is public. */
+    fun publicKeyBase64(): String {
+        val w = (keyPair().public as ECPublicKey).w
+        return Base64.encodeToString(fixed32(w.affineX) + fixed32(w.affineY),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    fun message(requestId: String, approvalId: String, approved: Boolean): String =
+        "fire-approve-v1\n$requestId\n$approvalId\n${if (approved) 1 else 0}"
+
+    /** Raw r||s signature, base64url, as the engine's verifier expects. */
+    fun sign(requestId: String, approvalId: String, approved: Boolean): String {
+        val signer = Signature.getInstance("SHA256withECDSA")
+        signer.initSign(keyPair().private)
+        signer.update(message(requestId, approvalId, approved).toByteArray())
+        return Base64.encodeToString(derToRaw(signer.sign()),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    /** DER ECDSA signature (SEQUENCE of two INTEGERs) to raw r||s. */
+    fun derToRaw(der: ByteArray): ByteArray {
+        var i = 0
+        check(der[i++] == 0x30.toByte()) { "DER tidak valid" }
+        var length = der[i++].toInt() and 0xFF
+        if (length and 0x80 != 0) { // long-form length, not expected here
+            val bytes = length and 0x7F
+            length = 0
+            repeat(bytes) { length = (length shl 8) or (der[i++].toInt() and 0xFF) }
+        }
+        fun readInt(): BigInteger {
+            check(der[i++] == 0x02.toByte()) { "DER tidak valid" }
+            val len = der[i++].toInt() and 0xFF
+            val value = BigInteger(1, der.copyOfRange(i, i + len))
+            i += len
+            return value
+        }
+        return fixed32(readInt()) + fixed32(readInt())
+    }
+}
+
 class Store(c: Context) {
     private val prefs = c.getSharedPreferences("sandalwood", Context.MODE_PRIVATE)
 
@@ -104,6 +189,13 @@ class Store(c: Context) {
         get() = prefs.getString("stage0Log", "") ?: ""
         set(v) = prefs.edit().putString("stage0Log", v).apply()
 
+    /** 9Router's password lives in its own stored hash, so it must not
+     *  be passed through INITIAL_PASSWORD (readable from the agent's
+     *  terminal) on later starts. */
+    var nineRouterPasswordStored: Boolean
+        get() = prefs.getBoolean("9router-password-stored", false)
+        set(v) = prefs.edit().putBoolean("9router-password-stored", v).apply()
+
     /** Which chat was open last, so reopening the app returns to it
      *  instead of whichever session happens to sort first. */
     var currentSessionId: String
@@ -120,13 +212,17 @@ class Store(c: Context) {
     fun hasKey(providerId: String): Boolean =
         prefs.getString("key-$providerId", "")?.isNotBlank() == true
 
-    /** Random per-install token for the app-to-engine bridge on localhost. */
+    /** Random token for the app-to-engine bridge on localhost. Stored
+     *  under a v2 name on purpose: the v1 token travelled through the
+     *  engine's environment, where the agent's terminal could read it,
+     *  so it is treated as leaked and never reused (audit critical 1).
+     *  The token now reaches the engine over stdin only. */
     val bridgeToken: String
         get() {
-            prefs.getString("bridgeToken", null)?.let { return it }
+            prefs.getString("bridgeTokenV2", null)?.let { return it }
             val bytes = ByteArray(24); SecureRandom().nextBytes(bytes)
             val token = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP)
-            prefs.edit().putString("bridgeToken", token).apply()
+            prefs.edit().putString("bridgeTokenV2", token).remove("bridgeToken").apply()
             return token
         }
 

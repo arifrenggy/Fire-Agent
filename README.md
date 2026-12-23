@@ -24,7 +24,11 @@ done.
   with `agy`; its Google login is not an API key, so chat models come
   from the gateway providers.
 - **Approval for dangerous commands.** Commands that can destroy work
-  stop at an approval card with the full command text.
+  stop at an approval card with the full command text. The decision is
+  signed with a key in the Android Keystore that never enters Ubuntu,
+  so the agent cannot approve its own commands from its terminal.
+  Writes outside the workspace and phone storage need approval too,
+  and the engine's own files cannot be rewritten by the agent.
 - **Phone storage and background work.** With your permission the agent
   reads and writes phone storage at `/root/phone`. Long tasks keep
   running with a notification when they finish.

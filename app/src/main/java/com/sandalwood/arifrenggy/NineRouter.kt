@@ -79,26 +79,105 @@ object NineRouter {
     }
 
     fun start(c: Context, onLine: (String) -> Unit): Boolean {
-        if (up()) { onLine("9Router sudah jalan di 127.0.0.1:$PORT"); return true }
         if (!installed(c)) { onLine("9Router belum terpasang"); return false }
-        return runCatching {
-            val p = Engine.shell(c,
-                "exec 9router --host 127.0.0.1 --port $PORT --no-browser --skip-update",
-                mapOf("INITIAL_PASSWORD" to password(c)))
-            process = p
-            Thread {
-                runCatching {
-                    p.inputStream.bufferedReader().forEachLine { line ->
-                        lastLog = (lastLog + line).takeLast(40)
-                    }
+        if (!up() && !launch(c,
+                withInitialPassword = !Store(c).nineRouterPasswordStored,
+                onLine)) return false
+        if (up()) onLine("9Router jalan di 127.0.0.1:$PORT")
+        // Audit critical 1, second half: INITIAL_PASSWORD sits in the
+        // 9Router process environment, readable from the agent's
+        // terminal. Rotate it into 9Router's own stored password hash
+        // and restart without the environment variable, so the value
+        // that was readable stops working.
+        ensureStoredPassword(c, onLine)
+        return up()
+    }
+
+    private fun launch(c: Context, withInitialPassword: Boolean,
+                       onLine: (String) -> Unit): Boolean = runCatching {
+        val env = if (withInitialPassword)
+            mapOf("INITIAL_PASSWORD" to password(c)) else emptyMap()
+        val p = Engine.shell(c,
+            "exec 9router --host 127.0.0.1 --port $PORT --no-browser --skip-update",
+            env)
+        process = p
+        Thread {
+            runCatching {
+                p.inputStream.bufferedReader().forEachLine { line ->
+                    lastLog = (lastLog + line).takeLast(40)
                 }
-            }.start()
-            repeat(60) { if (up()) { onLine("9Router jalan di 127.0.0.1:$PORT"); return true }
-                Thread.sleep(1000) }
-            onLine("9Router belum menjawab setelah 60 detik")
-            lastLog.takeLast(5).forEach(onLine)
-            false
-        }.getOrElse { onLine("9Router gagal start: ${it.message}"); false }
+            }
+        }.start()
+        repeat(60) { if (up()) return true; Thread.sleep(1000) }
+        onLine("9Router belum menjawab setelah 60 detik")
+        lastLog.takeLast(5).forEach(onLine)
+        false
+    }.getOrElse { onLine("9Router gagal start: ${it.message}"); false }
+
+    fun stop(c: Context) {
+        runCatching { process?.destroy() }
+        process = null
+        runCatching {
+            Engine.shell(c, "pkill -f '[9]router' || true")
+                .inputStream.bufferedReader().readText()
+        }
+        repeat(20) { if (!up()) return; Thread.sleep(500) }
+    }
+
+    /** True when 9Router already has a stored password hash, meaning
+     *  INITIAL_PASSWORD is no longer consulted at login. */
+    fun hasStoredPassword(): Boolean = runCatching {
+        val r = request("GET", "/api/auth/status")
+        r.code in 200..299 && JSONObject(r.text).optBoolean("hasPassword")
+    }.getOrDefault(false)
+
+    private fun ensureStoredPassword(c: Context, onLine: (String) -> Unit) {
+        if (hasStoredPassword()) {
+            Store(c).nineRouterPasswordStored = true
+            return
+        }
+        val rotated = runCatching {
+            val cookie = login(c).getOrThrow()
+            val bytes = ByteArray(18); SecureRandom().nextBytes(bytes)
+            val next = Base64.encodeToString(bytes,
+                Base64.URL_SAFE or Base64.NO_WRAP)
+            val r = request("PATCH", "/api/settings",
+                JSONObject().put("newPassword", next), cookie = cookie)
+            check(r.code in 200..299) {
+                "ganti password ditolak (${r.code}): ${errorText(r.text)}" }
+            next
+        }
+        if (rotated.isFailure) {
+            // Recovery: the stored flag said a hash existed but 9Router
+            // has none (its data was wiped), so it was launched without
+            // INITIAL_PASSWORD and login cannot succeed. Restart once
+            // with the current password as the initial one and retry.
+            if (Store(c).nineRouterPasswordStored) {
+                Store(c).nineRouterPasswordStored = false
+                onLine("Password tersimpan 9Router hilang; memasang ulang password awal…")
+                stop(c)
+                if (launch(c, withInitialPassword = true, onLine))
+                    ensureStoredPassword(c, onLine)
+                return
+            }
+            // Honest fallback: 9Router still works with the initial
+            // password, but it remains readable in the process
+            // environment until a later start rotates it.
+            onLine("Rotasi password 9Router belum berhasil: " +
+                "${rotated.exceptionOrNull()?.message}")
+            return
+        }
+        Store(c).setApiKey("9router-password", rotated.getOrThrow())
+        Store(c).nineRouterPasswordStored = true
+        onLine("Password 9Router dirotasi ke penyimpanan 9Router; restart tanpa INITIAL_PASSWORD…")
+        stop(c)
+        if (!launch(c, withInitialPassword = false, onLine) ||
+            login(c).isFailure) {
+            onLine("9Router belum terverifikasi sesudah rotasi password; " +
+                "coba Jalankan & periksa lagi.")
+            return
+        }
+        onLine("9Router jalan dengan password tersimpan; INITIAL_PASSWORD tidak dipakai lagi")
     }
 
     private data class Resp(val code: Int, val text: String, val cookie: String?)

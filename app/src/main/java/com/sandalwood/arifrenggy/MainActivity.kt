@@ -378,17 +378,33 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
         })
 }
 
+/**
+ * The active chat run lives at app level, not inside ChatScreen
+ * (audit high 4): leaving for Terminal/Pengaturan used to throw away
+ * the working flag, the streaming text, and a pending approval card
+ * the engine waits up to 10 minutes on, and allowed a second
+ * concurrent run. One run at a time, visible again on return.
+ */
+object ChatRunState {
+    var working by mutableStateOf(false)
+    var streaming by mutableStateOf("")
+    var notes by mutableStateOf<List<String>>(emptyList())
+    var approval by mutableStateOf<Pair<String, Runtime.Approval>?>(null)
+    var requestId by mutableStateOf("")
+    var sessionId by mutableStateOf<String?>(null)
+}
+
 @Composable
 fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
                engineReady: Boolean, onMenu: () -> Unit, onNewChat: () -> Unit,
                onOpenSettings: () -> Unit, onSessionsChanged: () -> Unit) {
     val ctx = LocalContext.current
     var input by remember { mutableStateOf("") }
-    var working by remember { mutableStateOf(false) }
-    var streaming by remember { mutableStateOf("") }
-    var notes by remember { mutableStateOf<List<String>>(emptyList()) }
-    var approval by remember { mutableStateOf<Pair<String, Runtime.Approval>?>(null) }
-    var requestId by remember { mutableStateOf("") }
+    var working by ChatRunState::working
+    var streaming by ChatRunState::streaming
+    var notes by ChatRunState::notes
+    var approval by ChatRunState::approval
+    var requestId by ChatRunState::requestId
     val current = sessions.firstOrNull { it.id == currentId }
     val listState = rememberLazyListState()
     LaunchedEffect(current?.messages?.size, streaming) {
@@ -404,6 +420,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         val history = store.appendMessage(session.id, ChatMessage("user", text))
         onSessionsChanged()
         working = true
+        ChatRunState.sessionId = session.id
         val rid = java.util.UUID.randomUUID().toString()
         requestId = rid
         thread {
@@ -429,6 +446,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             } finally {
                 // The send button always comes back, whatever happened.
                 streaming = ""; working = false; approval = null
+                ChatRunState.sessionId = null
                 onSessionsChanged()
             }
         }
@@ -487,17 +505,17 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         modifier = Modifier.fillMaxWidth())
                 }
             }
-            if (streaming.isNotEmpty()) item {
+            if (streaming.isNotEmpty() && ChatRunState.sessionId == current.id) item {
                 Text(streaming, fontSize = 16.sp, lineHeight = 24.sp)
             }
-            if (working && streaming.isEmpty()) item {
+            if (working && streaming.isEmpty() && ChatRunState.sessionId == current.id) item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(16.dp), color = Dim, strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
                     Text("Agent bekerja…", color = Dim)
                 }
             }
-            items(notes) { note -> Text(note, color = Dim, fontSize = 13.sp) }
+            items(if (ChatRunState.sessionId == current.id) notes else emptyList()) { note -> Text(note, color = Dim, fontSize = 13.sp) }
         }
     }
     approval?.let { (id, ap) ->

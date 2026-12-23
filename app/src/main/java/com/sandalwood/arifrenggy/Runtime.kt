@@ -158,26 +158,66 @@ object Runtime {
     const val ENGINE_PORT = 20129
     @Volatile var engineProcess: Process? = null
 
-    fun engineUp(): Boolean = runCatching {
+    /** Version the answering engine reports, or null when none answers. */
+    fun engineVersion(): String? = runCatching {
         val conn = URL("http://127.0.0.1:$ENGINE_PORT/health")
             .openConnection() as HttpURLConnection
         conn.connectTimeout = 1200; conn.readTimeout = 1200
-        conn.responseCode == 200
-    }.getOrDefault(false)
+        if (conn.responseCode != 200) return null
+        JSONObject(conn.inputStream.bufferedReader().readText())
+            .optString("version").ifBlank { null }
+    }.getOrNull()
+
+    fun engineUp(): Boolean = engineVersion() != null
 
     fun startEngine(c: Context, onLine: (String) -> Unit): Boolean {
-        if (engineUp()) return true
-        if (!Engine.engineReady(c)) { onLine("Mesin belum terpasang"); return false }
+        val answering = engineVersion()
+        if (answering == Engine.ENGINE_VERSION) return true
+        if (answering != null) {
+            // An older engine is still answering after an update: the new
+            // engine.py on disk is not what runs (audit high 3). Stop it
+            // and start the current one instead of trusting "healthy".
+            onLine("Mesin versi $answering masih jalan; direstart ke ${Engine.ENGINE_VERSION}…")
+            stopEngineProcess(c)
+            repeat(20) { if (!engineUp()) return@repeat; Thread.sleep(500) }
+            if (engineUp()) { onLine("Mesin lama tidak mau berhenti"); return false }
+        }
+        if (!Engine.engineReady(c)) {
+            // Self-heal after an app update: Ubuntu is there but the
+            // engine files are still the previous version's.
+            if (Engine.installed(c) && Engine.basePackagesReady(c))
+                Engine.installEngine(c) { onLine(it) }
+            if (!Engine.engineReady(c)) {
+                onLine("Mesin belum terpasang"); return false
+            }
+        }
         return runCatching {
             val store = Store(c)
+            // Only the public approval key travels through the
+            // environment. The bridge token goes over stdin, consumed
+            // by the engine at startup and never readable from
+            // /proc/<pid>/environ by the agent's terminal.
             val p = Engine.shell(c, "exec python3 /root/sandalwood/engine.py",
-                mapOf("SANDALWOOD_TOKEN" to store.bridgeToken))
+                mapOf("SANDALWOOD_APPROVAL_PUBKEY" to ApprovalKey.publicKeyBase64()))
             engineProcess = p
+            p.outputStream.use { it.write((store.bridgeToken + "\n").toByteArray()) }
             Thread { runCatching { p.inputStream.bufferedReader().forEachLine { } } }.start()
-            repeat(30) { if (engineUp()) return true; Thread.sleep(500) }
+            repeat(30) { if (engineVersion() == Engine.ENGINE_VERSION) return true; Thread.sleep(500) }
             onLine("Mesin belum menjawab setelah 15 detik")
             false
         }.getOrElse { onLine("Mesin gagal start: ${it.message}"); false }
+    }
+
+    /** Stop the engine process, including one started by an earlier app
+     *  process whose Process handle is gone. The bracket pattern keeps
+     *  pkill from matching its own shell command line. */
+    fun stopEngineProcess(c: Context) {
+        runCatching { engineProcess?.destroy() }
+        engineProcess = null
+        runCatching {
+            Engine.shell(c, "pkill -f '[e]ngine.py' || true")
+                .inputStream.bufferedReader().readText()
+        }
     }
 
     private fun post(c: Context, path: String, body: JSONObject): JSONObject {
@@ -206,8 +246,12 @@ object Runtime {
 
     fun approve(c: Context, requestId: String, approvalId: String, approved: Boolean) {
         runCatching {
+            // Signed with the Keystore approval key: the engine accepts
+            // the decision only with this signature, which nothing
+            // inside Ubuntu can produce.
             post(c, "/approve", JSONObject().put("requestId", requestId)
-                .put("approvalId", approvalId).put("approved", approved))
+                .put("approvalId", approvalId).put("approved", approved)
+                .put("signature", ApprovalKey.sign(requestId, approvalId, approved)))
         }
     }
 
@@ -306,7 +350,12 @@ class AgentService : Service() {
             Intent(this, AgentService::class.java).setAction("stop"),
             PendingIntent.FLAG_IMMUTABLE)
         if (intent?.action == "stop") {
-            Runtime.engineProcess?.destroy()
+            // Berhenti stops both background processes, not just the
+            // engine this app process happens to remember (audit 13).
+            Thread {
+                Runtime.stopEngineProcess(this)
+                NineRouter.stop(this)
+            }.start()
             stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
             return START_NOT_STICKY
         }

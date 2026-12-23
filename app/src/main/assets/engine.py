@@ -8,20 +8,107 @@ spirit from 9Router's gateway logic (MIT, decolua/9router) and the agent
 loop shape of Hermes (MIT, Nous Research). No second gateway process and
 no web dashboard. Standard library only, so install stays small.
 """
+import base64
+import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 PORT = 20129
-TOKEN = os.environ.get("SANDALWOOD_TOKEN", "")
+# The bridge token arrives on stdin from the Android app, never through
+# the environment: the agent's own terminal runs in this same Ubuntu and
+# could read /proc/<pid>/environ, take the token, and approve its own
+# dangerous commands (audit 2026-12-23, critical 1). Approval decisions
+# additionally require an ECDSA signature from a private key that lives
+# in the Android Keystore and never enters Ubuntu at all; only the
+# public key is passed here, through the environment, because leaking it
+# is harmless.
+TOKEN = ""
+APPROVAL_PUBKEY = os.environ.get("SANDALWOOD_APPROVAL_PUBKEY", "")
 WORKSPACE = os.environ.get("SANDALWOOD_WORKSPACE", "/root/workspace")
+PHONE = "/root/phone"
+
+
+def _b64url_decode(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+# ECDSA P-256 verification, pure stdlib. Android signs approvals with
+# SHA256withECDSA in the Keystore; the signature arrives as raw r||s.
+_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_A = _P - 3
+_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+      0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _P == 0:
+        return None
+    if p1 == p2:
+        slope = (3 * x1 * x1 + _A) * pow(2 * y1, -1, _P) % _P
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, -1, _P) % _P
+    x3 = (slope * slope - x1 - x2) % _P
+    return x3, (slope * (x1 - x3) - y1) % _P
+
+
+def _ec_mul(k, point):
+    result = None
+    addend = point
+    while k:
+        if k & 1:
+            result = _ec_add(result, addend)
+        addend = _ec_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def verify_approval_signature(message, signature_b64, pubkey_b64=None):
+    """True only for a valid Keystore signature over the exact message.
+
+    Fail closed: no public key configured, malformed input, or a point
+    not on the curve all count as not approved."""
+    try:
+        pub = _b64url_decode(pubkey_b64 if pubkey_b64 is not None
+                             else APPROVAL_PUBKEY)
+        sig = _b64url_decode(signature_b64 or "")
+        if len(pub) != 64 or len(sig) != 64:
+            return False
+        q = (int.from_bytes(pub[:32], "big"), int.from_bytes(pub[32:], "big"))
+        if (q[1] * q[1] - (q[0] ** 3 + _A * q[0] + _B)) % _P != 0:
+            return False
+        r = int.from_bytes(sig[:32], "big")
+        s = int.from_bytes(sig[32:], "big")
+        if not (1 <= r < _N and 1 <= s < _N):
+            return False
+        z = int.from_bytes(hashlib.sha256(message.encode()).digest(), "big")
+        w = pow(s, -1, _N)
+        point = _ec_add(_ec_mul(z * w % _N, _G), _ec_mul(r * w % _N, q))
+        return point is not None and point[0] % _N == r
+    except Exception:
+        return False
+
+
+def approval_message(request_id, approval_id, approved):
+    return "fire-approve-v1\n%s\n%s\n%s" % (
+        request_id, approval_id, "1" if approved else "0")
 
 PROVIDERS = {
     "groq": {"label": "Groq", "base": "https://api.groq.com/openai/v1"},
@@ -34,21 +121,64 @@ PROVIDERS = {
 }
 
 DANGEROUS = [
-    r"\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b",
+    # rm recursive/force in any spelling: -rf, -r -f, --recursive --force
+    r"\brm\b[^|;&]*(\s-[a-z]*[rf][a-z]*\b|\s--(recursive|force)\b)",
+    r"\bfind\b[^|;&]*\s-(delete|exec\s+rm)\b",
     r"\b(mkfs|fdisk|shred)\b|\bdd\s+if=",
-    r"\b(chmod|chown)\s+-R\b",
+    r"\b(chmod|chown)\b[^|;&]*(\s-[a-z]*R|\s--recursive\b)",
     r"\b(apt|apt-get|dpkg)\s+(remove|purge)\b",
-    r"\b(pkill|killall)\b.*\b(engine\.py|python3)\b",
-    r"\bcurl\b.*\|\s*(ba)?sh\b",
-    r">\s*/(etc|usr|bin|sbin)/",
+    r"\b(pkill|killall)\b",
+    r"\bkill\s+(-9\s+)?-?\d",
+    r"\b(curl|wget)\b.*\|\s*(ba)?sh\b",
+    r"(>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b)[^|;&]*/(etc|usr|bin|sbin|root/sandalwood|root/\.hermes)/",
     r"\b(shutdown|reboot|poweroff)\b",
-    r"\brm\s+.*(/root/sandalwood|/root/\.hermes)",
+    r"\b(truncate)\b[^|;&]*\s-s\s*0",
+    # Scripted deletion / process control that skips the rm spelling.
+    r"\b(python3?|node|perl|ruby)\b.*\b(rmtree|os\.remove|os\.unlink|fs\.rm|unlinkSync|killpg|os\.kill)\b",
+    r"/proc/\d+/(environ|mem|fd)\b",
+    r"\b(base64|xxd)\b[^|;&]*\|\s*(ba)?sh\b",
 ]
 DANGEROUS_RE = [re.compile(p) for p in DANGEROUS]
 
 
 def is_dangerous(command):
     return any(p.search(command or "") for p in DANGEROUS_RE)
+
+
+# File tools get a real path policy, not a regex (audit critical 2).
+# Writes are free inside the workspace and phone storage; protected
+# paths are refused outright, even with approval, because rewriting the
+# engine or shell startup files is how the approval gate itself dies;
+# writes anywhere else need the user's approval card. Reads follow the
+# same shape, minus the phone/workspace distinction for /root.
+PROTECTED_PREFIXES = (
+    "/root/sandalwood", "/root/.hermes", "/root/.ssh", "/root/.config/fish",
+    "/etc", "/usr", "/bin", "/sbin", "/proc", "/sys", "/dev", "/boot",
+)
+PROTECTED_FILES = ("/root/.bashrc", "/root/.bash_profile", "/root/.profile")
+
+
+def _resolved(path):
+    if not path or not os.path.isabs(path):
+        path = os.path.join(WORKSPACE, path or "")
+    return os.path.realpath(path)
+
+
+def _under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def path_policy(path, write):
+    """Returns 'allow', 'approval', or 'deny' for a file tool path."""
+    resolved = _resolved(path)
+    if resolved in PROTECTED_FILES or any(
+            _under(resolved, p) for p in PROTECTED_PREFIXES):
+        return "deny"
+    if _under(resolved, _resolved(WORKSPACE)) or _under(resolved, PHONE):
+        return "allow"
+    if not write and _under(resolved, "/root"):
+        return "allow"
+    return "approval"
 
 
 class GatewayError(Exception):
@@ -111,6 +241,24 @@ class Run:
         self.stopped = threading.Event()
         self.approval_timeout = approval_timeout
         self.approvals = {}  # approval id -> [Event, decision]
+        self.process = None  # tool subprocess currently running, if any
+
+    def stop(self):
+        """Stop means stop: flag the loop, wake approval waits, and kill
+        the tool process group instead of letting it run to its timeout
+        while the next run starts in the same workspace (audit high 5)."""
+        self.stopped.set()
+        for slot in list(self.approvals.values()):
+            slot[0].set()
+        proc = self.process
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
 
     def begin_approval(self, approval_id):
         self.approvals[approval_id] = [threading.Event(), False]
@@ -184,14 +332,30 @@ def stream_completion(route, messages, emit):
 
 
 def gateway_chat(routes, messages, emit, transport=stream_completion):
-    """Try routes in order; fall back on rate limit / server / network errors."""
+    """Try routes in order; fall back on rate limit / server / network errors.
+
+    Fallback only before the first delta: once partial text has reached
+    the user, a fallback route restarting from zero would glue a second
+    answer onto the first (audit high 6)."""
     last = None
     for i, route in enumerate(routes):
+        emitted = []
+
+        def tracking_emit(event, emitted=emitted):
+            if event.get("type") == "delta" and event.get("text"):
+                emitted.append(event["text"])
+            emit(event)
+
         try:
-            return transport(route, messages, emit)
+            return transport(route, messages, tracking_emit)
         except GatewayError as e:
             last = e
             retryable = e.status in (0, 408, 429) or e.status >= 500
+            if emitted:
+                raise GatewayError(
+                    "Provider gagal di tengah jawaban (%s). Jawaban sebagian "
+                    "di atas tidak diulang dari cadangan supaya tidak dobel; "
+                    "kirim ulang pesan untuk mencoba lagi." % e, e.status)
             if not retryable or i == len(routes) - 1:
                 raise
             nxt = routes[i + 1]
@@ -201,48 +365,97 @@ def gateway_chat(routes, messages, emit, transport=stream_completion):
     raise last or GatewayError("Tidak ada rute provider.")
 
 
+def ask_approval(run, emit, description):
+    """Approval card round-trip. Returns None when approved, else the
+    tool result text explaining the refusal to the model."""
+    approval_id = uuid.uuid4().hex
+    run.begin_approval(approval_id)
+    emit({"type": "approval", "id": approval_id, "command": description})
+    approved, timed_out = run.wait_approval(approval_id)
+    if approved and not run.stopped.is_set():
+        emit({"type": "note", "text": "Disetujui pengguna."})
+        return None
+    if timed_out and not run.stopped.is_set():
+        emit({"type": "note",
+              "text": "Waktu persetujuan habis; tidak dijalankan."})
+        return ("Waktu persetujuan habis; tidak dijalankan. "
+                "Tanyakan pengguna lagi bila ini masih perlu.")
+    return "Pengguna menolak. Jangan jalankan; jelaskan pilihan lain."
+
+
 def run_tool(name, args, run, emit):
     if name == "terminal":
         command = args.get("command", "")
         emit({"type": "tool", "text": "$ " + command})
         if is_dangerous(command):
-            approval_id = uuid.uuid4().hex
-            run.begin_approval(approval_id)
-            emit({"type": "approval", "id": approval_id, "command": command})
-            approved, timed_out = run.wait_approval(approval_id)
-            if not approved:
-                if timed_out:
-                    emit({"type": "note",
-                          "text": "Waktu persetujuan habis; perintah tidak dijalankan."})
-                    return ("Waktu persetujuan habis; perintah tidak dijalankan. "
-                            "Tanyakan pengguna lagi bila perintah ini masih perlu.")
-                return "Pengguna menolak perintah ini. Jangan jalankan; jelaskan pilihan lain."
-            emit({"type": "note", "text": "Perintah disetujui pengguna."})
+            refusal = ask_approval(run, emit, command)
+            if refusal:
+                return refusal
+        proc = None
         try:
-            p = subprocess.run(["/bin/sh", "-lc", command], cwd=WORKSPACE,
-                               capture_output=True, text=True, timeout=180)
-            out = (p.stdout or "") + (p.stderr or "")
-            return (out.strip() or f"(selesai, kode keluar {p.returncode})")[-8000:]
-        except subprocess.TimeoutExpired:
-            return "Perintah melewati batas 180 detik dan dihentikan."
+            os.makedirs(WORKSPACE, exist_ok=True)
+            proc = subprocess.Popen(
+                ["/bin/sh", "-lc", command], cwd=WORKSPACE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, start_new_session=True)
+            run.process = proc
+            try:
+                out, _ = proc.communicate(timeout=180)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                proc.communicate()
+                return "Perintah melewati batas 180 detik dan dihentikan."
+            if run.stopped.is_set():
+                return "Dihentikan pengguna."
+            return ((out or "").strip()
+                    or f"(selesai, kode keluar {proc.returncode})")[-8000:]
+        except Exception as e:
+            return f"Gagal menjalankan: {e}"
+        finally:
+            if run.process is proc:
+                run.process = None
     if name == "read_file":
         path = args.get("path", "")
         emit({"type": "tool", "text": "Baca " + path})
+        policy = path_policy(path, write=False)
+        if policy == "deny":
+            return ("Jalur terlindungi; membaca file ini ditolak. "
+                    "Jelaskan ke pengguna bila file ini memang perlu.")
+        if policy == "approval":
+            refusal = ask_approval(run, emit, "Baca file di luar workspace: " + path)
+            if refusal:
+                return refusal
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(_resolved(path), encoding="utf-8", errors="replace") as f:
                 return f.read()[-12000:]
         except Exception as e:
             return f"Gagal membaca: {e}"
     if name == "write_file":
         path = args.get("path", "")
+        content = args.get("content", "")
         emit({"type": "tool", "text": "Tulis " + path})
-        if is_dangerous("cat > " + path):
-            return "Jalur sistem dilindungi; pengguna harus menyetujui lewat terminal."
+        if len(content) > 1000000:
+            return "Isi file melewati batas 1 MB; tulis bertahap atau lewat terminal."
+        policy = path_policy(path, write=True)
+        if policy == "deny":
+            return ("Jalur terlindungi; menulis file ini ditolak, termasuk "
+                    "kode mesin dan file startup shell. Pengguna bisa "
+                    "mengubahnya sendiri lewat Terminal.")
+        if policy == "approval":
+            refusal = ask_approval(
+                run, emit, "Tulis file di luar workspace: %s (%d karakter)"
+                % (path, len(content)))
+            if refusal:
+                return refusal
+        resolved = _resolved(path)
         try:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(args.get("content", ""))
-            return "Tertulis: " + path
+            os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
+            with open(resolved, "w", encoding="utf-8") as f:
+                f.write(content)
+            return "Tertulis: " + resolved
         except Exception as e:
             return f"Gagal menulis: {e}"
     return "Tool tidak dikenal: " + name
@@ -289,7 +502,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def authorized(self):
-        return not TOKEN or self.headers.get("X-Sandalwood-Token") == TOKEN
+        # Fail closed: an engine started without its stdin token serves
+        # nobody, instead of serving the agent's own terminal.
+        return bool(TOKEN) and self.headers.get("X-Sandalwood-Token") == TOKEN
 
     def body(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -328,17 +543,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e)}, 502)
             return
         if self.path == "/approve":
-            run = RUNS.get(request.get("requestId", ""))
-            ok = bool(run and run.decide(request.get("approvalId", ""),
-                                         request.get("approved")))
+            # The bridge token alone never approves anything: it is only
+            # transport hygiene. The decision itself must carry a valid
+            # Android Keystore signature over this exact request, which
+            # nothing inside Ubuntu can forge (audit critical 1).
+            request_id = request.get("requestId", "")
+            approval_id = request.get("approvalId", "")
+            approved = bool(request.get("approved"))
+            signed = verify_approval_signature(
+                approval_message(request_id, approval_id, approved),
+                request.get("signature", ""))
+            if not signed:
+                self.send_json({"ok": False, "error": "tanda tangan tidak valid"}, 403)
+                return
+            run = RUNS.get(request_id)
+            ok = bool(run and run.decide(approval_id, approved))
             self.send_json({"ok": ok})
             return
         if self.path == "/stop":
             run = RUNS.get(request.get("requestId", ""))
             if run:
-                run.stopped.set()
-                for slot in list(run.approvals.values()):
-                    slot[0].set()
+                run.stop()
             self.send_json({"ok": bool(run)})
             return
         if self.path == "/chat":
@@ -378,4 +603,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(WORKSPACE, exist_ok=True)
+    if not sys.stdin.isatty():
+        # First stdin line from the Android app is the bridge token.
+        # It is consumed here and never stored in the environment, so
+        # /proc/<pid>/environ holds nothing worth stealing.
+        TOKEN = sys.stdin.readline().strip()
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

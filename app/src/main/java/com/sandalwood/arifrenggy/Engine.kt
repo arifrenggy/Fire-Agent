@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.2.5"
+    const val ENGINE_VERSION = "0.2.6"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -143,7 +143,10 @@ object Engine {
             File(dir, "engine.py").outputStream().use { input.copyTo(it) } }
         File(dir, "VERSION").writeText(ENGINE_VERSION + "\n")
         val ws = File(rootfs(c), "root/workspace"); ws.mkdirs()
-        File(ws, "AGENTS.md").writeText(SystemPrompt.TEXT)
+        // Only seed AGENTS.md once: reinstalling the engine must not
+        // erase the user's own edits to it (audit 16).
+        File(ws, "AGENTS.md").takeIf { !it.exists() }
+            ?.writeText(SystemPrompt.TEXT)
         onProgress("Mesin agent terpasang")
         engineReady(c)
     }.getOrElse { onProgress("Mesin gagal dipasang: ${it.message}"); false }

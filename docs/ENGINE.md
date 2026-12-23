@@ -44,8 +44,19 @@ attachment button until those features are planned.
 
 ## Bridge
 
-The app talks to the engine at `127.0.0.1:20129` with a random per-install
-token. API keys are stored encrypted with Android Keystore in the app and
+The app talks to the engine at `127.0.0.1:20129` with a random token.
+The token reaches the engine over stdin at startup, never through the
+environment, because the agent's terminal shares the same Ubuntu and
+could read `/proc/<pid>/environ` (audit 2026-12-23, critical 1). The
+token is transport hygiene only: approval decisions additionally
+require an ECDSA signature from a private key in the Android Keystore
+that never enters Ubuntu. The engine verifies it with the public key,
+the only approval material in its environment. File tools follow a
+path policy: writes are free in the workspace and `/root/phone`,
+protected paths (engine code, shell startup files, system trees) are
+refused outright, and writes elsewhere need the approval card.
+
+API keys are stored encrypted with Android Keystore in the app and
 sent to the engine in memory per chat; the engine does not write them to
 disk or logs. The port is localhost only; do not tunnel it to the public
 internet.
