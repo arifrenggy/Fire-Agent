@@ -45,25 +45,41 @@ object Engine {
             .all { File(root, it).exists() }
     }
 
-    fun installUbuntu(c: Context, onProgress: (String) -> Unit, onPercent: (Int) -> Unit = {}): Result<Unit> = runCatching {
+    fun installUbuntu(c: Context, onProgress: (String) -> Unit,
+                      onDownload: (doneBytes: Long, totalBytes: Long, percent: Int) -> Unit = { _, _, _ -> }): Result<Unit> = runCatching {
         installCancelled = false
         val archive = File(c.cacheDir, "ubuntu-base.tar.gz")
         onProgress("Mengunduh Ubuntu 24.04 ARM64 (sekitar 30 MB)…")
+        // Mobile carriers often strip Content-Length through a proxy, which
+        // used to freeze the percent at nothing. Ask for the size with HEAD
+        // first; if it is still unknown, report honest megabytes instead of
+        // a fake percent.
+        var total = runCatching {
+            val head = URL(UBUNTU_URL).openConnection() as HttpURLConnection
+            head.requestMethod = "HEAD"
+            head.connectTimeout = 30000; head.readTimeout = 30000
+            val len = if (head.responseCode == 200) head.contentLengthLong else -1L
+            head.disconnect(); len
+        }.getOrDefault(-1L)
         val conn = URL(UBUNTU_URL).openConnection() as HttpURLConnection
         conn.connectTimeout = 30000; conn.readTimeout = 60000
-        val total = conn.contentLengthLong
+        if (conn.contentLengthLong > 0) total = conn.contentLengthLong
         conn.inputStream.use { input ->
             FileOutputStream(archive).use { out ->
-                val buf = ByteArray(65536); var done = 0L; var lastPct = -1
+                val buf = ByteArray(65536); var done = 0L; var lastPct = -1; var lastMb = -1L
                 while (true) {
                     val n = input.read(buf); if (n < 0) break
                     check(!installCancelled) { "Unduhan dibatalkan" }
                     out.write(buf, 0, n); done += n
-                    if (total > 0) {
-                        val pct = (done * 100 / total).toInt()
-                        if (pct != lastPct) { lastPct = pct; onPercent(pct); if (pct % 10 == 0) onProgress("Mengunduh Ubuntu… $pct%") }
+                    val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                    val mb = done / 1048576
+                    if (pct != lastPct || (pct < 0 && mb != lastMb)) {
+                        lastPct = pct; lastMb = mb
+                        onDownload(done, total, pct)
+                        if (pct >= 0 && pct % 10 == 0) onProgress("Mengunduh Ubuntu… $pct%")
                     }
                 }
+                onDownload(done, total, if (total > 0) 100 else -1)
             }
         }
         onProgress("Memverifikasi SHA-256…")

@@ -286,14 +286,19 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
                         }, Modifier.width(30.dp), fontSize = 17.sp,
                             color = if (step.state == "gagal") Color(0xFFB3261E) else Ink)
                         Text(step.label, Modifier.weight(1f))
-                        if (step.state == "berjalan" && state.percent in 0..100)
-                            Text("${state.percent}%", color = Dim)
+                        if (step.state == "berjalan") {
+                            if (state.percent in 0..100) Text("${state.percent}%", color = Dim)
+                            else state.downloadText?.let { Text(it, color = Dim) }
+                        }
                     }
                 }
-                if (state.running && state.percent in 0..100) {
+                if (state.running) {
                     Spacer(Modifier.height(10.dp))
-                    LinearProgressIndicator(progress = { state.percent / 100f },
-                        modifier = Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
+                    if (state.percent in 0..100)
+                        LinearProgressIndicator(progress = { state.percent / 100f },
+                            modifier = Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
+                    else if (state.downloadText != null)
+                        LinearProgressIndicator(Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
                 }
                 state.error?.let {
                     Spacer(Modifier.height(12.dp))

@@ -21,6 +21,7 @@ data class InstallState(
     val running: Boolean = false,
     val steps: List<InstallStep> = defaultSteps(),
     val percent: Int = -1,
+    val downloadText: String? = null,
     val error: String? = null,
     val done: Boolean = false,
 ) {
@@ -41,10 +42,11 @@ object Installer {
     var listener: ((InstallState) -> Unit)? = null
 
     private fun update(s: InstallState) { state = s; listener?.invoke(s) }
-    private fun step(index: Int, value: String, percent: Int = state.percent) {
+    private fun step(index: Int, value: String, percent: Int = state.percent,
+                     downloadText: String? = state.downloadText) {
         val steps = state.steps.mapIndexed { i, st ->
             if (i == index) st.copy(state = value) else st }
-        update(state.copy(steps = steps, percent = percent))
+        update(state.copy(steps = steps, percent = percent, downloadText = downloadText))
     }
 
     fun start(c: Context) {
@@ -58,9 +60,13 @@ object Installer {
                     AgentService.notifyProgress(c, "Mengunduh Ubuntu…", 0)
                     val result = Engine.installUbuntu(c, { line ->
                         if (line.contains("paket dasar")) step(1, "berjalan")
-                    }, { pct ->
-                        step(0, "berjalan", pct)
-                        AgentService.notifyProgress(c, "Mengunduh Ubuntu… $pct%", pct)
+                    }, { done, total, pct ->
+                        val mbText = if (pct >= 0) null
+                            else String.format("%.1f MB", done / 1048576.0)
+                        step(0, "berjalan", pct, mbText)
+                        AgentService.notifyProgress(c,
+                            if (pct >= 0) "Mengunduh Ubuntu… $pct%"
+                            else "Mengunduh Ubuntu… $mbText", pct)
                     })
                     result.getOrThrow()
                     step(0, "selesai", 100); step(1, "selesai")
