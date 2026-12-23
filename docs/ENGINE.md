@@ -1,0 +1,51 @@
+# Sandalwood Engine
+
+One Python process inside Ubuntu (`app/src/main/assets/engine.py`, standard
+library only). It replaces the v0.1.0 pair of separate Hermes and 9Router
+processes and the 9Router web dashboard.
+
+## Why not the full upstream trees
+
+Hermes Agent (MIT, Nous Research) is a very large repository with a TUI, web
+dashboard, messaging gateways, and many optional toolsets. 9Router (MIT,
+decolua) is a JavaScript gateway with its own dashboard. Shipping both trees
+to a modest phone, then running two runtimes, is the opposite of the goal.
+Sandalwood Engine therefore keeps the pathways this app actually plans,
+written as one small process:
+
+- Agent core pathways, following the Hermes shape: conversation loop,
+  tool calling (terminal, read file, write file), approval before
+  dangerous commands, stop, saved sessions driven by the Android UI.
+- Gateway module, following 9Router's logic: provider routing for Groq,
+  OpenRouter, and OpenCode Zen, model listing, connection test, and
+  fallback to a backup route on HTTP 429, 5xx, or network failure, with
+  the switch shown in chat instead of happening silently.
+
+Antigravity signs in with a Google account through its own CLI (`agy` in
+the Terminal). Its token is not an API key a gateway can reuse, so the
+gateway reports that honestly rather than pretending to route it.
+
+## Hermes TUI pathway to Android button
+
+| Hermes pathway | Sandalwood Android surface |
+|---|---|
+| Send message / agent loop | Chat composer and streaming answer |
+| Stop current run | Stop button in the composer |
+| New session | New chat button and drawer |
+| Session list / resume | Drawer saved chats with search |
+| Model picker | Pengaturan > Model, list read from the provider |
+| Provider setup | Pengaturan > Provider & API key, native form |
+| Approve / deny command | Approval card in chat with the full command |
+| Terminal tool output | Tool notes in chat, full PTY in Terminal page |
+| Status | Pengaturan > Mesin and the install popup |
+
+Only planned features are shown. There is no microphone button and no
+attachment button until those features are planned.
+
+## Bridge
+
+The app talks to the engine at `127.0.0.1:20129` with a random per-install
+token. API keys are stored encrypted with Android Keystore in the app and
+sent to the engine in memory per chat; the engine does not write them to
+disk or logs. The port is localhost only; do not tunnel it to the public
+internet.

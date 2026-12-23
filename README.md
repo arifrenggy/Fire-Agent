@@ -1,40 +1,62 @@
 # Sandalwood Agent
 
-**Ubuntu, 9Router, and AI agents on your Android phone.**
+**An AI agent with its own Ubuntu machine, on your Android phone.**
 
-Sandalwood Agent puts a working Linux machine inside one Android app. Ubuntu runs through PRoot, 9Router is the single gateway to every model, and the agent you pick is installed from inside the app and pointed at 9Router for you. You chat in the app. The agent works in Ubuntu, in the background, and tells you when it is done.
-
-Named after sandalwood, the tree Sumba is known for.
+Open the app and the machine installs itself: a popup downloads Ubuntu,
+installs the base tools, and starts one engine process. Then you chat.
+The agent works in Ubuntu, in the background, and tells you when it is
+done. Named after sandalwood, the tree Sumba is known for.
 
 ## What it does
 
-- **Ubuntu on the phone.** Downloaded on first use (about 30 MB plus base packages), checksum-verified, with fish, curl, nano, git, and the usual tools ready from the first install.
-- **9Router as the gateway.** Every agent talks to 9Router on a local port, never straight to a provider. Providers and API keys are set in the real 9Router dashboard, opened inside the app.
-- **Agents installed for you.** Hermes installs from the Agent tab and is configured to use 9Router automatically. Antigravity CLI can be selected and run from the terminal.
-- **Chat with saved sessions.** Pick the model in the app, keep many conversations, and let long tasks run while the app is closed. A notification arrives when the agent finishes.
-- **A real terminal.** A PTY terminal into the same Ubuntu, for watching the agent work or taking over yourself.
-- **Phone storage.** With your permission, the agent can read and write your phone storage at `/root/phone`.
-- **Approval for dangerous commands.** Commands that can destroy work are held for your approval instead of running on their own.
+- **Chat first.** A clean chat screen, saved conversations in the drawer,
+  streaming answers, and a stop button. Only planned features are shown.
+- **One engine process.** Sandalwood Engine runs inside Ubuntu through
+  PRoot: the agent loop and the provider gateway in a single Python
+  process. No second gateway process, no web dashboard.
+- **Native provider settings.** Groq, OpenRouter, and OpenCode are set up
+  in Pengaturan with your own API key, stored encrypted with Android
+  Keystore. Pick the model in the app, read the real model list from the
+  provider, and set a backup route for when the first provider hits its
+  limit. The switch is shown in chat, not hidden.
+- **A real terminal.** A PTY terminal into the same Ubuntu, for watching
+  the agent work or taking over yourself. Antigravity CLI signs in there
+  with `agy`; its Google login is not an API key, so chat models come
+  from the gateway providers.
+- **Approval for dangerous commands.** Commands that can destroy work
+  stop at an approval card with the full command text.
+- **Phone storage and background work.** With your permission the agent
+  reads and writes phone storage at `/root/phone`. Long tasks keep
+  running with a notification when they finish.
 
 ## Install
 
-Download the latest APK from [Releases](https://github.com/arifrenggy/Sandalwood-Agent/releases) and install it. Updates install in place, so your Ubuntu and chats stay.
+Download the latest APK from
+[Releases](https://github.com/arifrenggy/Sandalwood-Agent/releases) and
+install it. Updates install in place, so Ubuntu and chats stay.
 
 First run:
 
-1. Tap **Pasang Ubuntu** and wait for the download and base packages.
-2. Open the **Agent** tab and tap **Pasang & aktifkan Hermes**. This installs 9Router and Hermes and connects them.
-3. Open the **9Router** tab, connect a provider in the dashboard, and enter your own API key there.
-4. Back in the **Agent** tab, read the model list from 9Router and save the model you want.
-5. Open **Chat**, start a new chat, and give the agent a task.
+1. Open the app. After the loading screen, the machine install popup runs
+   on its own. Wait for the four steps to finish.
+2. Open **Pengaturan > Provider & API key**, pick Groq, OpenRouter, or
+   OpenCode, paste your API key, save, and test the connection.
+3. Open **Pengaturan > Model**, read the model list, pick one, save.
+   A backup provider and model are optional.
+4. Go to **Chat** and give the agent a task.
 
 ## Honest limits
 
-- Android can still kill background work. Allow the battery exemption the app asks for, and do not swipe it away from recent apps while a task runs. Force Stop stops everything until you open the app again.
-- 9Router listens on a local port and its dashboard holds your provider keys. Do not tunnel it to the public internet.
-- One agent runs at a time. That is deliberate: Ubuntu, 9Router, and one agent already fill a modest phone.
-- Antigravity CLI has not been proven to accept a local 9Router endpoint, so it runs from the terminal with its own login for now. Hermes is the agent wired into chat.
-- The model runs at your provider through 9Router. The phone runs the agent and its terminal, not the model.
+- Android can still kill background work. Allow the battery exemption in
+  Pengaturan > Izin and do not swipe the app away while a task runs.
+  Force Stop stops everything until you open the app again.
+- The engine bridge listens on localhost only and holds provider keys in
+  memory while chatting. Do not tunnel it to the public internet.
+- The model runs at your provider. The phone runs the agent, its
+  terminal, and the gateway, not the model.
+- The full Hermes and 9Router upstream trees are not shipped to the
+  phone. The engine keeps their planned pathways in one small process;
+  see [docs/ENGINE.md](docs/ENGINE.md).
 
 ## Build from source
 
@@ -42,17 +64,25 @@ Requirements: JDK 17, Android SDK 35, NDK 27, Gradle 8.9.
 
 ```bash
 ./scripts/build-proot-android.sh   # builds PRoot + loader into app/src/main/jniLibs
+python3 -m unittest engine.test_engine
 gradle testDebugUnitTest assembleRelease
 ```
 
-Without the release keystore the APK is debug-signed and will not update over the official release.
+Without the release keystore the APK is debug-signed and will not update
+over the official release.
 
 ## Third-party components
 
-- PRoot (Termux fork, GPL-2.0-or-later) and talloc (LGPL-3.0-or-later), built from pinned, checksum-verified sources by `scripts/build-proot-android.sh`.
-- Termux terminal-view and terminal-emulator (Apache-2.0) for the PTY terminal.
-- Ubuntu Base 24.04 ARM64 from Canonical, downloaded on first use and checksum-verified.
-- 9Router and Hermes Agent are downloaded and installed inside Ubuntu on first use, under their own licenses.
+- PRoot (Termux fork, GPL-2.0-or-later) and talloc (LGPL-3.0-or-later),
+  built from pinned, checksum-verified sources by
+  `scripts/build-proot-android.sh`.
+- Termux terminal-view and terminal-emulator (Apache-2.0) for the PTY
+  terminal.
+- Ubuntu Base 24.04 ARM64 from Canonical, downloaded on first use and
+  checksum-verified.
+- Agent pathways follow Hermes Agent (MIT, Nous Research) and gateway
+  logic follows 9Router (MIT, decolua). See
+  [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md).
 
 ## License
 

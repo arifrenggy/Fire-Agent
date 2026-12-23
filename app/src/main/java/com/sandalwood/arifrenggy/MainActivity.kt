@@ -14,8 +14,6 @@ import android.provider.Settings
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,15 +22,24 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.termux.terminal.TerminalSession
@@ -41,294 +48,679 @@ import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 import java.io.File
 import kotlin.concurrent.thread
+import kotlinx.coroutines.launch
 
-val Bg = Color(0xFF101410); val Panel = Color(0xFF1A201A); val Accent = Color(0xFFC8A165)
-val TextMain = Color(0xFFF0EBDD); val TextDim = Color(0xFFB8B2A0)
+// Light, calm palette following the reference screenshots.
+val Bg = Color(0xFFF7F7F5)
+val CardWhite = Color(0xFFFFFFFF)
+val Bubble = Color(0xFFECECEA)
+val Ink = Color(0xFF171717)
+val Dim = Color(0xFF6E6E6A)
+val Line = Color(0xFFE3E3DF)
+val Accent = Color(0xFF8A5A2B)
+val DangerBg = Color(0xFFFFF3E2)
 
 class MainActivity : ComponentActivity() {
     private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED)
             notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(
-                primary = Accent, background = Bg, surface = Panel,
-                onBackground = TextMain, onSurface = TextMain, onPrimary = Bg)) {
+            MaterialTheme(colorScheme = lightColorScheme(
+                primary = Ink, background = Bg, surface = CardWhite,
+                onBackground = Ink, onSurface = Ink, onPrimary = Color.White)) {
                 Surface(Modifier.fillMaxSize(), color = Bg) { App() }
             }
         }
     }
 }
 
-enum class Tab(val label: String) { Chat("Chat"), Agent("Agent"), Router("9Router"), Terminal("Terminal") }
+enum class Page(val label: String, val glyph: String) {
+    Chat("Chat", "●"), Terminal("Terminal", "›_"), Settings("Pengaturan", "⚙")
+}
+enum class SettingsPage(val label: String) {
+    Home("Pengaturan"), Provider("Provider & API key"), Model("Model"),
+    Engine("Mesin"), Permissions("Izin"), About("Tentang")
+}
 
 @Composable
 fun App() {
     val ctx = LocalContext.current
     val store = remember { Store(ctx) }
-    var tab by remember { mutableStateOf(Tab.Chat) }
-    var ubuntu by remember { mutableStateOf(Engine.installed(ctx)) }
-    var log by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    fun append(line: String) { log = (log + "\n" + line).takeLast(12000) }
-    fun runJob(block: () -> Unit) {
-        if (busy) return; busy = true
-        thread { try { block() } catch (e: Exception) { append("Error: ${e.message}") }
-            busy = false; ubuntu = Engine.installed(ctx) }
-    }
-    Column(Modifier.fillMaxSize()) {
-        Column(Modifier.padding(16.dp)) {
-            Text("Sandalwood Agent", style = MaterialTheme.typography.headlineMedium, color = Accent)
-            Text(
-                when {
-                    !ubuntu -> "Ubuntu belum terpasang. Pasang dulu, sekitar 30 MB plus paket dasar."
-                    Runtime.routerUp() -> "Ubuntu siap · 9Router jalan · agent: ${store.activeAgent}"
-                    else -> "Ubuntu siap · 9Router belum jalan"
-                }, color = TextDim)
-            if (!ubuntu) {
-                Spacer(Modifier.height(10.dp))
-                Button(enabled = !busy, onClick = {
-                    runJob {
-                        val r = Engine.installUbuntu(ctx) { append(it) }
-                        append(r.fold({ "Ubuntu selesai. Lanjut pasang 9Router dan Hermes di tab Agent." },
-                            { "Gagal: ${it.message}" }))
-                    }
-                }) { Text(if (busy) "Memasang…" else "Pasang Ubuntu") }
-            }
-            if (log.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(log, fontFamily = FontFamily.Monospace, color = TextDim,
-                    modifier = Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()))
-            }
-        }
-        TabRow(selectedTabIndex = tab.ordinal, containerColor = Panel) {
-            Tab.entries.forEach { t ->
-                Tab(selected = tab == t, onClick = { tab = t }, text = { Text(t.label) })
-            }
-        }
-        Box(Modifier.weight(1f)) {
-            when (tab) {
-                Tab.Chat -> ChatScreen(store, ubuntu, ::append)
-                Tab.Agent -> AgentScreen(store, ubuntu, busy, ::append) { runJob(it) }
-                Tab.Router -> RouterScreen(store, ubuntu, ::append) { runJob(it) }
-                Tab.Terminal -> if (ubuntu) TerminalScreen() else EmptyText("Pasang Ubuntu dulu.")
-            }
-        }
-    }
-}
-
-@Composable fun EmptyText(t: String) { Text(t, color = TextDim, modifier = Modifier.padding(16.dp)) }
-
-@Composable
-fun AgentScreen(store: Store, ubuntu: Boolean, busy: Boolean, append: (String) -> Unit, runJob: (() -> Unit) -> Unit) {
-    val ctx = LocalContext.current
-    var model by remember { mutableStateOf(store.model) }
-    var models by remember { mutableStateOf<List<String>>(emptyList()) }
-    Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
-        Text("Agent", style = MaterialTheme.typography.titleLarge)
-        Text("Satu agent aktif pada satu waktu. Hermes dan Antigravity CLI diunduh saat pertama dipilih, lalu otomatis diarahkan ke 9Router lokal.", color = TextDim)
-        Spacer(Modifier.height(12.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(14.dp)) {
-                Text("Hermes", style = MaterialTheme.typography.titleMedium)
-                Text(if (Runtime.hermesInstalled(ctx)) "Terpasang" else "Belum terpasang", color = TextDim)
-                Row {
-                    Button(enabled = ubuntu && !busy, onClick = {
-                        runJob {
-                            if (Runtime.installRouter(ctx, append)) {
-                                Runtime.startRouter(ctx, append)
-                                if (Runtime.installHermes(ctx, append)) {
-                                    Runtime.configureHermes(ctx, store.model, store.routerKey)
-                                    store.activeAgent = "hermes"
-                                    AgentService.start(ctx)
-                                    append("Hermes aktif dan terkonfigurasi ke 9Router.")
-                                } else append("Hermes gagal dipasang. Lihat log di atas.")
-                            }
-                        }
-                    }) { Text("Pasang & aktifkan Hermes") }
-                }
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(14.dp)) {
-                Text("Antigravity CLI", style = MaterialTheme.typography.titleMedium)
-                Text("Belum terbukti bisa diarahkan ke endpoint 9Router lokal. Pasang dan login dari Terminal, lalu aktifkan di sini; chat aplikasi tetap memakai Hermes sampai jalurnya terbukti.", color = TextDim)
-                Button(enabled = ubuntu, onClick = { store.activeAgent = "antigravity"; append("Antigravity dipilih. Buka Terminal dan jalankan: agy") }) {
-                    Text("Pilih Antigravity CLI")
-                }
-            }
-        }
-        Spacer(Modifier.height(16.dp))
-        Text("Model", style = MaterialTheme.typography.titleLarge)
-        OutlinedTextField(model, { model = it }, label = { Text("Model dari 9Router, contoh oc/...-free") },
-            modifier = Modifier.fillMaxWidth())
-        Row {
-            Button(onClick = {
-                store.model = model
-                if (Runtime.hermesInstalled(ctx)) Runtime.configureHermes(ctx, model, store.routerKey)
-                append("Model disimpan: $model")
-            }) { Text("Simpan model") }
-            Spacer(Modifier.width(8.dp))
-            OutlinedButton(onClick = { thread { models = Runtime.fetchModels(); append("${models.size} model terbaca dari 9Router") } }) {
-                Text("Baca dari 9Router")
-            }
-        }
-        models.take(40).forEach { m ->
-            Text(m, color = if (m == model) Accent else TextMain,
-                modifier = Modifier.fillMaxWidth().clickable { model = m }.padding(vertical = 6.dp))
-        }
-        Spacer(Modifier.height(16.dp))
-        Text("Izin", style = MaterialTheme.typography.titleLarge)
-        Text("Agent bisa mengakses penyimpanan HP di /root/phone setelah izin diberikan. 9Router hanya lokal, jangan di-tunnel ke publik.", color = TextDim)
-        Row {
-            OutlinedButton(onClick = {
-                if (Build.VERSION.SDK_INT >= 30)
-                    ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:${ctx.packageName}")))
-            }) { Text("Izin penyimpanan") }
-            Spacer(Modifier.width(8.dp))
-            OutlinedButton(onClick = {
-                ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:${ctx.packageName}")))
-            }) { Text("Pengecualian baterai") }
-        }
-        Spacer(Modifier.height(8.dp))
-        Button(enabled = ubuntu, onClick = { AgentService.start(ctx); append("Layanan latar belakang jalan") }) {
-            Text("Jalankan di latar belakang")
-        }
-    }
-}
-
-@Composable
-fun RouterScreen(store: Store, ubuntu: Boolean, append: (String) -> Unit, runJob: (() -> Unit) -> Unit) {
-    val ctx = LocalContext.current
-    var up by remember { mutableStateOf(Runtime.routerUp()) }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(12.dp)) {
-            Button(enabled = ubuntu, onClick = {
-                runJob {
-                    if (Runtime.installRouter(ctx, append)) {
-                        up = Runtime.startRouter(ctx, append)
-                        AgentService.start(ctx)
-                    }
-                }
-            }) { Text(if (up) "9Router jalan" else "Pasang & jalankan 9Router") }
-            Spacer(Modifier.width(8.dp))
-            OutlinedButton(onClick = { up = Runtime.routerUp() }) { Text("Cek ulang") }
-        }
-        Text("Sambungkan provider dan masukkan API key di dashboard ini. Key tidak lewat chat.",
-            color = TextDim, modifier = Modifier.padding(horizontal = 12.dp))
-        if (up) {
-            AndroidView(factory = { c ->
-                WebView(c).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    webViewClient = WebViewClient()
-                    loadUrl("http://127.0.0.1:20128/dashboard")
-                }
-            }, modifier = Modifier.fillMaxSize())
-        } else EmptyText("Dashboard muncul setelah 9Router jalan di port lokal 20128.")
-    }
-}
-
-@Composable
-fun ChatScreen(store: Store, ubuntu: Boolean, append: (String) -> Unit) {
-    val ctx = LocalContext.current
+    var loading by remember { mutableStateOf(true) }
+    var page by remember { mutableStateOf(Page.Chat) }
+    var settingsPage by remember { mutableStateOf(SettingsPage.Home) }
+    var install by remember { mutableStateOf(Installer.state) }
+    var engineReady by remember { mutableStateOf(Engine.engineReady(ctx)) }
+    var showInstall by remember { mutableStateOf(false) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
     var sessions by remember { mutableStateOf(store.loadSessions()) }
     var currentId by remember { mutableStateOf(sessions.firstOrNull()?.id) }
-    var input by remember { mutableStateOf("") }
-    var working by remember { mutableStateOf(false) }
-    var pendingApproval by remember { mutableStateOf<String?>(null) }
-    val current = sessions.firstOrNull { it.id == currentId }
-    fun persist() { store.saveSessions(sessions); sessions = sessions.toList().toMutableList() }
-    fun send(text: String, approve: Boolean) {
-        val session = current ?: return
-        if (!approve) {
-            session.messages += ChatMessage("user", text)
-            if (session.title == "Chat baru") session.title = text.take(40)
-            persist()
-        }
-        working = true
-        thread {
-            AgentService.start(ctx)
-            if (!Runtime.routerUp()) Runtime.startRouter(ctx, append)
-            Runtime.configureHermes(ctx, store.model, store.routerKey)
-            val history = session.messages.joinToString("\n\n") {
-                (if (it.role == "user") "Pengguna: " else "Agent: ") + it.text
-            }
-            val prompt = SystemPrompt.TEXT + "\n\n" + history
-            val answer = Runtime.askHermes(ctx, prompt, approve) { }
-            val needsApproval = !approve && (answer.contains("approval", true) ||
-                answer.contains("denied", true) || answer.contains("persetujuan", true))
-            session.messages += ChatMessage("agent",
-                answer.ifBlank { "Agent tidak memberi jawaban. Cek 9Router, model, dan provider di tab 9Router." })
-            store.saveSessions(sessions)
-            working = false
-            sessions = store.loadSessions()
-            if (needsApproval) pendingApproval = text
-            AgentService.notifyDone(ctx, answer.ifBlank { "Selesai tanpa jawaban" })
-        }
+    var search by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        Installer.listener = { install = it; engineReady = Engine.engineReady(ctx) }
+        onDispose { Installer.listener = null }
     }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(12.dp)) {
-            Button(onClick = {
-                val s = ChatSession(System.currentTimeMillis().toString(), "Chat baru")
-                sessions = (listOf(s) + sessions).toMutableList(); currentId = s.id; persist()
-            }) { Text("Chat baru") }
-            Spacer(Modifier.width(8.dp))
-            Text("Model: ${store.model.ifBlank { "belum dipilih" }}", color = TextDim)
-        }
-        LazyColumn(Modifier.heightIn(max = 110.dp).padding(horizontal = 12.dp)) {
-            items(sessions, key = { it.id }) { s ->
-                Text(s.title, color = if (s.id == currentId) Accent else TextMain,
-                    modifier = Modifier.fillMaxWidth().clickable { currentId = s.id }.padding(vertical = 5.dp))
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(900)
+        loading = false
+        engineReady = Engine.engineReady(ctx)
+        if (!engineReady) { showInstall = true; Installer.start(ctx) }
+        else AgentService.start(ctx)
+    }
+    if (loading) {
+        Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
+            Box(Modifier.size(72.dp).clip(CircleShape).background(Ink),
+                contentAlignment = Alignment.Center) {
+                Text("S", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
             }
+            Spacer(Modifier.height(16.dp))
+            Text("Sandalwood Agent", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            CircularProgressIndicator(Modifier.size(22.dp), color = Dim, strokeWidth = 2.dp)
         }
-        if (current == null) {
-            EmptyText(if (ubuntu) "Buat chat baru. Pastikan Hermes terpasang dan model dipilih di tab Agent."
-                      else "Pasang Ubuntu dulu, lalu Hermes di tab Agent.")
-        } else {
-            LazyColumn(Modifier.weight(1f).padding(12.dp)) {
-                items(current.messages) { m ->
-                    Card(colors = CardDefaults.cardColors(
-                        containerColor = if (m.role == "user") Color(0xFF2A3324) else Panel),
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text(if (m.role == "user") "Kamu" else "Agent", color = Accent)
-                            Text(m.text)
+        return
+    }
+    if (showInstall && (!install.done || install.error != null)) {
+        InstallDialog(install,
+            onCancel = { Installer.cancel() },
+            onRetry = { Installer.start(ctx) },
+            onClose = { showInstall = false })
+    }
+    fun newChat() {
+        val s = ChatSession(System.currentTimeMillis().toString(), "Chat baru")
+        sessions = (listOf(s) + sessions).toMutableList(); currentId = s.id
+        store.saveSessions(sessions); page = Page.Chat
+    }
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        drawerContent = {
+            ModalDrawerSheet(drawerContainerColor = Bg, modifier = Modifier.width(320.dp)) {
+                Column(Modifier.fillMaxSize().padding(20.dp)) {
+                    Text("Sandalwood Agent", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(24.dp))
+                    Text("HALAMAN", color = Dim, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Page.entries.forEach { p ->
+                        DrawerRow(p.glyph, p.label, page == p) {
+                            page = p; scope.launch { drawer.close() }
+                        }
+                    }
+                    Spacer(Modifier.height(20.dp))
+                    Text("OBROLAN TERSIMPAN", color = Dim, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                    val shown = sessions.filter {
+                        search.isBlank() || it.title.contains(search, true) }
+                    if (shown.isEmpty())
+                        Text("Belum ada obrolan tersimpan.", color = Dim)
+                    LazyColumn(Modifier.weight(1f)) {
+                        items(shown, key = { it.id }) { s ->
+                            DrawerRow("●", s.title, s.id == currentId) {
+                                currentId = s.id; page = Page.Chat
+                                scope.launch { drawer.close() }
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircleButton("⚙", "Pengaturan") {
+                            page = Page.Settings; settingsPage = SettingsPage.Home
+                            scope.launch { drawer.close() }
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        OutlinedTextField(search, { search = it },
+                            placeholder = { Text("Cari") }, singleLine = true,
+                            shape = RoundedCornerShape(28.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Line, unfocusedBorderColor = Line,
+                                focusedContainerColor = Bubble, unfocusedContainerColor = Bubble),
+                            modifier = Modifier.weight(1f))
+                        Spacer(Modifier.width(10.dp))
+                        CircleButton("✎", "Obrolan baru") {
+                            newChat(); scope.launch { drawer.close() }
                         }
                     }
                 }
-                if (working) item { Text("Agent bekerja…", color = TextDim) }
             }
-            pendingApproval?.let { req ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF3A2A1A)),
-                    modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text("Perintah berbahaya tertahan", color = Accent)
-                        Text("Agent meminta menjalankan perintah yang butuh persetujuan untuk permintaan ini:\n$req")
-                        Row {
-                            Button(onClick = { pendingApproval = null; send(req, true) }) { Text("Setujui") }
-                            Spacer(Modifier.width(8.dp))
-                            OutlinedButton(onClick = { pendingApproval = null }) { Text("Tolak") }
-                        }
+        }) {
+        Scaffold(
+            containerColor = Bg,
+            bottomBar = {
+                NavigationBar(containerColor = Bg, tonalElevation = 0.dp) {
+                    Page.entries.forEach { p ->
+                        NavigationBarItem(selected = page == p,
+                            onClick = { page = p },
+                            icon = { Text(p.glyph, fontSize = 18.sp) },
+                            label = { Text(p.label) },
+                            colors = NavigationBarItemDefaults.colors(
+                                indicatorColor = Bubble,
+                                selectedIconColor = Ink, selectedTextColor = Ink,
+                                unselectedIconColor = Dim, unselectedTextColor = Dim))
                     }
                 }
-            }
-            Row(Modifier.padding(12.dp)) {
-                OutlinedTextField(input, { input = it }, placeholder = { Text("Tulis tugas untuk agent…") },
-                    modifier = Modifier.weight(1f))
-                Spacer(Modifier.width(8.dp))
-                Button(enabled = ubuntu && !working && input.isNotBlank(),
-                    onClick = { val t = input; input = ""; send(t, false) }) { Text("Kirim") }
+            }) { pad ->
+            Column(Modifier.fillMaxSize().padding(pad)) {
+                when (page) {
+                    Page.Chat -> ChatScreen(store, sessions, currentId, engineReady,
+                        onMenu = { scope.launch { drawer.open() } },
+                        onNewChat = { newChat() },
+                        onOpenSettings = { page = Page.Settings; settingsPage = SettingsPage.Provider },
+                        onSessionsChanged = { sessions = store.loadSessions() })
+                    Page.Terminal -> {
+                        TopBar("Terminal") { scope.launch { drawer.open() } }
+                        if (Engine.installed(ctx)) TerminalScreen()
+                        else EmptyState("Ubuntu belum terpasang.",
+                            "Mesin dipasang otomatis dari popup saat aplikasi dibuka.")
+                    }
+                    Page.Settings -> SettingsScreen(store, settingsPage, engineReady,
+                        onNavigate = { settingsPage = it },
+                        onMenu = { scope.launch { drawer.open() } },
+                        onReinstall = { showInstall = true; Installer.start(ctx) })
+                }
             }
         }
     }
 }
 
+@Composable
+fun CircleButton(glyph: String, label: String, onClick: () -> Unit) {
+    Box(Modifier.size(48.dp).clip(CircleShape).background(Bubble)
+        .clickable { onClick() }
+        .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center) { Text(glyph, fontSize = 18.sp) }
+}
+
+@Composable
+fun DrawerRow(glyph: String, label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+        .background(if (selected) Bubble else Color.Transparent)
+        .clickable { onClick() }.padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(glyph, Modifier.width(34.dp), fontSize = 17.sp)
+        Text(label, fontSize = 17.sp, maxLines = 1)
+    }
+}
+
+@Composable
+fun TopBar(title: String, onMenu: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        CircleButton("☰", "Menu", onMenu)
+        Spacer(Modifier.weight(1f))
+        Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.width(48.dp))
+    }
+}
+
+@Composable
+fun EmptyState(title: String, body: String) {
+    Column(Modifier.fillMaxSize().padding(32.dp),
+        Arrangement.Center, Alignment.CenterHorizontally) {
+        Text(title, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        Text(body, color = Dim)
+    }
+}
+
+@Composable
+fun InstallDialog(state: InstallState, onCancel: () -> Unit,
+                  onRetry: () -> Unit, onClose: () -> Unit) {
+    AlertDialog(onDismissRequest = { if (!state.running) onClose() },
+        containerColor = CardWhite, shape = RoundedCornerShape(28.dp),
+        title = { Text("Menyiapkan mesin", fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column {
+                Text("Ubuntu dan mesin agent dipasang otomatis di HP ini. " +
+                    "Sekitar 30 MB plus paket dasar, sekali saja.", color = Dim)
+                Spacer(Modifier.height(16.dp))
+                state.steps.forEach { step ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(when (step.state) {
+                            "selesai" -> "✓"; "berjalan" -> "…"; "gagal" -> "✕"; else -> "○"
+                        }, Modifier.width(30.dp), fontSize = 17.sp,
+                            color = if (step.state == "gagal") Color(0xFFB3261E) else Ink)
+                        Text(step.label, Modifier.weight(1f))
+                        if (step.state == "berjalan" && state.percent in 0..100)
+                            Text("${state.percent}%", color = Dim)
+                    }
+                }
+                if (state.running && state.percent in 0..100) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(progress = { state.percent / 100f },
+                        modifier = Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
+                }
+                state.error?.let {
+                    Spacer(Modifier.height(12.dp))
+                    Text(it, color = Color(0xFFB3261E))
+                }
+            }
+        },
+        confirmButton = {
+            if (state.error != null && !state.running)
+                Button(onClick = onRetry) { Text("Coba lagi") }
+        },
+        dismissButton = {
+            if (state.running) TextButton(onClick = onCancel) { Text("Batal") }
+            else TextButton(onClick = onClose) { Text("Tutup") }
+        })
+}
+
+@Composable
+fun ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
+               engineReady: Boolean, onMenu: () -> Unit, onNewChat: () -> Unit,
+               onOpenSettings: () -> Unit, onSessionsChanged: () -> Unit) {
+    val ctx = LocalContext.current
+    var input by remember { mutableStateOf("") }
+    var working by remember { mutableStateOf(false) }
+    var streaming by remember { mutableStateOf("") }
+    var notes by remember { mutableStateOf<List<String>>(emptyList()) }
+    var approval by remember { mutableStateOf<Pair<String, Runtime.Approval>?>(null) }
+    var requestId by remember { mutableStateOf("") }
+    val current = sessions.firstOrNull { it.id == currentId }
+    val listState = rememberLazyListState()
+    LaunchedEffect(current?.messages?.size, streaming) {
+        val count = (current?.messages?.size ?: 0) + if (streaming.isNotEmpty()) 1 else 0
+        if (count > 0) listState.animateScrollToItem(count - 1)
+    }
+    fun send() {
+        val session = current ?: return
+        val text = input.trim(); if (text.isEmpty() || working) return
+        input = ""; notes = emptyList(); streaming = ""
+        session.messages += ChatMessage("user", text)
+        if (session.title == "Chat baru") session.title = text.take(40)
+        store.saveSessions(sessions); onSessionsChanged()
+        working = true
+        val history = session.messages.toList()
+        thread {
+            AgentService.start(ctx)
+            val answer = StringBuilder()
+            val result = Runtime.chat(ctx, store, history,
+                onDelta = { delta -> answer.append(delta); streaming = answer.toString() },
+                onNote = { note -> notes = (notes + note).takeLast(6) },
+                onApproval = { id, ap -> requestId = id; approval = id to ap })
+            val finalText = when {
+                answer.isNotBlank() -> answer.toString()
+                result.isFailure -> "Gagal: ${result.exceptionOrNull()?.message}"
+                else -> "Agent selesai tanpa jawaban tertulis."
+            }
+            session.messages += ChatMessage("agent", finalText)
+            store.saveSessions(sessions)
+            streaming = ""; working = false; approval = null
+            onSessionsChanged()
+            AgentService.notifyDone(ctx, finalText)
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        CircleButton("☰", "Menu", onMenu)
+        Spacer(Modifier.weight(1f))
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(40.dp).clip(CircleShape).background(Ink),
+                contentAlignment = Alignment.Center) {
+                Text("S", color = Color.White, fontWeight = FontWeight.Bold) }
+            Text("Sandalwood Agent", fontSize = 13.sp, color = Dim)
+        }
+        Spacer(Modifier.weight(1f))
+        CircleButton("✎", "Obrolan baru", onNewChat)
+    }
+    if (current == null) {
+        EmptyState("Mulai obrolan",
+            if (engineReady) "Tulis tugas untuk agent di bawah."
+            else "Mesin sedang disiapkan. Setelah selesai, atur provider di Pengaturan.")
+    } else {
+        LazyColumn(state = listState,
+            modifier = Modifier.weight(1f).fillMaxWidth()
+                .padding(horizontal = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(vertical = 12.dp)) {
+            items(current.messages) { m ->
+                if (m.role == "user") {
+                    Row(Modifier.fillMaxWidth(), Arrangement.End) {
+                        Box(Modifier.fillMaxWidth(0.82f)
+                            .clip(RoundedCornerShape(24.dp)).background(Bubble)
+                            .padding(horizontal = 18.dp, vertical = 13.dp)) {
+                            Text(m.text, fontSize = 16.sp, lineHeight = 23.sp)
+                        }
+                    }
+                } else {
+                    Text(m.text, fontSize = 16.sp, lineHeight = 24.sp,
+                        modifier = Modifier.fillMaxWidth())
+                }
+            }
+            if (streaming.isNotEmpty()) item {
+                Text(streaming, fontSize = 16.sp, lineHeight = 24.sp)
+            }
+            if (working && streaming.isEmpty()) item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = Dim, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text("Agent bekerja…", color = Dim)
+                }
+            }
+            items(notes) { note -> Text(note, color = Dim, fontSize = 13.sp) }
+        }
+    }
+    approval?.let { (id, ap) ->
+        Card(colors = CardDefaults.cardColors(containerColor = DangerBg),
+            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Column(Modifier.padding(16.dp)) {
+                Text("Perintah berbahaya tertahan", fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(ap.command, fontSize = 14.sp)
+                Spacer(Modifier.height(12.dp))
+                Row {
+                    Button(onClick = {
+                        approval = null
+                        thread { Runtime.approve(ctx, id, ap.id, true) }
+                    }) { Text("Setujui") }
+                    Spacer(Modifier.width(10.dp))
+                    OutlinedButton(onClick = {
+                        approval = null
+                        thread { Runtime.approve(ctx, id, ap.id, false) }
+                    }) { Text("Tolak") }
+                }
+            }
+        }
+    }
+    if (!engineReady || store.model.isBlank()) {
+        TextButton(onClick = onOpenSettings,
+            modifier = Modifier.padding(horizontal = 12.dp)) {
+            Text(if (!engineReady) "Mesin belum siap · lihat Pengaturan"
+                 else "Pilih provider dan model dulu di Pengaturan", color = Accent)
+        }
+    } else {
+        Text("Model: ${store.model}", color = Dim, fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 22.dp))
+    }
+    Row(Modifier.fillMaxWidth().padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(input, { input = it },
+            placeholder = { Text("Kirim pesan") },
+            shape = RoundedCornerShape(30.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Line, unfocusedBorderColor = Line,
+                focusedContainerColor = Bubble, unfocusedContainerColor = Bubble),
+            modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(10.dp))
+        if (working) {
+            CircleButton("■", "Berhenti") {
+                thread { Runtime.stop(ctx, requestId) }
+            }
+        } else {
+            Box(Modifier.size(52.dp).clip(CircleShape)
+                .background(if (input.isBlank()) Bubble else Ink)
+                .clickable(enabled = input.isNotBlank() && current != null) { send() }
+                .semantics { contentDescription = "Kirim" },
+                contentAlignment = Alignment.Center) {
+                Text("↑", fontSize = 22.sp,
+                    color = if (input.isBlank()) Dim else Color.White)
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = CardWhite),
+        shape = RoundedCornerShape(26.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp)) {
+        Column(content = content)
+    }
+}
+
+@Composable
+fun SettingsRow(glyph: String, label: String, value: String = "", onClick: (() -> Unit)? = null) {
+    Row(Modifier.fillMaxWidth()
+        .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
+        .padding(horizontal = 20.dp, vertical = 17.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(glyph, Modifier.width(38.dp), fontSize = 18.sp)
+        Column(Modifier.weight(1f)) {
+            Text(label, fontSize = 16.sp)
+            if (value.isNotBlank()) Text(value, color = Dim, fontSize = 13.sp)
+        }
+        if (onClick != null) Text("›", color = Dim, fontSize = 22.sp)
+    }
+}
+
+@Composable
+fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
+                   onNavigate: (SettingsPage) -> Unit, onMenu: () -> Unit,
+                   onReinstall: () -> Unit) {
+    val ctx = LocalContext.current
+    if (page == SettingsPage.Home) {
+        TopBar("Pengaturan", onMenu)
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            SettingsCard {
+                SettingsRow("●", "Mesin agent",
+                    if (engineReady) "Siap · satu proses di latar belakang"
+                    else "Belum terpasang lengkap")
+            }
+            SettingsCard {
+                SettingsRow("⚿", "Provider & API key",
+                    Provider.entries.firstOrNull { it.id == store.provider }?.label ?: store.provider) {
+                    onNavigate(SettingsPage.Provider) }
+                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("◇", "Model", store.model.ifBlank { "Belum dipilih" }) {
+                    onNavigate(SettingsPage.Model) }
+            }
+            SettingsCard {
+                SettingsRow("▣", "Mesin", "Ubuntu, status, pasang ulang") {
+                    onNavigate(SettingsPage.Engine) }
+                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("✋", "Izin", "Penyimpanan, baterai, notifikasi") {
+                    onNavigate(SettingsPage.Permissions) }
+            }
+            SettingsCard {
+                SettingsRow("ⓘ", "Tentang", "Versi dan lisensi") {
+                    onNavigate(SettingsPage.About) }
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+        return
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        CircleButton("‹", "Kembali") { onNavigate(SettingsPage.Home) }
+        Spacer(Modifier.weight(1f))
+        Text(page.label, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.weight(1f)); Spacer(Modifier.width(48.dp))
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        when (page) {
+            SettingsPage.Provider -> ProviderSettings(store)
+            SettingsPage.Model -> ModelSettings(store)
+            SettingsPage.Engine -> {
+                SettingsCard {
+                    SettingsRow("●", "Status mesin",
+                        if (engineReady) "Terpasang dan siap" else "Belum lengkap")
+                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                    SettingsRow("▣", "Ubuntu",
+                        if (Engine.installed(ctx)) "Terpasang, terpisah dari RailHost"
+                        else "Belum terpasang")
+                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                    SettingsRow("↻", "Pasang / periksa ulang mesin",
+                        "Popup install berjalan otomatis") { onReinstall() }
+                }
+                Text("Hanya satu proses mesin tetap yang berjalan: Sandalwood Engine " +
+                    "dengan gateway provider di dalamnya. Tidak ada dashboard web.",
+                    color = Dim, modifier = Modifier.padding(20.dp))
+            }
+            SettingsPage.Permissions -> {
+                SettingsCard {
+                    SettingsRow("▤", "Penyimpanan HP",
+                        "Agent membaca dan menulis di /root/phone") {
+                        if (Build.VERSION.SDK_INT >= 30)
+                            ctx.startActivity(Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:${ctx.packageName}")))
+                    }
+                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                    SettingsRow("▭", "Pengecualian baterai",
+                        "Supaya tugas latar belakang tidak cepat dihentikan") {
+                        ctx.startActivity(Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${ctx.packageName}")))
+                    }
+                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                    SettingsRow("♪", "Notifikasi", "Kabar saat agent selesai") {
+                        ctx.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+                    }
+                }
+                Text("Android tetap bisa menghentikan kerja latar belakang. " +
+                    "Force Stop menghentikan semuanya sampai aplikasi dibuka lagi.",
+                    color = Dim, modifier = Modifier.padding(20.dp))
+            }
+            SettingsPage.About -> {
+                SettingsCard {
+                    SettingsRow("S", "Sandalwood Agent", "Versi 0.2.0")
+                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                    SettingsRow("⚖", "Lisensi",
+                        "GPL-3.0. Mesin agent berdasarkan jalur inti Hermes " +
+                        "(MIT, Nous Research) dengan modul gateway dari logika 9Router " +
+                        "(MIT, decolua). Atribusi lengkap di repo.")
+                }
+            }
+            SettingsPage.Home -> Unit
+        }
+    }
+}
+
+@Composable
+fun ProviderSettings(store: Store) {
+    var selected by remember { mutableStateOf(store.provider) }
+    var keyText by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+    val ctx = LocalContext.current
+    val provider = Provider.entries.first { it.id == selected }
+    SettingsCard {
+        Provider.entries.forEachIndexed { i, p ->
+            if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+            SettingsRow(if (selected == p.id) "●" else "○", p.label,
+                when {
+                    !p.needsKey -> "Login lewat Terminal"
+                    store.hasKey(p.id) -> "API key tersimpan terenkripsi"
+                    else -> "Belum ada API key"
+                }) { selected = p.id; keyText = ""; status = "" }
+        }
+    }
+    Text(provider.hint, color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+    if (provider.needsKey) {
+        OutlinedTextField(keyText, { keyText = it },
+            label = { Text("API key ${provider.label}") },
+            placeholder = { Text(if (store.hasKey(provider.id)) "Sudah tersimpan, tempel untuk mengganti" else "Tempel API key") },
+            visualTransformation = PasswordVisualTransformation(), singleLine = true,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+        Row(Modifier.padding(16.dp)) {
+            Button(onClick = {
+                if (keyText.isNotBlank()) store.setApiKey(provider.id, keyText)
+                store.provider = provider.id; keyText = ""
+                status = "Provider ${provider.label} disimpan. Pilih model di halaman Model."
+            }) { Text("Simpan provider") }
+            Spacer(Modifier.width(10.dp))
+            OutlinedButton(onClick = {
+                status = "Memeriksa sambungan…"
+                val key = keyText.ifBlank { store.apiKey(provider.id) }
+                thread {
+                    val r = Runtime.fetchModels(ctx, provider.id, key)
+                    status = r.fold({ "Tersambung. ${it.size} model terbaca." },
+                        { "Gagal: ${it.message}" })
+                }
+            }) { Text("Tes sambungan") }
+        }
+    } else {
+        Button(onClick = { status = provider.hint },
+            modifier = Modifier.padding(horizontal = 16.dp)) {
+            Text("Cara login Antigravity")
+        }
+    }
+    if (status.isNotBlank())
+        Text(status, color = Dim, modifier = Modifier.padding(horizontal = 20.dp))
+    Text("API key disimpan terenkripsi dengan Android Keystore dan hanya " +
+        "diberikan ke mesin lokal saat chat berjalan. Tidak pernah lewat chat ini.",
+        color = Dim, fontSize = 13.sp, modifier = Modifier.padding(20.dp))
+}
+
+@Composable
+fun ModelSettings(store: Store) {
+    val ctx = LocalContext.current
+    var providerId by remember { mutableStateOf(store.provider) }
+    var model by remember { mutableStateOf(store.model) }
+    var fallbackProvider by remember { mutableStateOf(store.fallbackProvider) }
+    var fallbackModel by remember { mutableStateOf(store.fallbackModel) }
+    var models by remember { mutableStateOf<List<String>>(emptyList()) }
+    var status by remember { mutableStateOf("") }
+    val provider = Provider.entries.firstOrNull { it.id == providerId } ?: Provider.Groq
+    Text("Provider utama", fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+    SettingsCard {
+        Provider.entries.filter { it.needsKey }.forEachIndexed { i, p ->
+            if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+            SettingsRow(if (providerId == p.id) "●" else "○", p.label) {
+                providerId = p.id; models = emptyList() }
+        }
+    }
+    OutlinedTextField(model, { model = it }, label = { Text("Model ${provider.label}") },
+        placeholder = { Text("Nama model persis dari provider") }, singleLine = true,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+    Row(Modifier.padding(horizontal = 16.dp)) {
+        Button(onClick = {
+            store.provider = providerId; store.model = model.trim()
+            store.fallbackProvider = fallbackProvider
+            store.fallbackModel = fallbackModel.trim()
+            status = "Model disimpan: ${model.trim()}"
+        }) { Text("Simpan model") }
+        Spacer(Modifier.width(10.dp))
+        OutlinedButton(onClick = {
+            status = "Membaca daftar model…"
+            thread {
+                val r = Runtime.fetchModels(ctx, providerId, store.apiKey(providerId))
+                models = r.getOrDefault(emptyList())
+                status = r.fold({ "${it.size} model terbaca. Ketuk untuk memilih." },
+                    { "Gagal: ${it.message}" })
+            }
+        }) { Text("Baca daftar model") }
+    }
+    if (models.isNotEmpty()) SettingsCard {
+        models.take(60).forEachIndexed { i, m ->
+            if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+            SettingsRow(if (m == model) "●" else "○", m) { model = m }
+        }
+    }
+    Text("Cadangan bila provider utama kena batas", fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
+    SettingsCard {
+        SettingsRow(if (fallbackProvider.isEmpty()) "●" else "○", "Tanpa cadangan") {
+            fallbackProvider = ""; fallbackModel = "" }
+        Provider.entries.filter { it.needsKey }.forEach { p ->
+            HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+            SettingsRow(if (fallbackProvider == p.id) "●" else "○", p.label) {
+                fallbackProvider = p.id }
+        }
+    }
+    if (fallbackProvider.isNotEmpty())
+        OutlinedTextField(fallbackModel, { fallbackModel = it },
+            label = { Text("Model cadangan") }, singleLine = true,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+    if (status.isNotBlank())
+        Text(status, color = Dim, modifier = Modifier.padding(20.dp))
+}
+
+@Composable
+fun TerminalScreen() {
+    AndroidView(factory = { TerminalHost(it).view }, modifier = Modifier.fillMaxSize())
+}
 class TerminalHost(private val ctx: Context) : TerminalViewClient, TerminalSessionClient {
     val view = TerminalView(ctx, null)
     private val session: TerminalSession
@@ -352,7 +744,7 @@ class TerminalHost(private val ctx: Context) : TerminalViewClient, TerminalSessi
         session = TerminalSession(proot, ctx.filesDir.absolutePath, argv, env, 2000, this)
         view.setTerminalViewClient(this)
         view.setTextSize(24)
-        view.setBackgroundColor(0xFF101410.toInt())
+        view.setBackgroundColor(0xFF141414.toInt())
         view.attachSession(session)
         view.isFocusable = true; view.isFocusableInTouchMode = true
         view.post {

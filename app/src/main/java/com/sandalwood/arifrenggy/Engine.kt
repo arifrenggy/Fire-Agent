@@ -19,7 +19,9 @@ object Engine {
     const val UBUNTU_URL =
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
-    const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg"
+    const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
+    const val ENGINE_VERSION = "0.2.0"
+    @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
     fun installed(c: Context) = File(rootfs(c), "etc/os-release").exists()
@@ -39,11 +41,12 @@ object Engine {
         if (!installed(c)) return false
         val root = rootfs(c)
         return listOf("usr/bin/fish", "usr/bin/curl", "usr/bin/nano", "usr/bin/git",
-            "usr/bin/wget", "usr/bin/unzip", "usr/bin/zip", "usr/bin/ps", "usr/sbin/ip", "usr/bin/gpg")
+            "usr/bin/wget", "usr/bin/unzip", "usr/bin/zip", "usr/bin/ps", "usr/sbin/ip", "usr/bin/gpg", "usr/bin/python3")
             .all { File(root, it).exists() }
     }
 
-    fun installUbuntu(c: Context, onProgress: (String) -> Unit): Result<Unit> = runCatching {
+    fun installUbuntu(c: Context, onProgress: (String) -> Unit, onPercent: (Int) -> Unit = {}): Result<Unit> = runCatching {
+        installCancelled = false
         val archive = File(c.cacheDir, "ubuntu-base.tar.gz")
         onProgress("Mengunduh Ubuntu 24.04 ARM64 (sekitar 30 MB)…")
         val conn = URL(UBUNTU_URL).openConnection() as HttpURLConnection
@@ -54,10 +57,11 @@ object Engine {
                 val buf = ByteArray(65536); var done = 0L; var lastPct = -1
                 while (true) {
                     val n = input.read(buf); if (n < 0) break
+                    check(!installCancelled) { "Unduhan dibatalkan" }
                     out.write(buf, 0, n); done += n
                     if (total > 0) {
                         val pct = (done * 100 / total).toInt()
-                        if (pct != lastPct && pct % 5 == 0) { lastPct = pct; onProgress("Mengunduh Ubuntu… $pct%") }
+                        if (pct != lastPct) { lastPct = pct; onPercent(pct); if (pct % 10 == 0) onProgress("Mengunduh Ubuntu… $pct%") }
                     }
                 }
             }
@@ -80,6 +84,24 @@ object Engine {
         }
         onProgress("Ubuntu terpasang")
     }
+
+    fun engineReady(c: Context): Boolean =
+        installed(c) && basePackagesReady(c) &&
+            File(rootfs(c), "root/sandalwood/engine.py").exists() &&
+            File(rootfs(c), "root/sandalwood/VERSION").let {
+                it.exists() && it.readText().trim() == ENGINE_VERSION }
+
+    /** Writes the single-process engine into Ubuntu. No second gateway. */
+    fun installEngine(c: Context, onProgress: (String) -> Unit): Boolean = runCatching {
+        val dir = File(rootfs(c), "root/sandalwood"); dir.mkdirs()
+        c.assets.open("engine.py").use { input ->
+            File(dir, "engine.py").outputStream().use { input.copyTo(it) } }
+        File(dir, "VERSION").writeText(ENGINE_VERSION + "\n")
+        val ws = File(rootfs(c), "root/workspace"); ws.mkdirs()
+        File(ws, "AGENTS.md").writeText(SystemPrompt.TEXT)
+        onProgress("Mesin agent terpasang")
+        engineReady(c)
+    }.getOrElse { onProgress("Mesin gagal dipasang: ${it.message}"); false }
 
     fun ensureBasePackages(c: Context, onProgress: (String) -> Unit): Boolean {
         if (basePackagesReady(c)) return true

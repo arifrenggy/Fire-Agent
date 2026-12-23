@@ -11,80 +11,194 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 
+data class InstallStep(val label: String, var state: String = "menunggu")
+data class InstallState(
+    val running: Boolean = false,
+    val steps: List<InstallStep> = defaultSteps(),
+    val percent: Int = -1,
+    val error: String? = null,
+    val done: Boolean = false,
+) {
+    companion object {
+        fun defaultSteps() = listOf(
+            InstallStep("Mengunduh Ubuntu"),
+            InstallStep("Memasang paket dasar"),
+            InstallStep("Memasang mesin agent"),
+            InstallStep("Memeriksa mesin"),
+        )
+    }
+}
+
+/** Install orchestration for the popup. State survives leaving the screen. */
+object Installer {
+    @Volatile var state = InstallState()
+    @Volatile private var thread: Thread? = null
+    var listener: ((InstallState) -> Unit)? = null
+
+    private fun update(s: InstallState) { state = s; listener?.invoke(s) }
+    private fun step(index: Int, value: String, percent: Int = state.percent) {
+        val steps = state.steps.mapIndexed { i, st ->
+            if (i == index) st.copy(state = value) else st }
+        update(state.copy(steps = steps, percent = percent))
+    }
+
+    fun start(c: Context) {
+        if (state.running) return
+        AgentService.start(c)
+        update(InstallState(running = true))
+        thread = Thread {
+            try {
+                if (!Engine.installed(c)) {
+                    step(0, "berjalan", 0)
+                    AgentService.notifyProgress(c, "Mengunduh Ubuntu…", 0)
+                    val result = Engine.installUbuntu(c, { line ->
+                        if (line.contains("paket dasar")) step(1, "berjalan")
+                    }, { pct ->
+                        step(0, "berjalan", pct)
+                        AgentService.notifyProgress(c, "Mengunduh Ubuntu… $pct%", pct)
+                    })
+                    result.getOrThrow()
+                    step(0, "selesai", 100); step(1, "selesai")
+                } else {
+                    step(0, "selesai", 100)
+                    if (!Engine.basePackagesReady(c)) {
+                        step(1, "berjalan")
+                        check(Engine.ensureBasePackages(c) {}) {
+                            "Paket dasar gagal dipasang. Periksa koneksi lalu coba lagi." }
+                    }
+                    step(1, "selesai")
+                }
+                step(2, "berjalan")
+                AgentService.notifyProgress(c, "Memasang mesin agent…", -1)
+                check(Engine.installEngine(c) {}) { "Mesin agent gagal dipasang." }
+                step(2, "selesai")
+                step(3, "berjalan")
+                check(Runtime.startEngine(c) {}) { "Mesin terpasang tetapi belum menjawab." }
+                step(3, "selesai")
+                update(state.copy(running = false, done = true, error = null))
+                AgentService.notifyDone(c, "Mesin siap. Atur provider dan model di Pengaturan.")
+            } catch (e: Exception) {
+                val steps = state.steps.map {
+                    if (it.state == "berjalan") it.copy(state = "gagal") else it }
+                update(state.copy(running = false, steps = steps,
+                    error = e.message ?: "Install gagal"))
+                AgentService.notifyDone(c, "Install mesin gagal: ${e.message}")
+            }
+        }.apply { start() }
+    }
+
+    fun cancel() { Engine.installCancelled = true }
+}
+
+/** Bridge client to the single Sandalwood Engine process on localhost. */
 object Runtime {
-    @Volatile var routerProcess: Process? = null
-    @Volatile var busy: Boolean = false
+    const val ENGINE_PORT = 20129
+    @Volatile var engineProcess: Process? = null
 
-    fun routerUp(): Boolean = runCatching {
-        val conn = URL("http://127.0.0.1:20128/v1/models").openConnection() as HttpURLConnection
-        conn.connectTimeout = 1500; conn.readTimeout = 1500
-        conn.responseCode in 200..499
+    fun engineUp(): Boolean = runCatching {
+        val conn = URL("http://127.0.0.1:$ENGINE_PORT/health")
+            .openConnection() as HttpURLConnection
+        conn.connectTimeout = 1200; conn.readTimeout = 1200
+        conn.responseCode == 200
     }.getOrDefault(false)
 
-    fun fetchModels(): List<String> = runCatching {
-        val conn = URL("http://127.0.0.1:20128/v1/models").openConnection() as HttpURLConnection
-        conn.connectTimeout = 3000; conn.readTimeout = 5000
-        val text = conn.inputStream.bufferedReader().readText()
-        Regex(""""id"\s*:\s*"([^"]+)"""").findAll(text).map { it.groupValues[1] }.distinct().toList()
-    }.getOrDefault(emptyList())
-
-    fun startRouter(c: Context, onLine: (String) -> Unit): Boolean {
-        if (routerUp()) { onLine("9Router sudah jalan di port 20128"); return true }
+    fun startEngine(c: Context, onLine: (String) -> Unit): Boolean {
+        if (engineUp()) return true
+        if (!Engine.engineReady(c)) { onLine("Mesin belum terpasang"); return false }
         return runCatching {
-            val p = Engine.shell(c, "exec 9router")
-            routerProcess = p
-            Thread { runCatching { p.inputStream.bufferedReader().forEachLine { onLine(it) } } }.start()
-            repeat(60) { if (routerUp()) return true; Thread.sleep(1000) }
-            onLine("9Router belum menjawab setelah 60 detik")
+            val store = Store(c)
+            val p = Engine.shell(c, "exec python3 /root/sandalwood/engine.py",
+                mapOf("SANDALWOOD_TOKEN" to store.bridgeToken))
+            engineProcess = p
+            Thread { runCatching { p.inputStream.bufferedReader().forEachLine { } } }.start()
+            repeat(30) { if (engineUp()) return true; Thread.sleep(500) }
+            onLine("Mesin belum menjawab setelah 15 detik")
             false
-        }.getOrElse { onLine("9Router gagal start: ${it.message}"); false }
+        }.getOrElse { onLine("Mesin gagal start: ${it.message}"); false }
     }
 
-    fun installRouter(c: Context, onLine: (String) -> Unit): Boolean {
-        if (Engine.runShell(c, "command -v 9router >/dev/null && 9router --version || true", onLine) &&
-            File(Engine.rootfs(c), "usr/local/bin/9router").exists()) return true
-        onLine("Memasang Node.js dan 9Router…")
-        return Engine.runShell(c,
-            "export DEBIAN_FRONTEND=noninteractive; " +
-            "(command -v node >/dev/null || (apt-get update && apt-get install -y --no-install-recommends nodejs npm)) && " +
-            "node --version && npm install -g 9router && command -v 9router",
-            onLine)
+    private fun post(c: Context, path: String, body: JSONObject): JSONObject {
+        val conn = URL("http://127.0.0.1:$ENGINE_PORT$path")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 5000; conn.readTimeout = 30000
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("X-Sandalwood-Token", Store(c).bridgeToken)
+        conn.doOutput = true
+        conn.outputStream.use { it.write(body.toString().toByteArray()) }
+        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.readText() ?: "{}"
+        return JSONObject(text)
     }
 
-    fun hermesInstalled(c: Context): Boolean =
-        File(Engine.rootfs(c), "root/.local/bin/hermes").exists() ||
-        File(Engine.rootfs(c), "usr/local/bin/hermes").exists()
+    fun fetchModels(c: Context, provider: String, key: String): Result<List<String>> =
+        runCatching {
+            if (!startEngine(c) {}) error("Mesin belum jalan")
+            val r = post(c, "/models",
+                JSONObject().put("provider", provider).put("key", key))
+            if (r.has("error")) error(r.getString("error"))
+            val arr = r.getJSONArray("models")
+            List(arr.length()) { arr.getString(it) }
+        }
 
-    fun installHermes(c: Context, onLine: (String) -> Unit): Boolean {
-        if (hermesInstalled(c)) { onLine("Hermes sudah terpasang"); return true }
-        onLine("Memasang Hermes…")
-        val ok = Engine.runShell(c,
-            "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
-            onLine)
-        return ok && hermesInstalled(c)
+    fun approve(c: Context, requestId: String, approvalId: String, approved: Boolean) {
+        runCatching {
+            post(c, "/approve", JSONObject().put("requestId", requestId)
+                .put("approvalId", approvalId).put("approved", approved))
+        }
     }
 
-    fun configureHermes(c: Context, model: String, routerKey: String) {
-        val dir = File(Engine.rootfs(c), "root/.hermes"); dir.mkdirs()
-        File(dir, "config.yaml").writeText(HermesConfig.yaml(model))
-        File(dir, ".env").writeText("SANDALWOOD_ROUTER_KEY=$routerKey\n")
-        val ws = File(Engine.rootfs(c), "root/workspace"); ws.mkdirs()
-        File(ws, "AGENTS.md").writeText(SystemPrompt.TEXT)
+    fun stop(c: Context, requestId: String) {
+        runCatching { post(c, "/stop", JSONObject().put("requestId", requestId)) }
     }
 
-    fun askHermes(c: Context, prompt: String, approveDangerous: Boolean, onLine: (String) -> Unit): String {
-        val promptFile = File(Engine.rootfs(c), "root/workspace/.sandalwood-prompt.txt")
-        promptFile.parentFile?.mkdirs(); promptFile.writeText(prompt)
-        val yolo = if (approveDangerous) "--yolo " else ""
-        val out = StringBuilder()
-        Engine.runShell(c,
-            "cd /root/workspace && hermes $yolo chat -Q --query-file /root/workspace/.sandalwood-prompt.txt",
-            ) { line -> out.appendLine(line); onLine(line) }
-        return out.toString().trim()
+    data class Approval(val id: String, val command: String)
+
+    /** Streams one chat run. Callbacks run on the calling thread. */
+    fun chat(c: Context, store: Store, history: List<ChatMessage>,
+             onDelta: (String) -> Unit, onNote: (String) -> Unit,
+             onApproval: (String, Approval) -> Unit): Result<String> = runCatching {
+        if (!startEngine(c) { onNote(it) }) error("Mesin belum jalan. Periksa Pengaturan > Mesin.")
+        val requestId = UUID.randomUUID().toString()
+        val messages = JSONArray()
+        history.forEach { m ->
+            messages.put(JSONObject()
+                .put("role", if (m.role == "user") "user" else "assistant")
+                .put("content", m.text))
+        }
+        val body = JSONObject().put("requestId", requestId)
+            .put("system", SystemPrompt.TEXT)
+            .put("messages", messages).put("routes", store.routes())
+        val conn = URL("http://127.0.0.1:$ENGINE_PORT/chat")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 5000; conn.readTimeout = 0
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("X-Sandalwood-Token", store.bridgeToken)
+        conn.doOutput = true
+        conn.outputStream.use { it.write(body.toString().toByteArray()) }
+        check(conn.responseCode == 200) { "Mesin menolak chat (${conn.responseCode})" }
+        var failure: String? = null
+        conn.inputStream.bufferedReader().forEachLine { line ->
+            if (!line.startsWith("data:")) return@forEachLine
+            val event = runCatching { JSONObject(line.removePrefix("data:").trim()) }
+                .getOrNull() ?: return@forEachLine
+            when (event.optString("type")) {
+                "delta" -> onDelta(event.optString("text"))
+                "note", "tool" -> onNote(event.optString("text"))
+                "approval" -> onApproval(requestId,
+                    Approval(event.optString("id"), event.optString("command")))
+                "error" -> failure = event.optString("text")
+            }
+        }
+        failure?.let { error(it) }
+        requestId
     }
 }
 
@@ -92,18 +206,28 @@ class AgentService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("agent", "Agent", NotificationManager.IMPORTANCE_LOW))
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+        nm.createNotificationChannel(
+            NotificationChannel("agent", "Agent", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 3,
+            Intent(this, AgentService::class.java).setAction("stop"),
             PendingIntent.FLAG_IMMUTABLE)
+        if (intent?.action == "stop") {
+            Runtime.engineProcess?.destroy()
+            stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+            return START_NOT_STICKY
+        }
         val notif: Notification = NotificationCompat.Builder(this, "agent")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("Sandalwood Agent")
-            .setContentText("Ubuntu, 9Router, dan agent jalan di latar belakang")
-            .setContentIntent(open).setOngoing(true).build()
+            .setContentText("Mesin agent jalan di latar belakang")
+            .setContentIntent(open).setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "Berhenti", stop).build()
         if (Build.VERSION.SDK_INT >= 34)
             startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, notif)
-        Thread { if (Engine.installed(this)) Runtime.startRouter(this) {} }.start()
+        Thread { if (Engine.engineReady(this)) Runtime.startEngine(this) {} }.start()
         return START_STICKY
     }
     companion object {
@@ -111,14 +235,23 @@ class AgentService : Service() {
             val i = Intent(c, AgentService::class.java)
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
         }
-        fun notifyDone(c: Context, text: String) {
+        private fun notify(c: Context, id: Int, title: String, text: String,
+                           percent: Int = -1) {
             val nm = c.getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(NotificationChannel("done", "Selesai", NotificationManager.IMPORTANCE_DEFAULT))
-            val open = PendingIntent.getActivity(c, 1, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-            nm.notify(2, NotificationCompat.Builder(c, "done")
+            nm.createNotificationChannel(NotificationChannel(
+                "done", "Selesai", NotificationManager.IMPORTANCE_DEFAULT))
+            val open = PendingIntent.getActivity(c, 1,
+                Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            val b = NotificationCompat.Builder(c, "done")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("Agent selesai").setContentText(text.take(120))
-                .setContentIntent(open).setAutoCancel(true).build())
+                .setContentTitle(title).setContentText(text.take(160))
+                .setContentIntent(open).setAutoCancel(percent < 0)
+            if (percent >= 0) b.setProgress(100, percent, false).setOngoing(true)
+            nm.notify(id, b.build())
         }
+        fun notifyProgress(c: Context, text: String, percent: Int) =
+            notify(c, 4, "Menyiapkan mesin", text, percent)
+        fun notifyDone(c: Context, text: String) =
+            notify(c, 2, "Sandalwood Agent", text)
     }
 }
