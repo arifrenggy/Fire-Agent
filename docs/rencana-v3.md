@@ -1,5 +1,12 @@
 # Rencana v3: Hermes CLI asli + 9Router asli, layar Android
 
+> **Dibatalkan 23 Desember 2026.** Arif memutuskan 9Router tidak usah
+> dipasang atau dijalankan; fitur provider dan model ditiru native di
+> aplikasi dan mesin. Sejak 0.2.8 proses, paket, data, dan secret
+> 9Router lama dihapus sekali saat aplikasi pertama jalan sesudah
+> update. Dokumen di bawah ini catatan sejarah rencana yang dibatalkan,
+> bukan arah pembangunan sekarang.
+
 23 Des 2026. Menggantikan bagian mesin di planning v2 (`handover-fire-agent.txt`).
 Aturan lain di handover tetap berlaku.
 

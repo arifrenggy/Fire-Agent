@@ -59,17 +59,16 @@ class CoreTest {
         assertEquals(listOf("2000", "3000", "1000"), kept.map { it.id })
     }
     @Test fun installStepsCoverPopup() {
-        assertEquals(5, InstallState.defaultSteps().size)
+        assertEquals(listOf("Mengunduh Ubuntu", "Memasang paket dasar",
+            "Memasang mesin agent", "Memeriksa mesin"),
+            InstallState.defaultSteps().map { it.label })
     }
-    @Test fun freeModelCandidatesPreferFreeSuffix() {
-        val models = listOf("oc/some-model", "groq/llama-3.3-70b", "oc/deepseek-v4-flash-free")
-        assertEquals(listOf("oc/deepseek-v4-flash-free", "oc/some-model"),
-            NineRouter.freeCandidates(models))
-        assertTrue(NineRouter.freeCandidates(listOf("groq/llama")).isEmpty())
-    }
-    @Test fun nineRouterErrorTextReadsNestedError() {
-        // org.json is stubbed in local unit tests, so only the plain-text
-        // fallback is asserted here; nested parsing is exercised on device.
-        assertEquals("plain failure", NineRouter.errorText("plain failure"))
+    @Test fun legacyCleanupRemovesGatewayButInstallsNothing() {
+        val script = LegacyGatewayCleanup.script
+        assertTrue(script.contains("rm -rf"))
+        assertFalse(script.contains("npm install"))
+        assertFalse(script.contains("custom-server.js &"))
+        // Node.js is a general runtime and stays.
+        assertFalse(script.contains("/usr/local/bin/node"))
     }
 }

@@ -20,11 +20,11 @@ done.
   list load automatically when the page opens; tap a model to save it,
   search the list, and set a backup route for when the first provider
   hits its limit. The switch is shown in chat, not hidden.
-- **9Router included, no separate install.** The machine install popup
-  also installs Node.js 22 and 9Router and starts it on localhost with
-  the background service. Its status, connected providers, models, and
-  combos load automatically on the Provider & Model page. Feature
-  inventory and screen status: [docs/9router-features.md](docs/9router-features.md).
+- **No separate gateway.** Provider status, model listing, routing, and
+  backup-route fallback are imitated natively in the app and engine.
+  Nothing else is installed or started for them. Updating from 0.2.7 or
+  earlier removes the old separate gateway process, its package, its
+  data folder, and its stored secrets once, on first start.
 - **A real terminal.** A PTY terminal into the same Ubuntu, for watching
   the agent work or taking over yourself. Antigravity CLI signs in there
   with `agy`; its Google login is not an API key, so chat models come
@@ -48,8 +48,8 @@ install it. Updates install in place, so Ubuntu and chats stay.
 First run:
 
 1. Open the app. After the loading screen, the machine install popup runs
-   on its own: Ubuntu, base tools, the agent engine, and 9Router. Wait
-   for the five steps to finish.
+   on its own: Ubuntu, base tools, and the agent engine. Wait for the
+   four steps to finish.
 2. Open **Pengaturan > Provider & Model**, pick Groq, OpenRouter, or
    OpenCode, paste your API key, and save. Status and the model list
    load automatically; tap a model to pick it. A backup provider and
@@ -65,8 +65,9 @@ First run:
   memory while chatting. Do not tunnel it to the public internet.
 - The model runs at your provider. The phone runs the agent, its
   terminal, and the gateway, not the model.
-- The full Hermes and 9Router upstream trees are not shipped to the
-  phone. The engine keeps their planned pathways in one small process;
+- The full Hermes upstream tree is not shipped to the phone, and no
+  separate gateway package is installed. The engine keeps the planned
+  agent and provider pathways in one small process;
   see [docs/ENGINE.md](docs/ENGINE.md).
 
 ## Build from source

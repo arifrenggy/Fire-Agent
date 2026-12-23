@@ -122,9 +122,7 @@ fun App() {
         kotlinx.coroutines.delay(900)
         loading = false
         engineReady = Engine.engineReady(ctx)
-        // 9Router is part of the machine: an update that predates it
-        // gets the same automatic install popup, no separate install.
-        if (!engineReady || !NineRouter.installed(ctx)) {
+        if (!engineReady) {
             showInstall = true; Installer.start(ctx)
         } else AgentService.start(ctx)
     }
@@ -296,7 +294,7 @@ fun EmptyState(title: String, body: String) {
 
 
 /** Scrollable, selectable process log with a copy button. Shared by the
- *  machine install popup and the stage-0 9Router card. */
+ *  machine install popup. */
 @Composable
 fun LogPanel(lines: List<String>) {
     val ctx = LocalContext.current
@@ -328,8 +326,8 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
         text = {
             var showLog by remember { mutableStateOf(false) }
             Column {
-                Text("Ubuntu, mesin agent, dan 9Router dipasang otomatis di HP ini. " +
-                    "Sekitar 105 MB lebih, sekali saja.", color = Dim)
+                Text("Ubuntu diunduh sekitar 30 MB, lalu paket dasar dan " +
+                    "mesin agent dipasang otomatis di HP ini, sekali saja.", color = Dim)
                 Spacer(Modifier.height(16.dp))
                 state.steps.forEach { step ->
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
@@ -653,7 +651,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         when (page) {
-            SettingsPage.ProviderModel -> ProviderModelSettings(store, onReinstall)
+            SettingsPage.ProviderModel -> ProviderModelSettings(store)
             SettingsPage.Engine -> {
                 SettingsCard {
                     SettingsRow("●", "Status mesin",
@@ -666,12 +664,10 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     SettingsRow("↻", "Pasang / periksa ulang mesin",
                         "Popup install berjalan otomatis") { onReinstall() }
                 }
-                Text("9Router terpasang otomatis bersama mesin dan jalan di " +
-                    "latar belakang; tidak ada install terpisah. Chat masih " +
-                    "memakai Fire Engine sampai satu model gratis menjawab " +
-                    "lewat 9Router di HP ini.",
+                Text("Satu proses mesin di latar belakang. Provider dan " +
+                    "model diatur native di halaman Provider & Model; " +
+                    "tidak ada gateway terpisah yang dipasang atau dijalankan.",
                     color = Dim, modifier = Modifier.padding(20.dp))
-                NineRouterCard()
             }
             SettingsPage.Permissions -> {
                 SettingsCard {
@@ -714,159 +710,16 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
     }
 }
 
-/** Plan v3 stage 0, run by Arif on the phone: install the real 9Router,
- *  start it on localhost only, log in, make the local key, list models,
- *  and prove one free model answers. While a step runs the card shows a
- *  loading bar, the install stage checklist, and a Lihat log button. */
-@Composable
-fun NineRouterCard() {
-    val ctx = LocalContext.current
-    var busy by remember { mutableStateOf(false) }
-    var action by remember { mutableStateOf("") }
-    var stage by remember { mutableStateOf("") }
-    val store = remember { Store(ctx) }
-    var installedNow by remember { mutableStateOf(NineRouter.installed(ctx)) }
-    var status by remember { mutableStateOf(
-        store.stage0Status.ifBlank {
-            if (installedNow) "9Router ${NineRouter.VERSION} terpasang, belum jalan"
-            else "9Router belum terpasang"
-        }) }
-    var logLines by remember { mutableStateOf(
-        store.stage0Log.lines().filter { it.isNotBlank() }) }
-    // up() is a network call: never on the main thread, where Android
-    // would throw and the status would silently read as not running.
-    LaunchedEffect(Unit) {
-        // Status loads itself when the page opens: installed, running,
-        // providers, models, combos. No button to press first.
-        thread {
-            installedNow = NineRouter.installed(ctx)
-            if (installedNow) {
-                status = "Memuat status 9Router…"
-                NineRouter.autoStatus(ctx).fold(
-                    { status = it; store.stage0Status = it },
-                    { status = "9Router terpasang · ${it.message}" })
-            } else {
-                status = "9Router belum terpasang; dipasang otomatis " +
-                    "bersama mesin dari popup install."
-            }
-        }
-    }
-    var showLog by remember { mutableStateOf(false) }
-    var visitedStages by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val installStages = listOf(
-        "Memeriksa Node.js yang sudah ada", "Mengunduh Node.js 22 LTS ARM64",
-        "Memverifikasi checksum Node.js", "Mengekstrak Node.js",
-        "Memasang 9Router ${NineRouter.VERSION} (sekitar 75 MB)",
-        "Memeriksa versi 9Router", "Selesai")
-    fun run(label: String, block: ((String) -> Unit) -> String) {
-        if (busy) return
-        busy = true; action = label; stage = ""; status = "$label…"
-        visitedStages = emptySet()
-        showLog = true
-        thread {
-            val lines = mutableListOf<String>()
-            val result = runCatching { block { line ->
-                val clean = line.trim()
-                if (clean.startsWith("[tahap]")) {
-                    stage = clean.removePrefix("[tahap]").trim()
-                    visitedStages = visitedStages + stage
-                }
-                if (clean.isNotBlank()) {
-                    lines += clean.take(240)
-                    logLines = lines.takeLast(200)
-                    store.stage0Log = logLines.joinToString("\n")
-                }
-            } }
-            status = result.getOrElse { it.message ?: "$label gagal" }
-            store.stage0Status = status
-            installedNow = NineRouter.installed(ctx)
-            if (result.isSuccess) stage = "Selesai"
-            busy = false
-        }
-    }
-    SettingsCard {
-        SettingsRow("⬢", "9Router · status otomatis",
-            "Status: " + when {
-                busy -> "$action… ${stage.ifBlank { "berjalan" }}"
-                installedNow -> "terpasang · $status"
-                else -> "belum terpasang · $status"
-            })
-        if (busy) {
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(18.dp), color = Dim, strokeWidth = 2.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Text(stage.ifBlank { "$action…" }, fontSize = 14.sp)
-                }
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(Modifier.fillMaxWidth(), color = Ink, trackColor = Bubble)
-                if (action == "Memasang 9Router") {
-                    Spacer(Modifier.height(10.dp))
-                    val at = installStages.indexOf(stage)
-                    installStages.forEachIndexed { i, name ->
-                        Row(Modifier.padding(vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text(when {
-                                i == at && stage != "Selesai" -> "…"
-                                name in visitedStages && i < at -> "✓"
-                                stage == "Selesai" && name in visitedStages -> "✓"
-                                i < at -> "–"
-                                else -> "○"
-                            }, Modifier.width(28.dp), color = Dim)
-                            Text(name, color = if (i == at) Ink else Dim, fontSize = 14.sp)
-                        }
-                    }
-                }
-            }
-        }
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("▶", "Jalankan & periksa",
-            "Hanya 127.0.0.1, password acak, kunci lokal otomatis") {
-            run("Menjalankan 9Router") { onLine ->
-                check(NineRouter.start(ctx, onLine)) { "9Router belum jalan. Lihat log di bawah." }
-                val cookie = NineRouter.login(ctx).getOrThrow()
-                onLine("Login API berhasil")
-                val key = NineRouter.localKey(ctx, cookie).getOrThrow()
-                onLine("Kunci lokal siap")
-                val providers = NineRouter.providerCount(cookie).getOrDefault(-1)
-                val models = NineRouter.models(key).getOrThrow()
-                onLine("Model terbaca: ${models.size}")
-                "9Router jalan · provider tersambung: " +
-                    (if (providers >= 0) "$providers" else "tidak terbaca") +
-                    " · model: ${models.size}"
-            }
-        }
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("✓", "Uji satu model gratis",
-            "Syarat tahap 0 lulus sebelum mesin diganti") {
-            run("Menguji model gratis") { onLine ->
-                check(NineRouter.start(ctx, onLine)) { "9Router belum jalan. Lihat log di bawah." }
-                val cookie = NineRouter.login(ctx).getOrThrow()
-                val key = NineRouter.localKey(ctx, cookie).getOrThrow()
-                val models = NineRouter.models(key).getOrThrow()
-                "Tahap 0 lulus · " + NineRouter.testFreeModel(key, models, onLine).getOrThrow()
-            }
-        }
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("☰", if (showLog) "Sembunyikan log" else "Lihat log",
-            if (logLines.isEmpty()) "Log proses tampil di sini saat langkah berjalan"
-            else "${logLines.size} baris log terakhir") { showLog = !showLog }
-    }
-    if (showLog)
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            LogPanel(logLines)
-        }
-}
-
 /**
  * Provider and model on one page, status loaded automatically: opening
  * the page (or switching provider, or saving a key) checks the
  * connection and reads the model list without a separate test/read
- * button. Tapping a provider or a model saves it at once. The 9Router
- * card at the bottom loads its own status the same way.
+ * button. Tapping a provider or a model saves it at once. The
+ * provider/model behaviour is imitated natively; no separate gateway
+ * process is installed or started.
  */
 @Composable
-fun ProviderModelSettings(store: Store, onReinstall: () -> Unit) {
+fun ProviderModelSettings(store: Store) {
     val ctx = LocalContext.current
     var selected by remember { mutableStateOf(store.provider) }
     var keyText by remember { mutableStateOf("") }
@@ -877,8 +730,6 @@ fun ProviderModelSettings(store: Store, onReinstall: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
-    var routerStatus by remember { mutableStateOf("Memuat status 9Router…") }
-    var combos by remember { mutableStateOf<List<String>>(emptyList()) }
     val provider = Provider.entries.firstOrNull { it.id == selected } ?: Provider.Groq
 
     fun autoLoad(providerId: String) {
@@ -911,23 +762,6 @@ fun ProviderModelSettings(store: Store, onReinstall: () -> Unit) {
     }
 
     LaunchedEffect(selected) { autoLoad(selected) }
-    LaunchedEffect(Unit) {
-        thread {
-            if (!NineRouter.installed(ctx)) {
-                routerStatus = "9Router belum terpasang; dipasang otomatis " +
-                    "bersama mesin. Ketuk Pasang ulang mesin di halaman Mesin."
-            } else {
-                NineRouter.autoStatus(ctx).fold(
-                    { routerStatus = it },
-                    { routerStatus = "9Router terpasang · ${it.message}" })
-                runCatching {
-                    val cookie = NineRouter.login(ctx).getOrThrow()
-                    combos = NineRouter.combos(cookie).getOrDefault(emptyList())
-                }
-            }
-        }
-    }
-
     Text("Provider", fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     SettingsCard {
@@ -1039,20 +873,6 @@ fun ProviderModelSettings(store: Store, onReinstall: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
     }
 
-    Text("9Router", fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
-    SettingsCard {
-        SettingsRow("⬢", "Status 9Router", routerStatus)
-        combos.forEach { combo ->
-            HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-            SettingsRow("◇", "Combo", combo)
-        }
-        if (!NineRouter.installed(ctx)) {
-            HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-            SettingsRow("↻", "Pasang bersama mesin",
-                "Popup install memasang Ubuntu, mesin, dan 9Router") { onReinstall() }
-        }
-    }
     Text("API key disimpan terenkripsi dengan Android Keystore dan hanya " +
         "diberikan ke mesin lokal saat chat berjalan.",
         color = Dim, fontSize = 13.sp, modifier = Modifier.padding(20.dp))

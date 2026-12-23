@@ -40,14 +40,18 @@ data class InstallState(
             InstallStep("Mengunduh Ubuntu"),
             InstallStep("Memasang paket dasar"),
             InstallStep("Memasang mesin agent"),
-            InstallStep("Memasang 9Router"),
             InstallStep("Memeriksa mesin"),
         )
         fun fromJson(text: String): InstallState = runCatching {
             val o = JSONObject(text)
             val states = o.getJSONArray("stepStates")
+            // Versions up to 0.2.7 persisted five steps; the removed
+            // gateway step sat at index 3, so the check step moves up.
+            val mapped = if (states.length() == 5)
+                listOf(0, 1, 2, 4).map { states.getString(it) }
+            else List(states.length()) { states.getString(it) }
             val steps = defaultSteps().mapIndexed { i, st ->
-                if (i < states.length()) st.copy(state = states.getString(i)) else st }
+                if (i < mapped.size) st.copy(state = mapped[i]) else st }
             InstallState(steps = steps, percent = o.optInt("percent", -1),
                 downloadText = o.optString("downloadText").ifBlank { null },
                 error = o.optString("error").ifBlank { null },
@@ -134,25 +138,9 @@ object Installer {
                 AgentService.notifyProgress(c, "Memasang mesin agent…", -1)
                 check(Engine.installEngine(c) { log(it) }) { "Mesin agent gagal dipasang." }
                 step(2, "selesai")
-                // 9Router is part of the machine, not a separate install
-                // the user must find and run by hand: Node 22 + 9Router
-                // install here, in the same popup, and start with the
-                // background service from then on.
                 step(3, "berjalan")
-                AgentService.notifyProgress(c, "Memasang 9Router…", -1)
-                if (NineRouter.installed(c)) {
-                    log("9Router ${NineRouter.VERSION} sudah terpasang")
-                } else {
-                    check(NineRouter.install(c) { log(it) }) {
-                        "9Router gagal dipasang. Periksa koneksi lalu coba lagi; " +
-                        "Ubuntu dan mesin agent tidak diunduh ulang." }
-                }
-                check(NineRouter.start(c) { log(it) }) {
-                    "9Router terpasang tetapi belum menjawab." }
-                step(3, "selesai")
-                step(4, "berjalan")
                 check(Runtime.startEngine(c) { log(it) }) { "Mesin terpasang tetapi belum menjawab." }
-                step(4, "selesai")
+                step(3, "selesai")
                 log("Mesin siap")
                 update(state.copy(running = false, done = true, error = null))
                 AgentService.notifyDone(c, "Mesin siap. Atur provider dan model di Pengaturan.")
@@ -355,6 +343,50 @@ object Runtime {
     }
 }
 
+/**
+ * One-time removal of the separate gateway process that versions up to
+ * 0.2.7 installed (9Router plus its data and stored secrets). Provider
+ * and model features stay, imitated natively in the app and engine;
+ * only the extra install and process go. Node.js itself is kept: it is
+ * a general runtime the agent may use, not part of the gateway.
+ */
+object LegacyGatewayCleanup {
+    /** Shell that stops only processes belonging to the removed
+     *  package (matched by command line or working directory), then
+     *  deletes the package, its launcher link, and its data folder.
+     *  The name is assembled from fragments so this shell's own
+     *  command line never matches itself. */
+    val script: String = """
+        q=9rou; q=${'$'}{q}ter
+        pkg=/usr/local/lib/node_modules/${'$'}q
+        stop_legacy() {
+          for d in /proc/[0-9]*; do
+            cmd=${'$'}(tr '\0' ' ' < "${'$'}d/cmdline" 2>/dev/null)
+            cwd=${'$'}(readlink "${'$'}d/cwd" 2>/dev/null)
+            case "${'$'}cmd|${'$'}cwd" in
+              *"/node_modules/${'$'}q/"*|*"/bin/${'$'}q"*|*"/.${'$'}q/"*|*"custom-server.js|${'$'}pkg/app"*)
+                kill "-${'$'}1" "${'$'}{d#/proc/}" 2>/dev/null || true ;;
+            esac
+          done
+        }
+        stop_legacy TERM
+        sleep 1
+        stop_legacy KILL
+        rm -rf "${'$'}pkg" "/root/.${'$'}q"
+        rm -f "/usr/local/bin/${'$'}q"
+        test ! -e "${'$'}pkg" && test ! -e "/root/.${'$'}q"
+    """.trimIndent()
+
+    fun run(c: Context): Boolean {
+        val store = Store(c)
+        if (store.legacyGatewayRemoved) return true
+        if (Engine.installed(c) && !Engine.runShell(c, script) {}) return false
+        store.clearLegacyGatewayPrefs()
+        store.legacyGatewayRemoved = true
+        return true
+    }
+}
+
 class AgentService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -367,11 +399,9 @@ class AgentService : Service() {
             Intent(this, AgentService::class.java).setAction("stop"),
             PendingIntent.FLAG_IMMUTABLE)
         if (intent?.action == "stop") {
-            // Berhenti stops both background processes, not just the
-            // engine this app process happens to remember (audit 13).
             Thread {
                 Runtime.stopEngineProcess(this)
-                NineRouter.stop(this)
+                LegacyGatewayCleanup.run(this)
             }.start()
             stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
             return START_NOT_STICKY
@@ -386,9 +416,8 @@ class AgentService : Service() {
             startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, notif)
         Thread {
+            LegacyGatewayCleanup.run(this)
             if (Engine.engineReady(this)) Runtime.startEngine(this) {}
-            // 9Router runs with the machine; no separate start step.
-            if (NineRouter.installed(this)) NineRouter.start(this) {}
         }.start()
         return START_STICKY
     }

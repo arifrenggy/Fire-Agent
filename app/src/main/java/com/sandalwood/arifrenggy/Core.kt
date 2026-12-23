@@ -180,21 +180,22 @@ class Store(c: Context) {
         get() = prefs.getString("fallbackModel", "") ?: ""
         set(v) = prefs.edit().putString("fallbackModel", v).apply()
 
-    /** Last stage-0 result and log, so install status survives leaving
-     *  the page or closing the app instead of resetting to blank. */
-    var stage0Status: String
-        get() = prefs.getString("stage0Status", "") ?: ""
-        set(v) = prefs.edit().putString("stage0Status", v).apply()
-    var stage0Log: String
-        get() = prefs.getString("stage0Log", "") ?: ""
-        set(v) = prefs.edit().putString("stage0Log", v).apply()
+    /** One-time migration marker: versions up to 0.2.7 installed a
+     *  separate 9Router process. It is removed once, on first start
+     *  after updating; provider/model features are native now. */
+    var legacyGatewayRemoved: Boolean
+        get() = prefs.getBoolean("legacy-gateway-removed-v1", false)
+        set(v) = prefs.edit().putBoolean("legacy-gateway-removed-v1", v).apply()
 
-    /** 9Router's password lives in its own stored hash, so it must not
-     *  be passed through INITIAL_PASSWORD (readable from the agent's
-     *  terminal) on later starts. */
-    var nineRouterPasswordStored: Boolean
-        get() = prefs.getBoolean("9router-password-stored", false)
-        set(v) = prefs.edit().putBoolean("9router-password-stored", v).apply()
+    /** Drop every preference that only existed for the removed
+     *  process, including its encrypted password and local key. */
+    fun clearLegacyGatewayPrefs() {
+        prefs.edit()
+            .remove("stage0Status").remove("stage0Log")
+            .remove("9router-password-stored")
+            .remove("key-9router-password").remove("key-9router-local-key")
+            .apply()
+    }
 
     /** Which chat was open last, so reopening the app returns to it
      *  instead of whichever session happens to sort first. */
