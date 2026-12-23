@@ -59,7 +59,7 @@ class CoreTest {
         assertEquals(listOf("2000", "3000", "1000"), kept.map { it.id })
     }
     @Test fun installStepsCoverPopup() {
-        assertEquals(4, InstallState.defaultSteps().size)
+        assertEquals(5, InstallState.defaultSteps().size)
     }
     @Test fun freeModelCandidatesPreferFreeSuffix() {
         val models = listOf("oc/some-model", "groq/llama-3.3-70b", "oc/deepseek-v4-flash-free")

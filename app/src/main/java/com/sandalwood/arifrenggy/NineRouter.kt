@@ -246,6 +246,36 @@ object NineRouter {
         }
     }
 
+    /** Combo names with their model counts, from 9Router's own API
+     *  (GET /api/combos). Shown on the merged Provider & Model page. */
+    fun combos(cookie: String): Result<List<String>> = runCatching {
+        val r = request("GET", "/api/combos", cookie = cookie)
+        check(r.code in 200..299) { "Daftar combo gagal (${r.code}): ${errorText(r.text)}" }
+        val arr = JSONObject(r.text).optJSONArray("combos") ?: JSONArray()
+        List(arr.length()) { i ->
+            val combo = arr.getJSONObject(i)
+            val count = combo.optJSONArray("models")?.length() ?: 0
+            "${combo.optString("name")} · $count model"
+        }
+    }
+
+    /** One-call auto status for the settings page: starts 9Router if
+     *  needed, logs in, ensures the local key, and reads provider,
+     *  model, and combo counts. No manual steps for the user. */
+    fun autoStatus(c: Context, onLine: (String) -> Unit = {}): Result<String> =
+        runCatching {
+            check(installed(c)) { "9Router belum terpasang" }
+            check(start(c, onLine)) { "9Router belum jalan" }
+            val cookie = login(c).getOrThrow()
+            val key = localKey(c, cookie).getOrThrow()
+            val providers = providerCount(cookie).getOrDefault(-1)
+            val models = models(key).getOrThrow()
+            val combos = combos(cookie).getOrDefault(emptyList())
+            "9Router jalan · provider tersambung: " +
+                (if (providers >= 0) "$providers" else "tidak terbaca") +
+                " · model: ${models.size} · combo: ${combos.size}"
+        }
+
     fun models(localKey: String): Result<List<String>> = runCatching {
         val r = request("GET", "/v1/models", bearer = localKey)
         check(r.code in 200..299) { "Daftar model gagal (${r.code}): ${errorText(r.text)}" }

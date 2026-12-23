@@ -83,7 +83,7 @@ enum class Page(val label: String, val glyph: String) {
     Chat("Chat", "●"), Terminal("Terminal", "›_"), Settings("Pengaturan", "⚙")
 }
 enum class SettingsPage(val label: String) {
-    Home("Pengaturan"), Provider("Provider & API key"), Model("Model"),
+    Home("Pengaturan"), ProviderModel("Provider & Model"),
     Engine("Mesin"), Permissions("Izin"), About("Tentang")
 }
 
@@ -122,8 +122,11 @@ fun App() {
         kotlinx.coroutines.delay(900)
         loading = false
         engineReady = Engine.engineReady(ctx)
-        if (!engineReady) { showInstall = true; Installer.start(ctx) }
-        else AgentService.start(ctx)
+        // 9Router is part of the machine: an update that predates it
+        // gets the same automatic install popup, no separate install.
+        if (!engineReady || !NineRouter.installed(ctx)) {
+            showInstall = true; Installer.start(ctx)
+        } else AgentService.start(ctx)
     }
     if (loading) {
         Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
@@ -227,7 +230,7 @@ fun App() {
                     Page.Chat -> ChatScreen(store, sessions, currentId, engineReady,
                         onMenu = { scope.launch { drawer.open() } },
                         onNewChat = { newChat() },
-                        onOpenSettings = { page = Page.Settings; settingsPage = SettingsPage.Provider },
+                        onOpenSettings = { page = Page.Settings; settingsPage = SettingsPage.ProviderModel },
                         onSessionsChanged = { sessions = store.loadSessions() })
                     Page.Terminal -> {
                         AppTopBar("Terminal") { scope.launch { drawer.open() } }
@@ -325,8 +328,8 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
         text = {
             var showLog by remember { mutableStateOf(false) }
             Column {
-                Text("Ubuntu dan mesin agent dipasang otomatis di HP ini. " +
-                    "Sekitar 30 MB plus paket dasar, sekali saja.", color = Dim)
+                Text("Ubuntu, mesin agent, dan 9Router dipasang otomatis di HP ini. " +
+                    "Sekitar 105 MB lebih, sekali saja.", color = Dim)
                 Spacer(Modifier.height(16.dp))
                 state.steps.forEach { step ->
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
@@ -620,12 +623,11 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     else "Belum terpasang lengkap")
             }
             SettingsCard {
-                SettingsRow("⚿", "Provider & API key",
-                    Provider.entries.firstOrNull { it.id == store.provider }?.label ?: store.provider) {
-                    onNavigate(SettingsPage.Provider) }
-                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-                SettingsRow("◇", "Model", store.model.ifBlank { "Belum dipilih" }) {
-                    onNavigate(SettingsPage.Model) }
+                val providerLabel = Provider.entries
+                    .firstOrNull { it.id == store.provider }?.label ?: store.provider
+                SettingsRow("⚿", "Provider & Model",
+                    providerLabel + " · " + store.model.ifBlank { "model belum dipilih" }) {
+                    onNavigate(SettingsPage.ProviderModel) }
             }
             SettingsCard {
                 SettingsRow("▣", "Mesin", "Ubuntu, status, pasang ulang") {
@@ -651,8 +653,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         when (page) {
-            SettingsPage.Provider -> ProviderSettings(store)
-            SettingsPage.Model -> ModelSettings(store)
+            SettingsPage.ProviderModel -> ProviderModelSettings(store, onReinstall)
             SettingsPage.Engine -> {
                 SettingsCard {
                     SettingsRow("●", "Status mesin",
@@ -665,12 +666,12 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     SettingsRow("↻", "Pasang / periksa ulang mesin",
                         "Popup install berjalan otomatis") { onReinstall() }
                 }
-                Text("Chat masih memakai Fire Engine. Rencana v3 menggantinya " +
-                    "dengan Hermes asli + 9Router asli, sesudah uji tahap 0 di " +
-                    "bawah ini lulus di HP ini: 9Router terpasang dan satu " +
-                    "model gratis menjawab.",
+                Text("9Router terpasang otomatis bersama mesin dan jalan di " +
+                    "latar belakang; tidak ada install terpisah. Chat masih " +
+                    "memakai Fire Engine sampai satu model gratis menjawab " +
+                    "lewat 9Router di HP ini.",
                     color = Dim, modifier = Modifier.padding(20.dp))
-                NineRouterStage0()
+                NineRouterCard()
             }
             SettingsPage.Permissions -> {
                 SettingsCard {
@@ -718,7 +719,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
  *  and prove one free model answers. While a step runs the card shows a
  *  loading bar, the install stage checklist, and a Lihat log button. */
 @Composable
-fun NineRouterStage0() {
+fun NineRouterCard() {
     val ctx = LocalContext.current
     var busy by remember { mutableStateOf(false) }
     var action by remember { mutableStateOf("") }
@@ -735,12 +736,19 @@ fun NineRouterStage0() {
     // up() is a network call: never on the main thread, where Android
     // would throw and the status would silently read as not running.
     LaunchedEffect(Unit) {
+        // Status loads itself when the page opens: installed, running,
+        // providers, models, combos. No button to press first.
         thread {
             installedNow = NineRouter.installed(ctx)
-            if (NineRouter.up())
-                status = "9Router jalan di 127.0.0.1:${NineRouter.PORT}"
-            else if (installedNow && store.stage0Status.isBlank())
-                status = "9Router ${NineRouter.VERSION} terpasang, belum jalan"
+            if (installedNow) {
+                status = "Memuat status 9Router…"
+                NineRouter.autoStatus(ctx).fold(
+                    { status = it; store.stage0Status = it },
+                    { status = "9Router terpasang · ${it.message}" })
+            } else {
+                status = "9Router belum terpasang; dipasang otomatis " +
+                    "bersama mesin dari popup install."
+            }
         }
     }
     var showLog by remember { mutableStateOf(false) }
@@ -772,12 +780,12 @@ fun NineRouterStage0() {
             status = result.getOrElse { it.message ?: "$label gagal" }
             store.stage0Status = status
             installedNow = NineRouter.installed(ctx)
-            if (result.isSuccess && label == "Memasang 9Router") stage = "Selesai"
+            if (result.isSuccess) stage = "Selesai"
             busy = false
         }
     }
     SettingsCard {
-        SettingsRow("⬢", "Uji tahap 0 · 9Router asli",
+        SettingsRow("⬢", "9Router · status otomatis",
             "Status: " + when {
                 busy -> "$action… ${stage.ifBlank { "berjalan" }}"
                 installedNow -> "terpasang · $status"
@@ -809,15 +817,6 @@ fun NineRouterStage0() {
                         }
                     }
                 }
-            }
-        }
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("↓", "Pasang Node 22 + 9Router ${NineRouter.VERSION}",
-            if (busy) "Sedang berjalan, tunggu sampai selesai"
-            else "Unduhan sekitar 75 MB lebih, pakai data seluler") {
-            run("Memasang 9Router") { onLine ->
-                check(NineRouter.install(ctx, onLine)) { "9Router gagal dipasang. Lihat log di bawah." }
-                "9Router ${NineRouter.VERSION} terpasang"
             }
         }
         HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
@@ -859,13 +858,78 @@ fun NineRouterStage0() {
         }
 }
 
+/**
+ * Provider and model on one page, status loaded automatically: opening
+ * the page (or switching provider, or saving a key) checks the
+ * connection and reads the model list without a separate test/read
+ * button. Tapping a provider or a model saves it at once. The 9Router
+ * card at the bottom loads its own status the same way.
+ */
 @Composable
-fun ProviderSettings(store: Store) {
+fun ProviderModelSettings(store: Store, onReinstall: () -> Unit) {
+    val ctx = LocalContext.current
     var selected by remember { mutableStateOf(store.provider) }
     var keyText by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf(store.model) }
+    var fallbackProvider by remember { mutableStateOf(store.fallbackProvider) }
+    var fallbackModel by remember { mutableStateOf(store.fallbackModel) }
+    var models by remember { mutableStateOf<List<String>>(emptyList()) }
+    var query by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
-    val ctx = LocalContext.current
-    val provider = Provider.entries.first { it.id == selected }
+    var loading by remember { mutableStateOf(false) }
+    var routerStatus by remember { mutableStateOf("Memuat status 9Router…") }
+    var combos by remember { mutableStateOf<List<String>>(emptyList()) }
+    val provider = Provider.entries.firstOrNull { it.id == selected } ?: Provider.Groq
+
+    fun autoLoad(providerId: String) {
+        val p = Provider.entries.firstOrNull { it.id == providerId } ?: return
+        if (!p.needsKey) {
+            models = emptyList(); loading = false
+            status = p.hint
+            return
+        }
+        if (!store.hasKey(p.id)) {
+            models = emptyList(); loading = false
+            status = "Belum ada API key ${p.label}. Tempel lalu simpan; " +
+                "status dan daftar model dimuat otomatis."
+            return
+        }
+        loading = true
+        status = "Memuat status ${p.label}…"
+        thread {
+            val r = Runtime.fetchModels(ctx, p.id, store.apiKey(p.id))
+            // A slow answer for a provider the user already left must
+            // not overwrite the current provider's status.
+            if (selected == p.id) {
+                models = r.getOrDefault(emptyList())
+                status = r.fold(
+                    { "Tersambung ke ${p.label}. ${it.size} model terbaca; ketuk untuk memilih." },
+                    { "Gagal tersambung ke ${p.label}: ${it.message}" })
+                loading = false
+            }
+        }
+    }
+
+    LaunchedEffect(selected) { autoLoad(selected) }
+    LaunchedEffect(Unit) {
+        thread {
+            if (!NineRouter.installed(ctx)) {
+                routerStatus = "9Router belum terpasang; dipasang otomatis " +
+                    "bersama mesin. Ketuk Pasang ulang mesin di halaman Mesin."
+            } else {
+                NineRouter.autoStatus(ctx).fold(
+                    { routerStatus = it },
+                    { routerStatus = "9Router terpasang · ${it.message}" })
+                runCatching {
+                    val cookie = NineRouter.login(ctx).getOrThrow()
+                    combos = NineRouter.combos(cookie).getOrDefault(emptyList())
+                }
+            }
+        }
+    }
+
+    Text("Provider", fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     SettingsCard {
         Provider.entries.forEachIndexed { i, p ->
             if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
@@ -874,10 +938,18 @@ fun ProviderSettings(store: Store) {
                     !p.needsKey -> "Login lewat Terminal"
                     store.hasKey(p.id) -> "API key tersimpan terenkripsi"
                     else -> "Belum ada API key"
-                }) { selected = p.id; keyText = ""; status = "" }
+                }) {
+                if (selected != p.id) {
+                    selected = p.id; keyText = ""; query = ""
+                    // Tapping a provider saves it at once; a model from
+                    // the old provider must not ride along.
+                    if (store.provider != p.id) { store.provider = p.id; model = ""; store.model = "" }
+                }
+            }
         }
     }
-    Text(provider.hint, color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+    Text(provider.hint, color = Dim,
+        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     if (provider.needsKey) {
         OutlinedTextField(keyText, { keyText = it },
             label = { Text("API key ${provider.label}") },
@@ -885,127 +957,105 @@ fun ProviderSettings(store: Store) {
             visualTransformation = PasswordVisualTransformation(), singleLine = true,
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-        Row(Modifier.padding(16.dp)) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(onClick = {
                 if (keyText.isNotBlank()) store.setApiKey(provider.id, keyText)
-                val changed = store.provider != provider.id
                 store.provider = provider.id; keyText = ""
-                // A model chosen under another provider must not ride along.
-                if (changed && store.model.isNotBlank()) store.model = ""
-                status = "Provider ${provider.label} disimpan. Pilih model di halaman Model."
-            }) { Text("Simpan provider") }
+                autoLoad(provider.id)
+            }) { Text("Simpan API key") }
             Spacer(Modifier.width(10.dp))
-            OutlinedButton(onClick = {
-                status = "Memeriksa sambungan…"
-                val key = keyText.ifBlank { store.apiKey(provider.id) }
-                thread {
-                    val r = Runtime.fetchModels(ctx, provider.id, key)
-                    status = r.fold({ "Tersambung. ${it.size} model terbaca." },
-                        { "Gagal: ${it.message}" })
-                }
-            }) { Text("Tes sambungan") }
-        }
-    } else {
-        Button(onClick = { status = provider.hint },
-            modifier = Modifier.padding(horizontal = 16.dp)) {
-            Text("Cara login Antigravity")
+            OutlinedButton(onClick = { autoLoad(provider.id) }) {
+                Text("Muat ulang status")
+            }
+            if (loading) {
+                Spacer(Modifier.width(12.dp))
+                CircularProgressIndicator(Modifier.size(18.dp), color = Dim, strokeWidth = 2.dp)
+            }
         }
     }
     if (status.isNotBlank())
-        Text(status, color = Dim, modifier = Modifier.padding(horizontal = 20.dp))
-    Text("API key disimpan terenkripsi dengan Android Keystore dan hanya " +
-        "diberikan ke mesin lokal saat chat berjalan. Tidak pernah lewat chat ini.",
-        color = Dim, fontSize = 13.sp, modifier = Modifier.padding(20.dp))
-}
+        Text(status, color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
 
-@Composable
-fun ModelSettings(store: Store) {
-    val ctx = LocalContext.current
-    var providerId by remember { mutableStateOf(store.provider) }
-    var model by remember { mutableStateOf(store.model) }
-    var fallbackProvider by remember { mutableStateOf(store.fallbackProvider) }
-    var fallbackModel by remember { mutableStateOf(store.fallbackModel) }
-    var models by remember { mutableStateOf<List<String>>(emptyList()) }
-    var status by remember { mutableStateOf("") }
-    val provider = Provider.entries.firstOrNull { it.id == providerId } ?: Provider.Groq
-    Text("Provider utama", fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
-    SettingsCard {
-        Provider.entries.filter { it.needsKey }.forEachIndexed { i, p ->
-            if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-            SettingsRow(if (providerId == p.id) "●" else "○", p.label) {
-                if (providerId != p.id) {
-                    providerId = p.id; models = emptyList()
-                    // The old model belongs to the old provider; keeping it
-                    // would send a mismatched pair to chat.
-                    if (store.provider != p.id) {
-                        model = ""
-                        status = "Provider ${p.label} dipilih. Pilih modelnya, " +
-                            "ketukan langsung tersimpan dan dipakai di Chat."
+    if (provider.needsKey) {
+        Text("Model ${provider.label}", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
+        OutlinedTextField(model, { model = it },
+            label = { Text("Model terpilih") },
+            placeholder = { Text("Ketuk model di bawah, atau ketik nama persisnya") },
+            singleLine = true, shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Button(onClick = {
+                store.provider = provider.id; store.model = model.trim()
+                store.fallbackProvider = fallbackProvider
+                store.fallbackModel = fallbackModel.trim()
+                status = "Model disimpan: ${model.trim()} · ${provider.label}. " +
+                    "Langsung dipakai di Chat."
+            }) { Text("Simpan model") }
+        }
+        if (models.isNotEmpty()) {
+            OutlinedTextField(query, { query = it },
+                label = { Text("Cari model") }, singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
+            val shown = models.filter { query.isBlank() || it.contains(query, true) }
+            Text("${shown.size} dari ${models.size} model" +
+                if (shown.size > 60) ", menampilkan 60 pertama" else "",
+                color = Dim, fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+            SettingsCard {
+                shown.take(60).forEachIndexed { i, m ->
+                    if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                    SettingsRow(if (m == model) "●" else "○", m) {
+                        model = m
+                        store.provider = provider.id; store.model = m
+                        status = "Model dipilih dan tersimpan: $m · ${provider.label}. " +
+                            "Langsung dipakai di Chat."
                     }
                 }
             }
         }
-    }
-    OutlinedTextField(model, { model = it }, label = { Text("Model ${provider.label}") },
-        placeholder = { Text("Nama model persis dari provider") }, singleLine = true,
-        shape = RoundedCornerShape(18.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
-    Row(Modifier.padding(horizontal = 16.dp)) {
-        Button(onClick = {
-            store.provider = providerId; store.model = model.trim()
-            store.fallbackProvider = fallbackProvider
-            store.fallbackModel = fallbackModel.trim()
-            status = "Model disimpan: ${model.trim()}"
-        }) { Text("Simpan model") }
-        Spacer(Modifier.width(10.dp))
-        OutlinedButton(onClick = {
-            status = "Membaca daftar model…"
-            thread {
-                val r = Runtime.fetchModels(ctx, providerId, store.apiKey(providerId))
-                models = r.getOrDefault(emptyList())
-                status = r.fold({ "${it.size} model terbaca. Ketuk untuk memilih." },
-                    { "Gagal: ${it.message}" })
+        Text("Cadangan bila provider utama kena batas", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
+        SettingsCard {
+            SettingsRow(if (fallbackProvider.isEmpty()) "●" else "○", "Tanpa cadangan") {
+                fallbackProvider = ""; fallbackModel = ""
+                store.fallbackProvider = ""; store.fallbackModel = ""
+                status = "Cadangan dimatikan dan tersimpan."
             }
-        }) { Text("Baca daftar model") }
-    }
-    if (status.isNotBlank())
-        Text(status, color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
-    if (models.isNotEmpty()) SettingsCard {
-        models.take(60).forEachIndexed { i, m ->
-            if (i > 0) HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-            SettingsRow(if (m == model) "●" else "○", m) {
-                model = m
-                // Tapping a model saves it at once; before this the choice
-                // lived only on this screen and chat kept the old model.
-                store.provider = providerId; store.model = m
-                status = "Model dipilih dan tersimpan: $m · ${provider.label}. " +
-                    "Langsung dipakai di Chat."
+            Provider.entries.filter { it.needsKey }.forEach { p ->
+                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                SettingsRow(if (fallbackProvider == p.id) "●" else "○", p.label) {
+                    fallbackProvider = p.id; store.fallbackProvider = p.id
+                    status = "Provider cadangan ${p.label} tersimpan. " +
+                        "Isi model cadangan lalu ketuk Simpan model."
+                }
             }
         }
+        if (fallbackProvider.isNotEmpty())
+            OutlinedTextField(fallbackModel, { fallbackModel = it },
+                label = { Text("Model cadangan") }, singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
     }
-    Text("Cadangan bila provider utama kena batas", fontWeight = FontWeight.SemiBold,
+
+    Text("9Router", fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
     SettingsCard {
-        SettingsRow(if (fallbackProvider.isEmpty()) "●" else "○", "Tanpa cadangan") {
-            fallbackProvider = ""; fallbackModel = ""
-            store.fallbackProvider = ""; store.fallbackModel = ""
-            status = "Cadangan dimatikan dan tersimpan."
-        }
-        Provider.entries.filter { it.needsKey }.forEach { p ->
+        SettingsRow("⬢", "Status 9Router", routerStatus)
+        combos.forEach { combo ->
             HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-            SettingsRow(if (fallbackProvider == p.id) "●" else "○", p.label) {
-                fallbackProvider = p.id; store.fallbackProvider = p.id
-                status = "Provider cadangan ${p.label} tersimpan. " +
-                    "Isi model cadangan lalu ketuk Simpan model."
-            }
+            SettingsRow("◇", "Combo", combo)
+        }
+        if (!NineRouter.installed(ctx)) {
+            HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+            SettingsRow("↻", "Pasang bersama mesin",
+                "Popup install memasang Ubuntu, mesin, dan 9Router") { onReinstall() }
         }
     }
-    if (fallbackProvider.isNotEmpty())
-        OutlinedTextField(fallbackModel, { fallbackModel = it },
-            label = { Text("Model cadangan") }, singleLine = true,
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+    Text("API key disimpan terenkripsi dengan Android Keystore dan hanya " +
+        "diberikan ke mesin lokal saat chat berjalan.",
+        color = Dim, fontSize = 13.sp, modifier = Modifier.padding(20.dp))
 }
 
 @Composable

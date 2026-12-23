@@ -40,6 +40,7 @@ data class InstallState(
             InstallStep("Mengunduh Ubuntu"),
             InstallStep("Memasang paket dasar"),
             InstallStep("Memasang mesin agent"),
+            InstallStep("Memasang 9Router"),
             InstallStep("Memeriksa mesin"),
         )
         fun fromJson(text: String): InstallState = runCatching {
@@ -133,9 +134,25 @@ object Installer {
                 AgentService.notifyProgress(c, "Memasang mesin agent…", -1)
                 check(Engine.installEngine(c) { log(it) }) { "Mesin agent gagal dipasang." }
                 step(2, "selesai")
+                // 9Router is part of the machine, not a separate install
+                // the user must find and run by hand: Node 22 + 9Router
+                // install here, in the same popup, and start with the
+                // background service from then on.
                 step(3, "berjalan")
-                check(Runtime.startEngine(c) { log(it) }) { "Mesin terpasang tetapi belum menjawab." }
+                AgentService.notifyProgress(c, "Memasang 9Router…", -1)
+                if (NineRouter.installed(c)) {
+                    log("9Router ${NineRouter.VERSION} sudah terpasang")
+                } else {
+                    check(NineRouter.install(c) { log(it) }) {
+                        "9Router gagal dipasang. Periksa koneksi lalu coba lagi; " +
+                        "Ubuntu dan mesin agent tidak diunduh ulang." }
+                }
+                check(NineRouter.start(c) { log(it) }) {
+                    "9Router terpasang tetapi belum menjawab." }
                 step(3, "selesai")
+                step(4, "berjalan")
+                check(Runtime.startEngine(c) { log(it) }) { "Mesin terpasang tetapi belum menjawab." }
+                step(4, "selesai")
                 log("Mesin siap")
                 update(state.copy(running = false, done = true, error = null))
                 AgentService.notifyDone(c, "Mesin siap. Atur provider dan model di Pengaturan.")
@@ -368,7 +385,11 @@ class AgentService : Service() {
         if (Build.VERSION.SDK_INT >= 34)
             startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, notif)
-        Thread { if (Engine.engineReady(this)) Runtime.startEngine(this) {} }.start()
+        Thread {
+            if (Engine.engineReady(this)) Runtime.startEngine(this) {}
+            // 9Router runs with the machine; no separate start step.
+            if (NineRouter.installed(this)) NineRouter.start(this) {}
+        }.start()
         return START_STICKY
     }
     companion object {
