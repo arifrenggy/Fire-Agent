@@ -336,11 +336,13 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         if (session.title == "Chat baru") session.title = text.take(40)
         store.saveSessions(sessions); onSessionsChanged()
         working = true
+        val rid = java.util.UUID.randomUUID().toString()
+        requestId = rid
         val history = session.messages.toList()
         thread {
             AgentService.start(ctx)
             val answer = StringBuilder()
-            val result = Runtime.chat(ctx, store, history,
+            val result = Runtime.chat(ctx, store, history, rid,
                 onDelta = { delta -> answer.append(delta); streaming = answer.toString() },
                 onNote = { note -> notes = (notes + note).takeLast(6) },
                 onApproval = { id, ap -> requestId = id; approval = id to ap })

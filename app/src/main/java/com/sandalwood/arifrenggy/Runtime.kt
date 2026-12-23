@@ -15,7 +15,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.UUID
 
 data class InstallStep(val label: String, var state: String = "menunggu")
 data class InstallState(
@@ -160,12 +159,12 @@ object Runtime {
 
     data class Approval(val id: String, val command: String)
 
-    /** Streams one chat run. Callbacks run on the calling thread. */
-    fun chat(c: Context, store: Store, history: List<ChatMessage>,
+    /** Streams one chat run. Callbacks run on the calling thread.
+     *  requestId comes from the caller so Stop works from the first second. */
+    fun chat(c: Context, store: Store, history: List<ChatMessage>, requestId: String,
              onDelta: (String) -> Unit, onNote: (String) -> Unit,
              onApproval: (String, Approval) -> Unit): Result<String> = runCatching {
         if (!startEngine(c) { onNote(it) }) error("Mesin belum jalan. Periksa Pengaturan > Mesin.")
-        val requestId = UUID.randomUUID().toString()
         val messages = JSONArray()
         history.forEach { m ->
             messages.put(JSONObject()
