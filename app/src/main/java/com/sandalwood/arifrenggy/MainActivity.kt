@@ -513,6 +513,10 @@ object ChatRunState {
     var streaming by mutableStateOf("")
     var notes by mutableStateOf<List<String>>(emptyList())
     var toolCalls by mutableStateOf<List<Runtime.ToolCall>>(emptyList())
+    // Chronological text/tool segments of the active run, so tool
+    // cards interleave with the agent's text instead of bunching
+    // above or below it (Arif, 2026-12-23).
+    var timeline by mutableStateOf<List<TimelineItem>>(emptyList())
     var approval by mutableStateOf<Pair<String, Runtime.Approval>?>(null)
     // Id the user just answered: the engine poll must not resurrect
     // that dialog in the gap before the engine unregisters it.
@@ -522,6 +526,10 @@ object ChatRunState {
     var backgroundWorking by mutableStateOf(false)
     var backgroundSessionId by mutableStateOf<String?>(null)
 }
+
+/** One chronological segment of a run: agent text or a tool call. */
+data class TimelineItem(val id: String, val text: String = "",
+                        val tool: Runtime.ToolCall? = null)
 
 /** One tool call as a collapsible row, closed by default (Arif,
  *  2026-12-23, Base44 reference): the header shows status, name, and
@@ -641,13 +649,13 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     var streaming by ChatRunState::streaming
     var notes by ChatRunState::notes
     var toolCalls by ChatRunState::toolCalls
+    var timeline by ChatRunState::timeline
     var approval by ChatRunState::approval
     var requestId by ChatRunState::requestId
     val current = sessions.firstOrNull { it.id == currentId }
     val listState = rememberLazyListState()
-    LaunchedEffect(current?.messages?.size, streaming, toolCalls.size) {
-        val count = (current?.messages?.size ?: 0) + toolCalls.size +
-            if (streaming.isNotEmpty()) 1 else 0
+    LaunchedEffect(current?.messages?.size, streaming, timeline.size) {
+        val count = (current?.messages?.size ?: 0) + timeline.size
         if (count > 0) listState.animateScrollToItem(count - 1)
     }
     fun send() {
@@ -656,6 +664,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         if (text.isEmpty() || working || ChatRunState.backgroundWorking) return
         val background = store.backgroundMode
         input = ""; notes = emptyList(); toolCalls = emptyList(); streaming = ""
+        timeline = emptyList()
         // Persist by session id against a fresh read, so this run can
         // never overwrite sessions created while it is working.
         val history = store.appendMessage(session.id, ChatMessage("user", text))
@@ -674,12 +683,30 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         thread {
             val answer = StringBuilder()
             val collectedTools = mutableListOf<Runtime.ToolCall>()
-            var toolsPersisted = false
-            fun persistTools() {
-                if (toolsPersisted || collectedTools.isEmpty()) return
-                toolsPersisted = true
-                val text = Runtime.formatToolCalls(collectedTools)
-                store.appendMessage(session.id, ChatMessage("tool", text))
+            val segments = mutableListOf<TimelineItem>()
+            var segmentSeq = 0
+            var segmentsPersisted = false
+            fun publishSegments() { timeline = segments.toList() }
+            // Persist in chronological order: text segments become
+            // agent messages, tool segments tool messages, so a
+            // reopened session interleaves exactly like the live run.
+            fun persistSegments(): Boolean {
+                if (segmentsPersisted) return segments.any {
+                    it.tool == null && it.text.isNotBlank() }
+                segmentsPersisted = true
+                var wroteText = false
+                for (segment in segments) {
+                    val tool = segment.tool
+                    if (tool != null) store.appendMessage(session.id,
+                        ChatMessage("tool",
+                            Runtime.formatToolCalls(listOf(tool))))
+                    else if (segment.text.isNotBlank()) {
+                        wroteText = true
+                        store.appendMessage(session.id,
+                            ChatMessage("agent", segment.text))
+                    }
+                }
+                return wroteText
             }
             try {
                 AgentService.start(ctx)
@@ -687,6 +714,13 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     sessionId = session.id,
                     onDelta = { delta ->
                         answer.append(delta)
+                        val last = segments.lastOrNull()
+                        if (last != null && last.tool == null)
+                            segments[segments.lastIndex] =
+                                last.copy(text = last.text + delta)
+                        else segments += TimelineItem(
+                            "text-${segmentSeq++}", text = delta)
+                        publishSegments()
                         if (!background) streaming = answer.toString() },
                     onNote = { note -> notes = (notes + note).takeLast(6) },
                     onApproval = { id, ap ->
@@ -718,20 +752,29 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                                 durationMs = call.durationMs)
                         } else collectedTools += call
                         toolCalls = collectedTools.toList()
+                        val merged = collectedTools.first { it.id == call.id }
+                        val at = segments.indexOfFirst {
+                            it.tool?.id == call.id }
+                        if (at >= 0) segments[at] =
+                            segments[at].copy(tool = merged)
+                        else segments += TimelineItem(
+                            "tool-${call.id}", tool = merged)
+                        publishSegments()
                     })
                 val finalText = when {
                     answer.isNotBlank() -> answer.toString()
                     result.isFailure -> "Gagal: ${result.exceptionOrNull()?.message}"
                     else -> "Agent selesai tanpa jawaban tertulis."
                 }
-                persistTools()
-                store.appendMessage(session.id, ChatMessage("agent", finalText))
+                if (!persistSegments())
+                    store.appendMessage(session.id,
+                        ChatMessage("agent", finalText))
                 AgentService.notifyDone(ctx, finalText)
             } catch (e: Exception) {
                 runCatching {
-                    persistTools()
-                    store.appendMessage(session.id,
-                        ChatMessage("agent", "Gagal: ${e.message}"))
+                    if (!persistSegments())
+                        store.appendMessage(session.id,
+                            ChatMessage("agent", "Gagal: ${e.message}"))
                 }
             } finally {
                 // The send button always comes back, whatever happened.
@@ -743,8 +786,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 ChatRunState.backgroundWorking = false
                 ChatRunState.backgroundSessionId = null
                 onSessionsChanged()
-                // Persisted tool cards now live in the session itself.
-                toolCalls = emptyList()
+                // Persisted segments now live in the session itself.
+                toolCalls = emptyList(); timeline = emptyList()
             }
         }
     }
@@ -852,19 +895,23 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     AgentMessage(m.text)
                 }
             }
-            if (streaming.isNotEmpty() && ChatRunState.sessionId == current.id) item {
-                MarkdownText(streaming)
+            if (ChatRunState.sessionId == current.id ||
+                    ChatRunState.backgroundSessionId == current.id) {
+                items(timeline, key = { it.id }) { segment ->
+                    val tool = segment.tool
+                    if (tool != null) {
+                        if (store.showToolCalls) LiveToolCallCard(tool)
+                    } else if (segment.text.isNotBlank()) {
+                        MarkdownText(segment.text)
+                    }
+                }
             }
-            if (working && streaming.isEmpty() && ChatRunState.sessionId == current.id) item {
+            if (working && timeline.isEmpty() &&
+                    ChatRunState.sessionId == current.id) item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(16.dp), color = Dim, strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
                     Text("Agent bekerja…", color = Dim)
-                }
-            }
-            if (ChatRunState.sessionId == current.id && store.showToolCalls) {
-                items(toolCalls, key = { it.id }) { call ->
-                    LiveToolCallCard(call)
                 }
             }
             items(if (ChatRunState.sessionId == current.id &&

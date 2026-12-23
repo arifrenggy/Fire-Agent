@@ -350,6 +350,10 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Kartu tool menyela teks 0.4.5: urutan chat mengikuti
+          kejadian sebenarnya (teks, kartu tool, teks berikutnya),
+          live maupun sesudah sesi dibuka lagi, termasuk hasil
+          jadwal latar.
         - Tab bawah dihapus 0.4.5: Chat tampil penuh tanpa tab
           Chat/Terminal/Pengaturan di bawah. Terminal hanya ada di
           menu titik tiga (⋯) di Chat, Pengaturan di menu samping

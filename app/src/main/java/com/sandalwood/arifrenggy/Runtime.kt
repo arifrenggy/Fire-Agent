@@ -842,10 +842,20 @@ object Scheduler {
                 store.saveSessions(all)
                 val answer = StringBuilder()
                 val collectedTools = mutableListOf<Runtime.ToolCall>()
+                // Chronological segments, persisted interleaved like
+                // a live chat run (text, tool, text, ...).
+                val segments = mutableListOf<Pair<String, Runtime.ToolCall?>>()
                 val rid = java.util.UUID.randomUUID().toString()
                 val result = Runtime.chat(c, store, history, rid,
                     sessionId = sessionId,
-                    onDelta = { answer.append(it) },
+                    onDelta = { delta ->
+                        answer.append(delta)
+                        val last = segments.lastOrNull()
+                        if (last != null && last.second == null)
+                            segments[segments.lastIndex] =
+                                (last.first + delta) to null
+                        else segments += delta to null
+                    },
                     onNote = {},
                     onApproval = { id, ap ->
                         ChatRunState.approval = id to ap
@@ -867,6 +877,11 @@ object Scheduler {
                                 result = call.result,
                                 durationMs = call.durationMs)
                         } else collectedTools += call
+                        val merged = collectedTools.first { it.id == call.id }
+                        val at = segments.indexOfFirst {
+                            it.second?.id == call.id }
+                        if (at >= 0) segments[at] = "" to merged
+                        else segments += "" to merged
                     })
                 val finalText = when {
                     answer.isNotBlank() -> answer.toString()
@@ -874,11 +889,18 @@ object Scheduler {
                         "Gagal: ${result.exceptionOrNull()?.message}"
                     else -> "Jadwal selesai tanpa jawaban tertulis."
                 }
-                if (collectedTools.isNotEmpty()) {
-                    store.appendMessage(sessionId, ChatMessage("tool",
-                        Runtime.formatToolCalls(collectedTools)))
+                var wroteText = false
+                for ((text, tool) in segments) {
+                    if (tool != null) store.appendMessage(sessionId,
+                        ChatMessage("tool",
+                            Runtime.formatToolCalls(listOf(tool))))
+                    else if (text.isNotBlank()) {
+                        wroteText = true
+                        store.appendMessage(sessionId,
+                            ChatMessage("agent", text))
+                    }
                 }
-                store.appendMessage(sessionId,
+                if (!wroteText) store.appendMessage(sessionId,
                     ChatMessage("agent", finalText))
                 AgentService.clearApproval(c)
                 AgentService.notifyDone(c,
