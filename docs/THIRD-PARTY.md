@@ -2,12 +2,12 @@
 
 ## Hermes Agent
 
-Agent core pathways in Sandalwood Engine follow Hermes Agent by Nous
+Agent core pathways in Fire Engine follow Hermes Agent by Nous
 Research, MIT License. Copyright (c) 2025 Nous Research.
 
 ## 9Router
 
-Provider gateway logic in Sandalwood Engine follows 9Router by decolua,
+Provider gateway logic in Fire Engine follows 9Router by decolua,
 MIT License.
 
 ## MIT License text

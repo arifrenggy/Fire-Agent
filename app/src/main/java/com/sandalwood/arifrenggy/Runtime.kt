@@ -96,7 +96,7 @@ object Installer {
     fun cancel() { Engine.installCancelled = true }
 }
 
-/** Bridge client to the single Sandalwood Engine process on localhost. */
+/** Bridge client to the single Fire Engine process on localhost. */
 object Runtime {
     const val ENGINE_PORT = 20129
     @Volatile var engineProcess: Process? = null
@@ -220,7 +220,7 @@ class AgentService : Service() {
         }
         val notif: Notification = NotificationCompat.Builder(this, "agent")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Sandalwood Agent")
+            .setContentTitle("Fire Agent")
             .setContentText("Mesin agent jalan di latar belakang")
             .setContentIntent(open).setOngoing(true)
             .addAction(android.R.drawable.ic_media_pause, "Berhenti", stop).build()
@@ -252,6 +252,6 @@ class AgentService : Service() {
         fun notifyProgress(c: Context, text: String, percent: Int) =
             notify(c, 4, "Menyiapkan mesin", text, percent)
         fun notifyDone(c: Context, text: String) =
-            notify(c, 2, "Sandalwood Agent", text)
+            notify(c, 2, "Fire Agent", text)
     }
 }

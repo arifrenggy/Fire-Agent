@@ -8,3 +8,5 @@ app/src/main/jniLibs/
 .env
 *.pem
 *.key
+__pycache__/
+*.pyc

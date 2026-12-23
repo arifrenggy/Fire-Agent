@@ -1,4 +1,4 @@
-# Sandalwood Engine
+# Fire Engine
 
 One Python process inside Ubuntu (`app/src/main/assets/engine.py`, standard
 library only). It replaces the v0.1.0 pair of separate Hermes and 9Router
@@ -10,7 +10,7 @@ Hermes Agent (MIT, Nous Research) is a very large repository with a TUI, web
 dashboard, messaging gateways, and many optional toolsets. 9Router (MIT,
 decolua) is a JavaScript gateway with its own dashboard. Shipping both trees
 to a modest phone, then running two runtimes, is the opposite of the goal.
-Sandalwood Engine therefore keeps the pathways this app actually plans,
+Fire Engine therefore keeps the pathways this app actually plans,
 written as one small process:
 
 - Agent core pathways, following the Hermes shape: conversation loop,

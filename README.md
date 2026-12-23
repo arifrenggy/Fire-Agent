@@ -1,4 +1,4 @@
-# Sandalwood Agent
+# Fire Agent
 
 **An AI agent with its own Ubuntu machine, on your Android phone.**
 
@@ -11,7 +11,7 @@ done. Named after sandalwood, the tree Sumba is known for.
 
 - **Chat first.** A clean chat screen, saved conversations in the drawer,
   streaming answers, and a stop button. Only planned features are shown.
-- **One engine process.** Sandalwood Engine runs inside Ubuntu through
+- **One engine process.** Fire Engine runs inside Ubuntu through
   PRoot: the agent loop and the provider gateway in a single Python
   process. No second gateway process, no web dashboard.
 - **Native provider settings.** Groq, OpenRouter, and OpenCode are set up

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sandalwood Engine: one Python process inside Ubuntu.
+"""Fire Engine: one Python process inside Ubuntu.
 
 Agent core pathways (chat loop, tools, approval, stop, sessions are driven
 by the Android UI) with a provider gateway module in the same process:

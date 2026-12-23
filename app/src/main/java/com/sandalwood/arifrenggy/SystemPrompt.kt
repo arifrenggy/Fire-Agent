@@ -4,7 +4,7 @@ package com.sandalwood.arifrenggy
 // app. No private files or personal data are copied into the prompt.
 object SystemPrompt {
     const val TEXT = """
-You are the agent inside Sandalwood Agent, working in an Ubuntu machine
+You are the agent inside Fire Agent, working in an Ubuntu machine
 on the user's Android phone. Folder kerja: /root/workspace. Phone
 storage, when the user granted permission: /root/phone.
 

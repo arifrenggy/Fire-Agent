@@ -210,7 +210,7 @@ object Engine {
         runCatching {
             val bashrc = File(root, "root/.bashrc")
             val managed = """
-                # >>> Sandalwood Agent terminal >>>
+                # >>> Fire Agent terminal >>>
                 export TERM=xterm-256color
                 export COLORTERM=truecolor
                 export PS1='\[\e[1;32m\]root@sandalwood\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]# '
@@ -219,11 +219,11 @@ object Engine {
                 alias ll='ls -alF --color=auto'
                 alias la='ls -A --color=auto'
                 alias grep='grep --color=auto'
-                # <<< Sandalwood Agent terminal <<<
+                # <<< Fire Agent terminal <<<
             """.trimIndent() + "\n"
             val existing = if (bashrc.exists()) bashrc.readText() else ""
             val cleaned = existing.replace(
-                Regex("(?s)# >>> Sandalwood Agent terminal >>>.*?# <<< Sandalwood Agent terminal <<<\n?"), "")
+                Regex("(?s)# >>> Fire Agent terminal >>>.*?# <<< Fire Agent terminal <<<\n?"), "")
             bashrc.writeText(cleaned.trimEnd() + if (cleaned.isBlank()) managed else "\n\n" + managed)
             val profile = File(root, "root/.bash_profile")
             val profileText = if (profile.exists()) profile.readText() else ""
@@ -233,7 +233,7 @@ object Engine {
                     else "\n[ -f ~/.bashrc ] && . ~/.bashrc\n")
             val fishDir = File(root, "root/.config/fish"); fishDir.mkdirs()
             File(fishDir, "config.fish").writeText("""
-                # Managed by Sandalwood Agent. User additions belong in
+                # Managed by Fire Agent. User additions belong in
                 # ~/.config/fish/conf.d/ so updates keep them.
                 set -g fish_greeting
                 set -gx TERM xterm-256color

@@ -117,10 +117,10 @@ fun App() {
         Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
             Box(Modifier.size(72.dp).clip(CircleShape).background(Ink),
                 contentAlignment = Alignment.Center) {
-                Text("S", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
+                Text("F", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(16.dp))
-            Text("Sandalwood Agent", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            Text("Fire Agent", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             CircularProgressIndicator(Modifier.size(22.dp), color = Dim, strokeWidth = 2.dp)
         }
@@ -142,7 +142,7 @@ fun App() {
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = Bg, modifier = Modifier.width(320.dp)) {
                 Column(Modifier.fillMaxSize().padding(20.dp)) {
-                    Text("Sandalwood Agent", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Fire Agent", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(24.dp))
                     Text("HALAMAN", color = Dim, fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))
@@ -211,7 +211,7 @@ fun App() {
                         onOpenSettings = { page = Page.Settings; settingsPage = SettingsPage.Provider },
                         onSessionsChanged = { sessions = store.loadSessions() })
                     Page.Terminal -> {
-                        TopBar("Terminal") { scope.launch { drawer.open() } }
+                        AppTopBar("Terminal") { scope.launch { drawer.open() } }
                         if (Engine.installed(ctx)) TerminalScreen()
                         else EmptyState("Ubuntu belum terpasang.",
                             "Mesin dipasang otomatis dari popup saat aplikasi dibuka.")
@@ -246,7 +246,7 @@ fun DrawerRow(glyph: String, label: String, selected: Boolean, onClick: () -> Un
 }
 
 @Composable
-fun TopBar(title: String, onMenu: () -> Unit) {
+fun AppTopBar(title: String, onMenu: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         CircleButton("☰", "Menu", onMenu)
@@ -312,7 +312,7 @@ fun InstallDialog(state: InstallState, onCancel: () -> Unit,
 }
 
 @Composable
-fun ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
+fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
                engineReady: Boolean, onMenu: () -> Unit, onNewChat: () -> Unit,
                onOpenSettings: () -> Unit, onSessionsChanged: () -> Unit) {
     val ctx = LocalContext.current
@@ -363,16 +363,28 @@ fun ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.size(40.dp).clip(CircleShape).background(Ink),
                 contentAlignment = Alignment.Center) {
-                Text("S", color = Color.White, fontWeight = FontWeight.Bold) }
-            Text("Sandalwood Agent", fontSize = 13.sp, color = Dim)
+                Text("F", color = Color.White, fontWeight = FontWeight.Bold) }
+            Text("Fire Agent", fontSize = 13.sp, color = Dim)
         }
         Spacer(Modifier.weight(1f))
         CircleButton("✎", "Obrolan baru", onNewChat)
     }
     if (current == null) {
-        EmptyState("Mulai obrolan",
-            if (engineReady) "Tulis tugas untuk agent di bawah."
-            else "Mesin sedang disiapkan. Setelah selesai, atur provider di Pengaturan.")
+        Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text("Contoh tampilan", color = Dim, fontSize = 12.sp)
+            Row(Modifier.fillMaxWidth(), Arrangement.End) {
+                Box(Modifier.fillMaxWidth(0.82f).clip(RoundedCornerShape(24.dp))
+                    .background(Bubble).padding(horizontal = 18.dp, vertical = 13.dp)) {
+                    Text("Buatkan catatan hasil kerja hari ini.", fontSize = 16.sp)
+                }
+            }
+            Text("Siap. Saya kerjakan di Ubuntu dan kabari saat selesai.",
+                fontSize = 16.sp, lineHeight = 24.sp)
+            Text(if (engineReady) "Ketuk tombol obrolan baru untuk mulai."
+                 else "Mesin sedang disiapkan lewat popup install.",
+                color = Dim, fontSize = 13.sp)
+        }
     } else {
         LazyColumn(state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth()
@@ -496,7 +508,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                    onReinstall: () -> Unit) {
     val ctx = LocalContext.current
     if (page == SettingsPage.Home) {
-        TopBar("Pengaturan", onMenu)
+        AppTopBar("Pengaturan", onMenu)
         Column(Modifier.verticalScroll(rememberScrollState())) {
             SettingsCard {
                 SettingsRow("●", "Mesin agent",
@@ -549,7 +561,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                     SettingsRow("↻", "Pasang / periksa ulang mesin",
                         "Popup install berjalan otomatis") { onReinstall() }
                 }
-                Text("Hanya satu proses mesin tetap yang berjalan: Sandalwood Engine " +
+                Text("Hanya satu proses mesin tetap yang berjalan: Fire Engine " +
                     "dengan gateway provider di dalamnya. Tidak ada dashboard web.",
                     color = Dim, modifier = Modifier.padding(20.dp))
             }
@@ -581,7 +593,7 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
             }
             SettingsPage.About -> {
                 SettingsCard {
-                    SettingsRow("S", "Sandalwood Agent", "Versi 0.2.0")
+                    SettingsRow("F", "Fire Agent", "Versi 0.2.0")
                     HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
                     SettingsRow("⚖", "Lisensi",
                         "GPL-3.0. Mesin agent berdasarkan jalur inti Hermes " +
@@ -798,7 +810,3 @@ class TerminalHost(private val ctx: Context) : TerminalViewClient, TerminalSessi
     override fun logStackTrace(tag: String?, e: Exception?) {}
 }
 
-@Composable
-fun TerminalScreen() {
-    AndroidView(factory = { TerminalHost(it).view }, modifier = Modifier.fillMaxSize())
-}
