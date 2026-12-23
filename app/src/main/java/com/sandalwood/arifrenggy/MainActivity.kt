@@ -252,11 +252,14 @@ fun App() {
                     Spacer(Modifier.height(24.dp))
                     Text("HALAMAN", color = Dim, fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))
-                    Page.entries.forEach { p ->
-                        DrawerRow(p.glyph, p.label, page == p) {
-                            page = p; scope.launch { drawer.close() }
+                    // Terminal lives only in the chat three-dot menu
+                    // (Arif, 2026-12-23), not in the drawer.
+                    Page.entries.filter { it != Page.Terminal }
+                        .forEach { p ->
+                            DrawerRow(p.glyph, p.label, page == p) {
+                                page = p; scope.launch { drawer.close() }
+                            }
                         }
-                    }
                     Spacer(Modifier.height(20.dp))
                     Text("OBROLAN TERSIMPAN", color = Dim, fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))

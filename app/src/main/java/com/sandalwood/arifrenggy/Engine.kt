@@ -351,9 +351,9 @@ object Engine {
         ## v$ENGINE_VERSION
 
         - Tab bawah dihapus 0.4.5: Chat tampil penuh tanpa tab
-          Chat/Terminal/Pengaturan di bawah. Terminal dan
-          Pengaturan pindah ke menu samping (☰) dan menu titik tiga
-          (⋯) di Chat; tombol kembali di Terminal/Pengaturan dan
+          Chat/Terminal/Pengaturan di bawah. Terminal hanya ada di
+          menu titik tiga (⋯) di Chat, Pengaturan di menu samping
+          (☰) dan menu titik tiga; tombol kembali di Terminal/Pengaturan dan
           tombol back HP kembali ke Chat (subhalaman Pengaturan
           kembali ke Pengaturan dulu).
         - Kartu command bisa dilipat 0.4.4: setiap tool call di chat
