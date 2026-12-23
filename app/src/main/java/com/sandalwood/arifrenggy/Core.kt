@@ -219,7 +219,7 @@ object AgentSettings {
         "backgroundMode", "workingDirectory",
         "toolTimeoutSeconds", "approvalTimeoutSeconds",
         "providerTimeoutSeconds", "maxSteps",
-        "cacheEnabled", "cacheTtlSeconds",
+        "cacheEnabled", "cacheTtlSeconds", "autoMemory",
         "allowCommands", "denyCommands", "pluginAllowHashes",
         "allowedDomains")
 
@@ -267,7 +267,7 @@ object AgentSettings {
                     "Provider cadangan tidak dikenal: $it" } }
             "model" -> model(false)
             "fallbackModel" -> model(true)
-            "backgroundMode", "cacheEnabled" -> bool()
+            "backgroundMode", "cacheEnabled", "autoMemory" -> bool()
             "workingDirectory" -> value.also {
                 require((it == "/root/workspace" ||
                     it.startsWith("/root/workspace/") ||
@@ -338,6 +338,7 @@ object AgentConfigYaml {
         append("  ttl_seconds: ${store.cacheTtlSeconds}\n")
         append("  max_entries: 100\n")
         append("plugins:\n  enabled: true\n")
+        append("memory:\n  auto_review: ${store.autoMemory}\n")
         append("permissions:\n")
         append(listBlock("allow_commands", store.allowCommands))
         append(listBlock("deny_commands", store.denyCommands))
@@ -508,6 +509,11 @@ class Store(c: Context) {
     var cacheEnabled: Boolean
         get() = prefs.getBoolean("cacheEnabled", true)
         set(v) = prefs.edit().putBoolean("cacheEnabled", v).apply()
+    /** Hermes-style background memory review after each finished
+     *  turn. Default on; the engine skips trivial turns itself. */
+    var autoMemory: Boolean
+        get() = prefs.getBoolean("autoMemory", true)
+        set(v) = prefs.edit().putBoolean("autoMemory", v).apply()
     var cacheTtlSeconds: Int
         get() = prefs.getInt("cacheTtlSeconds", 3600)
         set(v) = prefs.edit().putInt("cacheTtlSeconds", v).apply()
@@ -611,6 +617,7 @@ class Store(c: Context) {
             .put("maxSteps", maxSteps)
             .put("cacheEnabled", cacheEnabled)
             .put("cacheTtlSeconds", cacheTtlSeconds)
+            .put("autoMemory", autoMemory)
             .put("allowCommands", linesJson(allowCommands))
             .put("denyCommands", linesJson(denyCommands))
             .put("pluginAllowHashes", linesJson(pluginAllowHashes))
@@ -651,6 +658,7 @@ class Store(c: Context) {
             "providerTimeoutSeconds" -> providerTimeoutSeconds = normalized.toInt()
             "maxSteps" -> maxSteps = normalized.toInt()
             "cacheEnabled" -> cacheEnabled = normalized == "true"
+            "autoMemory" -> autoMemory = normalized == "true"
             "cacheTtlSeconds" -> cacheTtlSeconds = normalized.toInt()
             "allowCommands" -> allowCommands = normalized
             "denyCommands" -> denyCommands = normalized

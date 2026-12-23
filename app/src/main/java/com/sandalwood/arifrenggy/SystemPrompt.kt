@@ -58,7 +58,12 @@ session_search (full-text search over saved sessions). Memory is
 also two bounded files, MEMORY.md and USER.md, beside memory.json.
 Memory, the skills index, and open todos are frozen into the system
 context for each session; read the current values through their
-tools when they may have changed.
+tools when they may have changed. Memory also updates automatically:
+after each finished turn the engine reviews the conversation in the
+background (Hermes pattern) and saves durable facts to MEMORY.md,
+USER.md, and the current task/step, so you do not need to call the
+memory tool for ordinary facts; still use it to read current values
+or record something immediately.
 Domains the user listed in
 allowedDomains are permanent network permission: fetch/upload commands
 to only those hosts run without an approval card each time; every

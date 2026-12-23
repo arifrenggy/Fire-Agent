@@ -133,7 +133,11 @@ done.
   checkpointed before the agent's first edit and can be restored,
   `session_search` full-text searches saved sessions (SQLite FTS5),
   memory is two bounded files (`MEMORY.md`, `USER.md`) beside
-  `memory.json`, the system context is frozen per session, long
+  `memory.json` and updates automatically: after each finished turn
+  the engine reviews the conversation in the background (Hermes
+  pattern) and saves durable facts, skipping trivial turns, secrets,
+  and unverified claims (toggle: Pengaturan > Agent & konfigurasi >
+  Memory otomatis), the system context is frozen per session, long
   histories are compressed by the engine without an extra model
   call, and tools the phone cannot currently serve are not sent to
   the model.

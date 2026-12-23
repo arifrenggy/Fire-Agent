@@ -1416,6 +1416,69 @@ class EngineTest(unittest.TestCase):
             self.assertTrue(all(s["ok"] for s in result["steps"]))
 
 
+    def test_automatic_memory_review_hermes_style(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            calls = []
+
+            def fake_chat(routes, messages, emit, tools=None):
+                calls.append(messages)
+                return (json.dumps({
+                    "memory": ["Proyek Laravel ada di "
+                               "/root/workspace/fire-agent-laravel.",
+                               "api_key=rahasia123456 jangan simpan"],
+                    "user": ["Arif mau laporan singkat dengan bukti."],
+                    "task": "Portofolio Laravel",
+                    "step": "Serve terverifikasi curl"}), [])
+
+            messages = [
+                {"role": "user", "content":
+                 "buatkan portofolio laravel dan verifikasi serve-nya"},
+                {"role": "tool", "content": "curl 127.0.0.1:8000 marker ok"}]
+            saved = engine.run_memory_review(
+                [{"provider": "x", "model": "y"}], messages,
+                "Selesai, marker portofolio muncul.", True,
+                chat_fn=fake_chat)
+            self.assertEqual(saved, 4)  # memory+user+task+step, secret dropped
+            files = json.loads(engine.run_memory({"action": "read_files"}))
+            self.assertIn("fire-agent-laravel", files["memoryMd"])
+            self.assertIn("laporan singkat", files["userMd"])
+            self.assertNotIn("rahasia123456", files["memoryMd"])
+            memory = engine.load_memory()
+            self.assertEqual(memory["currentTask"], "Portofolio Laravel")
+            self.assertEqual(memory["step"], "Serve terverifikasi curl")
+            # Review prompt carries existing memory + tool evidence.
+            prompt = calls[0][1]["content"]
+            self.assertIn("Existing MEMORY.md", prompt)
+            self.assertIn("marker ok", prompt)
+            # Second identical review saves nothing new (dedupe).
+            self.assertEqual(engine.run_memory_review(
+                [{"provider": "x", "model": "y"}], messages,
+                "Selesai, marker portofolio muncul.", True,
+                chat_fn=fake_chat), 0)
+            # Trivial turn: no provider call at all.
+            before = len(calls)
+            self.assertEqual(engine.run_memory_review(
+                [{"provider": "x", "model": "y"}],
+                [{"role": "user", "content": "halo"}],
+                "Halo juga.", False, chat_fn=fake_chat), 0)
+            self.assertEqual(len(calls), before)
+            # Toggle off via settings and via config both stop scheduling.
+            config = engine.load_config("/tidak-ada.yaml", {})
+            self.assertTrue(config["memory"]["auto_review"])
+            self.assertIsNone(engine.schedule_memory_review(
+                [{"provider": "x", "model": "y"}], messages, "x", True,
+                config, {"autoMemory": False}))
+            config["memory"]["auto_review"] = False
+            self.assertIsNone(engine.schedule_memory_review(
+                [{"provider": "x", "model": "y"}], messages, "x", True,
+                config, {}))
+            # Fenced / prose-wrapped JSON still parses; garbage does not.
+            self.assertEqual(engine._parse_memory_review(
+                '```json\n{"memory": ["a"]}\n```')["memory"], ["a"])
+            self.assertEqual(engine._parse_memory_review("bukan json"), {})
+
+
 class _FakeResponse:
     def __init__(self, lines):
         self.lines = lines

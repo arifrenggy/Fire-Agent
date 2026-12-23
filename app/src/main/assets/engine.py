@@ -25,7 +25,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -139,6 +139,7 @@ DEFAULT_CONFIG = {
     "agent": {"max_steps": 24},
     "cache": {"enabled": True, "ttl_seconds": 3600, "max_entries": 100},
     "plugins": {"enabled": True},
+    "memory": {"auto_review": True},
 }
 _CONFIG_LOCK = threading.Lock()
 
@@ -259,7 +260,8 @@ def load_config(path=None, environ=None):
             ("provider_timeout_seconds", "timeouts", "provider_seconds"),
             ("max_steps", "agent", "max_steps"),
             ("cache_enabled", "cache", "enabled"),
-            ("cache_ttl_seconds", "cache", "ttl_seconds")):
+            ("cache_ttl_seconds", "cache", "ttl_seconds"),
+            ("memory_auto_review", "memory", "auto_review")):
         if flat in file_values:
             config[section][key] = file_values[flat]
     env_map = {
@@ -272,6 +274,7 @@ def load_config(path=None, environ=None):
         "FIRE_AGENT_MAX_STEPS": ("agent", "max_steps"),
         "FIRE_AGENT_CACHE_ENABLED": ("cache", "enabled"),
         "FIRE_AGENT_CACHE_TTL": ("cache", "ttl_seconds"),
+        "FIRE_AGENT_MEMORY_AUTO_REVIEW": ("memory", "auto_review"),
     }
     for name, (section, key) in env_map.items():
         if name in env and str(env[name]).strip() != "":
@@ -299,6 +302,10 @@ def load_config(path=None, environ=None):
         config["cache"].get("max_entries"), 100, 0, 500)
     config["plugins"]["enabled"] = bool(
         config["plugins"].get("enabled", True))
+    if not isinstance(config.get("memory"), dict):
+        config["memory"] = {}
+    config["memory"]["auto_review"] = bool(
+        config["memory"].get("auto_review", True))
     return config
 
 
@@ -1218,6 +1225,9 @@ def build_config_yaml(settings, config):
         + "  ttl_seconds: %s\n" % config["cache"]["ttl_seconds"]
         + "  max_entries: %s\n" % config["cache"]["max_entries"]
         + "plugins:\n  enabled: true\n"
+        + "memory:\n  auto_review: %s\n" % str(
+            settings.get("autoMemory", config.get("memory", {}).get(
+                "auto_review", True))).lower()
         + "permissions:\n"
         + lines("allow_commands", settings.get("allowCommands"))
         + lines("deny_commands", settings.get("denyCommands"))
@@ -3823,6 +3833,185 @@ def parse_text_tool_calls(text, valid_names):
 
 
 
+# ------------------------------------------- automatic memory review
+# Hermes pattern, adapted for a phone: after a finished turn a small
+# background review decides what is worth keeping, instead of relying
+# on the model remembering to call the memory tool mid-chat (it often
+# did not, so MEMORY.md/USER.md stayed empty templates). The review
+# is one bounded provider call with no tools, runs in a daemon thread
+# after the answer is already saved, and never blocks or alters the
+# reply. Prompt categories follow Hermes' memory guidance: who the
+# user is and how they like to work goes to USER.md; environment,
+# project, convention, and lesson facts go to MEMORY.md; the current
+# task/step goes to memory.json. Transient detail, secrets, and
+# unverified assistant claims are never saved.
+_MEMORY_REVIEW_LOCK = threading.Lock()
+_MEMORY_REVIEW_PROMPT = """You are the memory reviewer for Fire Agent, an agent living in Ubuntu on the user's Android phone. A chat turn just finished. Decide what, if anything, is worth remembering across sessions.
+
+Save only durable facts:
+- "user": who the user is, their preferences, working style, standing rules they stated. Goes to USER.md.
+- "memory": environment/project facts, conventions, verified outcomes, lessons from mistakes. Goes to MEMORY.md.
+- "task"/"step": the ongoing task and where it stands, only if work is clearly in progress.
+
+Never save: secrets, API keys, passwords, tokens; one-off or transient detail; greetings; anything already in the existing memory below; and never an assistant claim that no tool result in the turn verified. Prefer saving nothing over saving noise. Each entry is one short factual sentence in the user's language, no bullet marker.
+
+Reply with ONLY a JSON object, no prose:
+{"memory": [], "user": [], "task": "", "step": ""}
+"""
+_TRIVIAL_RE = re.compile(
+    r"^\s*(halo+|hai+|hi+|hello+|hei+|pagi|siang|sore|malam|"
+    r"makasih|terima kasih|thanks|ok+e?|siap|ya+|iya+|lanjut|"
+    r"sudah\??|belum|test|tes|ping)[\s!.?]*$", re.IGNORECASE)
+_REMEMBER_RE = re.compile(
+    r"\b(ingat|catat|remember|jangan lupa|simpan ke memory|"
+    r"mulai sekarang|selalu|jangan pernah)\b", re.IGNORECASE)
+
+
+def _last_user_text(messages):
+    for message in reversed(messages or []):
+        if message.get("role") != "user":
+            continue
+        content = str(message.get("content") or "")
+        if content.startswith(("[Verifikasi wajib", "[Mesin:")):
+            continue
+        return content
+    return ""
+
+
+def memory_review_worth(messages, final_text, used_tools):
+    """Cheap gate so trivial turns cost no extra provider call."""
+    user = _last_user_text(messages).strip()
+    if not user or not (final_text or "").strip():
+        return False
+    if _REMEMBER_RE.search(user):
+        return True
+    if _TRIVIAL_RE.match(user) and not used_tools:
+        return False
+    return used_tools or len(user) >= 40
+
+
+def _parse_memory_review(text):
+    raw = str(text or "").strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return {}
+    try:
+        data = json.loads(raw[start:end + 1])
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _clean_memory_entry(value):
+    text = redact_log(str(value or "")).replace("\n", " ").strip()
+    text = re.sub(r"^[-*]\s*", "", text)[:220].strip()
+    if len(text) < 8 or "[disembunyikan]" in text:
+        return ""
+    return text
+
+
+def apply_memory_review(data):
+    """Write reviewed entries, deduplicated against what is already
+    stored. Returns how many entries were actually saved."""
+    ensure_memory_files()
+    saved = 0
+    for key, path, limit, header, cap in (
+            ("memory", MEMORY_MD_PATH, MEMORY_MD_LIMIT, "# Memory\n", 3),
+            ("user", USER_MD_PATH, USER_MD_LIMIT, "# User\n", 2)):
+        existing = _read_bounded(path, limit * 2).lower()
+        entries = data.get(key) or []
+        if isinstance(entries, str):
+            entries = [entries]
+        for entry in entries[:cap]:
+            text = _clean_memory_entry(entry)
+            if not text or text.lower() in existing:
+                continue
+            result = _append_bounded(path, text, limit, header)
+            if result.startswith("Tersimpan"):
+                saved += 1
+                existing += "\n" + text.lower()
+                if key == "memory":
+                    memory = load_memory()
+                    notes = memory.setdefault("notes", [])
+                    if text.lower() not in json.dumps(
+                            notes, ensure_ascii=False).lower():
+                        notes.append({"time": int(time.time()),
+                                      "text": text})
+                        save_memory(memory)
+    task = _clean_memory_entry(data.get("task"))
+    step = _clean_memory_entry(data.get("step"))
+    if task or step:
+        memory = load_memory()
+        if task and task != memory.get("currentTask"):
+            memory["currentTask"] = task
+            saved += 1
+        if step and step != memory.get("step"):
+            memory["step"] = step
+            saved += 1
+        save_memory(memory)
+    return saved
+
+
+def run_memory_review(routes, messages, final_text, used_tools,
+                      chat_fn=None):
+    """One bounded review call; returns entries saved (0 on any
+    failure, which is logged, never raised into the chat)."""
+    if not routes or not memory_review_worth(messages, final_text,
+                                              used_tools):
+        return 0
+    ensure_memory_files()
+    tool_evidence = []
+    for message in messages or []:
+        if message.get("role") == "tool":
+            tool_evidence.append(
+                redact_log(str(message.get("content") or ""))[:600])
+    transcript = (
+        "Existing MEMORY.md:\n"
+        + _read_bounded(MEMORY_MD_PATH, MEMORY_MD_LIMIT)
+        + "\n\nExisting USER.md:\n"
+        + _read_bounded(USER_MD_PATH, USER_MD_LIMIT)
+        + "\n\nUser said:\n" + _last_user_text(messages)[:2000]
+        + "\n\nTool results this turn (verified evidence):\n"
+        + ("\n---\n".join(tool_evidence[-6:]) or "(none)")
+        + "\n\nAssistant final answer:\n"
+        + redact_log(final_text or "")[:3000])
+    review_messages = [
+        {"role": "system", "content": _MEMORY_REVIEW_PROMPT},
+        {"role": "user", "content": transcript}]
+    try:
+        text, _calls = (chat_fn or gateway_chat)(
+            routes, review_messages, lambda event: None, tools=[])
+    except Exception as e:
+        log_event("memory", "review otomatis gagal: %s" % str(e)[:200])
+        return 0
+    saved = apply_memory_review(_parse_memory_review(text))
+    log_event("memory", "review otomatis selesai, %d entri tersimpan"
+              % saved)
+    return saved
+
+
+def schedule_memory_review(routes, messages, final_text, used_tools,
+                           config, settings=None):
+    """Fire-and-forget background review (Hermes). Serialized so two
+    turns cannot race the same memory files; a review already running
+    makes later ones queue briefly, never block the chat."""
+    if settings is not None and settings.get("autoMemory") is False:
+        return None
+    if not (config or {}).get("memory", {}).get("auto_review", True):
+        return None
+    snapshot = [dict(m) for m in (messages or [])]
+
+    def work():
+        with _MEMORY_REVIEW_LOCK:
+            run_memory_review(routes, snapshot, final_text, used_tools)
+
+    thread = threading.Thread(target=work, daemon=True,
+                              name="memory-review")
+    thread.start()
+    return thread
+
+
+
 def agent_loop(request, run, emit):
     """One chat/background run. Returns the final answer text."""
     ensure_agent_files()
@@ -4015,6 +4204,8 @@ def agent_loop(request, run, emit):
             if not run.used_tools and not needs_tools:
                 cache_store(routes, messages, text, config)
             save_session(run, request, "selesai", text)
+            schedule_memory_review(routes, messages, text,
+                                   run.used_tools, config, run.settings)
             return text
         messages.append({"role": "assistant", "content": text or None,
                          "tool_calls": [{"id": c["id"] or uuid.uuid4().hex,
@@ -4041,6 +4232,8 @@ def agent_loop(request, run, emit):
         final_text = (final_text or "") + (
             "\n\nBelum diverifikasi: " + ", ".join(pending[:10]) + ".")
     save_session(run, request, "batas-langkah", final_text)
+    schedule_memory_review(routes, messages, final_text,
+                           run.used_tools, config, run.settings)
     return final_text
 
 def run_tool_test(workspace=None):

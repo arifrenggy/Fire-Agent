@@ -1170,6 +1170,7 @@ fun AgentConfigSettings(store: Store) {
         mutableStateOf(store.providerTimeoutSeconds.toString()) }
     var maxSteps by remember { mutableStateOf(store.maxSteps.toString()) }
     var cache by remember { mutableStateOf(store.cacheEnabled) }
+    var autoMemory by remember { mutableStateOf(store.autoMemory) }
     var cacheTtl by remember { mutableStateOf(store.cacheTtlSeconds.toString()) }
     var allow by remember { mutableStateOf(store.allowCommands) }
     var deny by remember { mutableStateOf(store.denyCommands) }
@@ -1310,6 +1311,18 @@ fun AgentConfigSettings(store: Store) {
                     color = Dim, fontSize = 13.sp)
             }
             Switch(cache, { cache = it })
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Memory otomatis", fontSize = 16.sp)
+                Text("Sesudah tiap obrolan selesai, mesin menyimpan " +
+                    "fakta penting ke MEMORY.md, USER.md, dan tugas " +
+                    "berjalan di latar belakang. Giliran sepele " +
+                    "dilewati; secret tidak pernah disimpan.",
+                    color = Dim, fontSize = 13.sp)
+            }
+            Switch(autoMemory, { autoMemory = it })
         }
     }
     SettingsCard {
@@ -1641,6 +1654,7 @@ fun AgentConfigSettings(store: Store) {
             store.maxSteps =
                 AgentSettings.validate("maxSteps", maxSteps).toInt()
             store.cacheEnabled = cache
+            store.autoMemory = autoMemory
             store.cacheTtlSeconds =
                 AgentSettings.validate("cacheTtlSeconds", cacheTtl).toInt()
             store.allowCommands =
