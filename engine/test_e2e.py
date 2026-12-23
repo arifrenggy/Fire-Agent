@@ -214,10 +214,11 @@ class E2ETest(unittest.TestCase):
             "approved": True})
         self.assertEqual(status, 403)
         # A real Keystore-style signature over the exact message works.
-        message = engine.approval_message(request_id, approval_id, True)
+        message = engine.approval_decision_message(
+            request_id, approval_id, "once")
         status, body = self.post_json("/approve", {
             "requestId": request_id, "approvalId": approval_id,
-            "approved": True,
+            "approved": True, "decision": "once",
             "signature": sign_approval(private_scalar, message)})
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])

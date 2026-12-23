@@ -350,17 +350,36 @@ fun App() {
         // on Terminal/Settings, but not a modal dialog: the page behind
         // it stays readable and scrollable. In Chat it sits above the
         // model picker and composer.
+        var approvalError by remember { mutableStateOf("") }
+        var approvalSending by remember { mutableStateOf(false) }
         ChatRunState.approval?.let { (id, ap) ->
             ApprovalPopup(
                 command = ap.command,
                 modifier = Modifier.align(Alignment.BottomCenter)
                     .padding(horizontal = 14.dp,
                         vertical = if (page == Page.Chat) 132.dp else 24.dp),
-                onDecide = { approved ->
-                    ChatRunState.lastDecidedApprovalId = ap.id
-                    ChatRunState.approval = null
-                    AgentService.clearApproval(ctx)
-                    thread { Runtime.approve(ctx, id, ap.id, approved) }
+                error = approvalError,
+                sending = approvalSending,
+                onDecide = { decision ->
+                    approvalSending = true; approvalError = ""
+                    thread {
+                        val result = Runtime.approve(ctx, id, ap.id, decision)
+                        scope.launch {
+                            approvalSending = false
+                            if (result.isSuccess) {
+                                ChatRunState.lastDecidedApprovalId = ap.id
+                                ChatRunState.approval = null
+                                AgentService.clearApproval(ctx)
+                            } else {
+                                // U2: popup tetap tampil dengan pesan
+                                // dan pilihan yang sama untuk coba lagi.
+                                approvalError = "Keputusan gagal terkirim: " +
+                                    (result.exceptionOrNull()?.message
+                                        ?: "mesin tidak menjawab") +
+                                    ". Coba lagi."
+                            }
+                        }
+                    }
                 })
         }
         }
@@ -372,7 +391,8 @@ fun App() {
  *  decision path, queue, and timeout are unchanged. */
 @Composable
 fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
-                  onDecide: (Boolean) -> Unit) {
+                  error: String = "", sending: Boolean = false,
+                  onDecide: (ApprovalDecision) -> Unit) {
     var detail by remember(command) { mutableStateOf(false) }
     Card(modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = DangerBg),
@@ -395,16 +415,35 @@ fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
                     }
                 }
             }
+            if (error.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(error, color = Color(0xFFB3261E), fontSize = 13.sp)
+            }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { detail = !detail }) {
                     Text(if (detail) "Tutup detail" else "Detail")
                 }
                 Spacer(Modifier.weight(1f))
-                OutlinedButton(onClick = { onDecide(false) }) { Text("Tolak") }
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = { onDecide(true) }) { Text("Setujui") }
+                OutlinedButton(onClick = { onDecide(ApprovalDecision.REJECT) },
+                    enabled = !sending) { Text("Tolak") }
             }
+            Spacer(Modifier.height(8.dp))
+            // Izin 3 tingkat (keputusan Arif): sekali saja, selalu
+            // untuk tindakan yang sama, total hanya sesi chat ini.
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { onDecide(ApprovalDecision.ONCE) },
+                    enabled = !sending) { Text("Sekali saja") }
+                OutlinedButton(onClick = { onDecide(ApprovalDecision.ALWAYS) },
+                    enabled = !sending) { Text("Selalu") }
+                OutlinedButton(
+                    onClick = { onDecide(ApprovalDecision.SESSION_TOTAL) },
+                    enabled = !sending) { Text("Total sesi ini") }
+            }
+            Text("Selalu = tindakan yang sama diingat. Total sesi ini = " +
+                "semua tindakan tanpa kartu, hanya sesi chat ini.",
+                color = Dim, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 6.dp))
         }
     }
 }
@@ -966,7 +1005,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         requestId = id; approval = id to ap
                         notes = (notes + "Menunggu persetujuanmu: ${ap.command}")
                             .takeLast(6)
-                        AgentService.notifyApproval(ctx, ap.id, ap.command)
+                        AgentService.notifyApproval(ctx, id, ap.id, ap.command)
                     },
                     onSettingsChange = { key, value ->
                         val applied = runCatching {
@@ -2372,12 +2411,19 @@ fun ProviderSettings(store: Store) {
     var status by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var refresh by remember { mutableStateOf(0) }
+    var confirmDisconnect by remember { mutableStateOf(false) }
     val provider = Provider.entries.firstOrNull { it.id == selected } ?: Provider.Groq
 
     fun checkConnection(providerId: String) {
         val p = Provider.entries.firstOrNull { it.id == providerId } ?: return
         if (!p.needsKey) {
             loading = false; status = p.hint; return
+        }
+        if (store.apiKeyStatus(p.id) == ApiKeyStatus.UNREADABLE) {
+            loading = false
+            status = "API key ${p.label} tidak terbaca (rusak). " +
+                "Isi ulang API key lalu simpan."
+            return
         }
         if (!store.hasKey(p.id)) {
             loading = false
@@ -2410,6 +2456,8 @@ fun ProviderSettings(store: Store) {
             SettingsRow(if (selected == p.id) "●" else "○", p.label,
                 when {
                     !p.needsKey -> "Login lewat Terminal · bukan model chat"
+                    store.apiKeyStatus(p.id) == ApiKeyStatus.UNREADABLE ->
+                        "API key tidak terbaca · isi ulang"
                     store.hasKey(p.id) -> "Terhubung · API key tersimpan terenkripsi"
                     else -> "Belum terhubung"
                 }) {
@@ -2443,12 +2491,38 @@ fun ProviderSettings(store: Store) {
             OutlinedButton(onClick = { checkConnection(provider.id) }) {
                 Text("Periksa koneksi")
             }
+            if (store.apiKeyStatus(provider.id) != ApiKeyStatus.MISSING) {
+                Spacer(Modifier.width(10.dp))
+                OutlinedButton(onClick = { confirmDisconnect = true }) {
+                    Text("Putuskan")
+                }
+            }
             if (loading) {
                 Spacer(Modifier.width(12.dp))
                 CircularProgressIndicator(Modifier.size(18.dp), color = Dim,
                     strokeWidth = 2.dp)
             }
         }
+    }
+    if (confirmDisconnect) {
+        AlertDialog(
+            onDismissRequest = { confirmDisconnect = false },
+            title = { Text("Putuskan ${provider.label}?") },
+            text = { Text("API key ${provider.label} dihapus dari HP ini. " +
+                "Model provider ini tidak bisa dipakai sampai API key " +
+                "diisi lagi.") },
+            confirmButton = {
+                Button(onClick = {
+                    store.clearApiKey(provider.id)
+                    keyText = ""; confirmDisconnect = false; refresh++
+                    status = "${provider.label} diputuskan. API key dihapus."
+                }) { Text("Putuskan") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDisconnect = false }) {
+                    Text("Batal")
+                }
+            })
     }
     if (status.isNotBlank())
         Text(status, color = Dim,

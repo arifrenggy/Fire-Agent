@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -500,15 +501,23 @@ object Runtime {
             List(arr.length()) { arr.getString(it) }
         }
 
-    fun approve(c: Context, requestId: String, approvalId: String, approved: Boolean) {
-        runCatching {
-            // Signed with the Keystore approval key: the engine accepts
-            // the decision only with this signature, which nothing
-            // inside Ubuntu can produce.
-            post(c, "/approve", JSONObject().put("requestId", requestId)
-                .put("approvalId", approvalId).put("approved", approved)
-                .put("signature", ApprovalKey.sign(requestId, approvalId, approved)))
-        }
+    fun approve(c: Context, requestId: String, approvalId: String,
+                approved: Boolean): Result<Unit> =
+        approve(c, requestId, approvalId,
+            if (approved) ApprovalDecision.ONCE else ApprovalDecision.REJECT)
+
+    /** Kirim keputusan persetujuan dan periksa hasilnya (U2): gagal
+     *  kirim tidak boleh hilang diam-diam. Ditandatangani kunci
+     *  Keystore; lingkup izin ikut ditandatangani (v2). */
+    fun approve(c: Context, requestId: String, approvalId: String,
+                decision: ApprovalDecision): Result<Unit> = runCatching {
+        val r = post(c, "/approve", JSONObject().put("requestId", requestId)
+            .put("approvalId", approvalId).put("approved", decision.approved)
+            .put("decision", decision.wire)
+            .put("signature",
+                ApprovalKey.sign(requestId, approvalId, decision)))
+        if (r.has("error")) error(r.getString("error"))
+        Unit
     }
 
     /** First approval the engine is still waiting on, or null.
@@ -951,7 +960,7 @@ object Scheduler {
                     onNote = {},
                     onApproval = { id, ap ->
                         ChatRunState.approval = id to ap
-                        AgentService.notifyApproval(c, ap.id, ap.command)
+                        AgentService.notifyApproval(c, id, ap.id, ap.command)
                     },
                     onSettingsChange = { key, value ->
                         runCatching { store.applyAgentSetting(key, value) }
@@ -1155,8 +1164,8 @@ class AgentService : Service() {
                                 ChatRunState.approval = pending
                             // Deduped by approval id inside: polling
                             // every 2 seconds never re-alerts or stacks.
-                            notifyApproval(this, pending.second.id,
-                                pending.second.command)
+                            notifyApproval(this, pending.first,
+                                pending.second.id, pending.second.command)
                         }
                         // Approved screen actions from background
                         // runs arrive here; foreground ones already
@@ -1235,22 +1244,63 @@ class AgentService : Service() {
 
         fun clearDone(c: Context) = cancel(c, NotificationIds.DONE)
 
-        fun notifyApproval(c: Context, approvalId: String, text: String) {
+        fun notifyApproval(c: Context, requestId: String,
+                           approvalId: String, text: String) {
             if (approvalId.isNotBlank() &&
                 approvalId == lastApprovalNotifiedId) return
             lastApprovalNotifiedId = approvalId
             val timeoutSeconds = runCatching {
                 Store(c).approvalTimeoutSeconds }.getOrDefault(600)
-            notify(c, NotificationIds.APPROVAL, "Persetujuan diperlukan",
-                text, timeoutMs = timeoutSeconds * 1000L)
+            fun action(decision: ApprovalDecision, label: String,
+                       code: Int): NotificationCompat.Action {
+                val intent = Intent(c, ApprovalActionReceiver::class.java)
+                    .setAction("com.sandalwood.arifrenggy.APPROVAL_DECISION")
+                    .putExtra("requestId", requestId)
+                    .putExtra("approvalId", approvalId)
+                    .putExtra("decision", decision.wire)
+                val pi = PendingIntent.getBroadcast(c, code, intent,
+                    PendingIntent.FLAG_IMMUTABLE or
+                        PendingIntent.FLAG_UPDATE_CURRENT)
+                return NotificationCompat.Action.Builder(
+                    R.drawable.ic_launcher_foreground, label, pi).build()
+            }
+            val open = PendingIntent.getActivity(c, 1,
+                Intent(c, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or
+                    PendingIntent.FLAG_UPDATE_CURRENT)
+            val b = NotificationCompat.Builder(c, "done")
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle("Persetujuan diperlukan")
+                .setContentText(text.take(160))
+                .setStyle(NotificationCompat.BigTextStyle()
+                    .bigText(text.take(1000)))
+                .setContentIntent(open)
+                .setAutoCancel(false)
+                .setTimeoutAfter(timeoutSeconds * 1000L)
+                // Dari notifikasi hanya sekali saja/tolak; izin
+                // selalu/total dipilih sadar di kartu dalam aplikasi.
+                .addAction(action(ApprovalDecision.ONCE, "Setujui", 11))
+                .addAction(action(ApprovalDecision.REJECT, "Tolak", 12))
+            manager(c).notify(NotificationIds.APPROVAL, b.build())
         }
 
         /** Approval decided, timed out, or run ended: cancel at once
          *  instead of leaving a stale request in the shade. */
         fun clearApproval(c: Context) {
-            if (lastApprovalNotifiedId.isBlank()) return
+            // Selalu batalkan (U32): setelah proses mati penanda
+            // memori kosong, tetapi notifikasi basi bisa masih ada.
             lastApprovalNotifiedId = ""
             cancel(c, NotificationIds.APPROVAL)
+        }
+
+        /** Keputusan dari notifikasi gagal terkirim: tampilkan lagi
+         *  dengan pesan agar pengguna bisa mencoba lagi. */
+        fun renotifyApprovalFailed(c: Context, requestId: String,
+                                   approvalId: String) {
+            lastApprovalNotifiedId = ""
+            notifyApproval(c, requestId, approvalId,
+                "Keputusan gagal terkirim. Ketuk Setujui/Tolak untuk " +
+                    "mencoba lagi, atau buka Fire Agent.")
         }
 
         /** Agent-sent notification (notify tool / scheduled result).
@@ -1281,5 +1331,35 @@ class AgentService : Service() {
                 cancel(c, NotificationIds.agentSlot(slot))
             lastAgentNotifyKey = ""
         }
+    }
+}
+
+/** Tombol Setujui/Tolak di notifikasi persetujuan. Keputusan lewat
+ *  jalur tanda tangan yang sama dengan kartu di aplikasi; gagal
+ *  kirim memunculkan lagi notifikasi dengan pesan coba lagi. */
+class ApprovalActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val requestId = intent.getStringExtra("requestId") ?: return
+        val approvalId = intent.getStringExtra("approvalId") ?: return
+        val decision = ApprovalDecision.fromWire(
+            intent.getStringExtra("decision") ?: "")
+        val pending = goAsync()
+        Thread {
+            try {
+                val result = Runtime.approve(
+                    context, requestId, approvalId, decision)
+                if (result.isSuccess) {
+                    ChatRunState.lastDecidedApprovalId = approvalId
+                    if (ChatRunState.approval?.second?.id == approvalId)
+                        ChatRunState.approval = null
+                    AgentService.clearApproval(context)
+                } else {
+                    AgentService.renotifyApprovalFailed(
+                        context, requestId, approvalId)
+                }
+            } finally {
+                pending.finish()
+            }
+        }.start()
     }
 }

@@ -55,12 +55,16 @@ done.
 - **Approval for dangerous commands.** Commands that can destroy work
   stop at a compact approval pop-up at the bottom of the screen, above
   the chat composer in Chat and still visible in Terminal/Settings,
-  with a short summary, Approve/Reject, and Detail for the full
-  command text. Chat stays readable behind it. The decision is
+  with a short summary, Detail for the full command text, and three
+  permission levels: once only, always for the same action, or total
+  for this chat session only. The approval notification carries
+  Approve (once) and Reject buttons. Chat stays readable behind it.
+  The decision is
   signed with a key in the Android Keystore that never enters Ubuntu,
   so the agent cannot approve its own commands from its terminal.
-  Writes outside the workspace and phone storage need approval too,
-  and the engine's own files cannot be rewritten by the agent.
+  Writes or deletes outside the workspace, uploads, and running a
+  download need approval too, reading a private key is refused, and
+  the engine's own files cannot be rewritten by the agent.
 - **Phone storage and background work.** With your permission the agent
   reads and writes phone storage at `/root/phone`. Long tasks keep
   running with a notification when they finish.
@@ -103,8 +107,8 @@ done.
   the engine is ready or actively working.
 - **Allowed domains, phone status, notify, schedules, memory.**
   Domains you list in Pengaturan > Agent & konfigurasi are permanent
-  network permission: curl/wget/git/pip fetch and upload commands to
-  only those hosts skip the approval card, everything else still asks.
+  network permission for one simple fetch from those hosts only;
+  uploads, writing files, and combined commands still ask.
   The agent reads real battery, RAM, storage, and network status
   (`phone_status` tool, `/root/.fire-agent/phone_status.json`; data
   quota is not exposed by Android and is reported unknown), sends

@@ -32,5 +32,11 @@
             android:name="android.accessibilityservice"
             android:resource="@xml/accessibility_service_config" />
     </service>
-    <service android:name=".AgentService" android:exported="false" android:foregroundServiceType="specialUse"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Local AI agent gateway and terminal" /></service></application>
+    <service android:name=".AgentService" android:exported="false" android:foregroundServiceType="specialUse"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Local AI agent gateway and terminal" /></service>
+    <receiver android:name=".ApprovalActionReceiver" android:exported="false">
+        <intent-filter>
+            <action android:name="com.sandalwood.arifrenggy.APPROVAL_DECISION" />
+        </intent-filter>
+    </receiver>
+    </application>
 </manifest>

@@ -376,6 +376,35 @@ object Dangerous {
 }
 
 /** API keys encrypted with an Android Keystore AES-GCM key. */
+/** Keputusan persetujuan pengguna (keputusan Arif 2026-12-23).
+ *  Kontrak ke engine (usulan anggota 2, diselaraskan koordinator):
+ *  POST /approve {requestId, approvalId, approved, decision, signature}
+ *  decision salah satu "reject" | "once" | "always" | "session_total";
+ *  approved = decision != "reject". Tanda tangan mencakup decision
+ *  (lihat ApprovalKey.message) agar lingkup izin tidak bisa diubah
+ *  di tengah jalan. */
+enum class ApprovalDecision(val wire: String) {
+    REJECT("reject"), ONCE("once"), ALWAYS("always"),
+    SESSION_TOTAL("session_total");
+    val approved: Boolean get() = this != REJECT
+    companion object {
+        fun fromWire(wire: String): ApprovalDecision =
+            entries.firstOrNull { it.wire == wire } ?: REJECT
+    }
+}
+
+enum class ApiKeyStatus { MISSING, OK, UNREADABLE }
+
+object ApiKeyLogic {
+    /** Status jujur API key: tersimpan tapi dekripsi kosong = rusak,
+     *  bukan terhubung. */
+    fun status(stored: String?, decrypted: String): ApiKeyStatus = when {
+        stored.isNullOrBlank() -> ApiKeyStatus.MISSING
+        decrypted.isBlank() -> ApiKeyStatus.UNREADABLE
+        else -> ApiKeyStatus.OK
+    }
+}
+
 object KeyVault {
     private const val ALIAS = "sandalwood-provider-keys"
     private fun key(): SecretKey {
@@ -447,11 +476,24 @@ object ApprovalKey {
     fun message(requestId: String, approvalId: String, approved: Boolean): String =
         "fire-approve-v1\n$requestId\n$approvalId\n${if (approved) 1 else 0}"
 
+    /** v2 message binds the permission scope into the signature, so
+     *  "once" can never be upgraded to "always" after signing. */
+    fun message(requestId: String, approvalId: String,
+                decision: ApprovalDecision): String =
+        "fire-approve-v2\n$requestId\n$approvalId\n${decision.wire}"
+
     /** Raw r||s signature, base64url, as the engine's verifier expects. */
-    fun sign(requestId: String, approvalId: String, approved: Boolean): String {
+    fun sign(requestId: String, approvalId: String, approved: Boolean): String =
+        signMessage(message(requestId, approvalId, approved))
+
+    fun sign(requestId: String, approvalId: String,
+             decision: ApprovalDecision): String =
+        signMessage(message(requestId, approvalId, decision))
+
+    private fun signMessage(msg: String): String {
         val signer = Signature.getInstance("SHA256withECDSA")
         signer.initSign(keyPair().private)
-        signer.update(message(requestId, approvalId, approved).toByteArray())
+        signer.update(msg.toByteArray())
         return Base64.encodeToString(derToRaw(signer.sign()),
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
     }
@@ -566,6 +608,18 @@ object AgentSettings {
                     require(items.size <= 20 &&
                         items.all { it.matches(Regex("[0-9a-f]{64}")) }) {
                         "pluginAllowHashes harus SHA-256 hex per baris" }
+                }.joinToString("\n")
+            // Not in writableKeys: only the engine forwards the
+            // user's signed "Selalu" decision as this setting.
+            "permissionGrants" -> value.lines().map { it.trim() }
+                .filter { it.isNotEmpty() }.distinct().also { items ->
+                    require(items.size <= 100) {
+                        "permissionGrants maksimal 100 izin" }
+                    items.forEach {
+                        require(it.length <= 200 &&
+                            it.matches(Regex(
+                                "(net|cmd|file-write):[^\\s]+"))) {
+                            "Izin tidak valid: $it" } }
                 }.joinToString("\n")
             else -> throw IllegalArgumentException(
                 "Pengaturan $key tidak bisa diubah agent. API key hanya " +
@@ -939,6 +993,12 @@ class Store(c: Context) {
     var allowedDomains: String
         get() = prefs.getString("allowedDomains", "") ?: ""
         set(v) = prefs.edit().putString("allowedDomains", v).apply()
+    /** Permanent "Selalu" grants from the approval card, one
+     *  actionKey per line. Only the user's signed card decision
+     *  creates these; the agent cannot write this setting. */
+    var permissionGrants: String
+        get() = prefs.getString("permissionGrants", "") ?: ""
+        set(v) = prefs.edit().putString("permissionGrants", v).apply()
 
     /** One-time migration marker: versions up to 0.2.7 installed a
      *  separate 9Router process. It is removed once, on first start
@@ -970,8 +1030,18 @@ class Store(c: Context) {
         prefs.edit().putString("key-$providerId",
             if (key.isBlank()) "" else KeyVault.encrypt(key.trim())).apply()
     }
+    fun apiKeyStatus(providerId: String): ApiKeyStatus {
+        val stored = prefs.getString("key-$providerId", "")
+        return ApiKeyLogic.status(stored,
+            if (stored.isNullOrBlank()) "" else KeyVault.decrypt(stored))
+    }
+    /** Terhubung hanya bila key benar-benar terbaca; key rusak tidak
+     *  masuk model picker dan tidak dipakai chat. */
     fun hasKey(providerId: String): Boolean =
-        prefs.getString("key-$providerId", "")?.isNotBlank() == true
+        apiKeyStatus(providerId) == ApiKeyStatus.OK
+    fun clearApiKey(providerId: String) {
+        prefs.edit().remove("key-$providerId").apply()
+    }
 
     /** Random token for the app-to-engine bridge on localhost. Stored
      *  under a v2 name on purpose: the v1 token travelled through the
@@ -1018,6 +1088,7 @@ class Store(c: Context) {
             .put("denyCommands", linesJson(denyCommands))
             .put("pluginAllowHashes", linesJson(pluginAllowHashes))
             .put("allowedDomains", linesJson(allowedDomains))
+            .put("permissionGrants", linesJson(permissionGrants))
             .put("phoneStatus", runCatching {
                 PhoneStatus.snapshot(appContext)
             }.getOrElse {
@@ -1060,6 +1131,7 @@ class Store(c: Context) {
             "denyCommands" -> denyCommands = normalized
             "pluginAllowHashes" -> pluginAllowHashes = normalized
             "allowedDomains" -> allowedDomains = normalized
+            "permissionGrants" -> permissionGrants = normalized
         }
         return "Pengaturan diterapkan: $key = $normalized"
     }

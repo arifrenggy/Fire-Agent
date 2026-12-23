@@ -78,3 +78,23 @@ def verify_approval_signature(message, signature_b64, pubkey_b64=None):
 def approval_message(request_id, approval_id, approved):
     return "fire-approve-v1\n%s\n%s\n%s" % (
         request_id, approval_id, "1" if approved else "0")
+
+
+def approval_message_v2(request_id, approval_id, approved, scope,
+                        content_hash, expires_at):
+    """Signed decision bound to the exact card content and expiry.
+
+    scope is one of once|always|session_total (rejected scope is
+    always "once"). The UI signs this exact string; the engine
+    recomputes content_hash from the pending card description and
+    rejects expired or mismatched decisions."""
+    return "fire-approve-v2\n%s\n%s\n%s\n%s\n%s\n%s" % (
+        request_id, approval_id, "1" if approved else "0",
+        scope or "once", content_hash or "", int(expires_at or 0))
+
+
+def approval_decision_message(request_id, approval_id, decision):
+    """UI contract (Anggota 2): decision is reject|once|always|
+    session_total, signed so scope cannot be raised afterwards."""
+    return "fire-approve-v2\n%s\n%s\n%s" % (
+        request_id, approval_id, decision)

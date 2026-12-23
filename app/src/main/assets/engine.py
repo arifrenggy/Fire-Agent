@@ -30,7 +30,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fire_engine.approval_crypto import (  # noqa: E402
     _A, _B, _G, _N, _P, _b64url_decode, _ec_add, _ec_mul,
-    approval_message)
+    approval_decision_message, approval_message,
+    approval_message_v2)
 from fire_engine.approval_crypto import (  # noqa: E402
     verify_approval_signature as _verify_approval_signature)
 from fire_engine.context import compress_messages  # noqa: E402
@@ -41,8 +42,8 @@ from fire_engine.permissions import (  # noqa: E402
     DANGEROUS, DANGEROUS_RE, SECRET_SETTING_WORDS, SETTING_ALIASES,
     SETTING_KEYS, _NETWORK_CMD_RE, _PIPE_SHELL_RE, _SCP_HOST_RE,
     _URL_HOST_RE, command_permission, domain_matches, extract_hosts,
-    is_dangerous, network_domain_allowed, normalize_setting,
-    sanitize_settings)
+    action_key, classify_command, content_hash, is_dangerous,
+    network_domain_allowed, normalize_setting, sanitize_settings)
 from fire_engine.plugin_catalog import (  # noqa: E402
     PLUGIN_CATALOG, _catalog_source, catalog_entry)
 from fire_engine.providers import PROVIDERS, GatewayError, list_models  # noqa: E402
@@ -66,7 +67,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.4.8"
+VERSION = "0.4.9"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -1371,10 +1372,12 @@ def run_process(args, run, emit):
                             entry.get("name"), entry.get("pid"),
                             entry.get("port"), entry.get("logPath")))
         permission = command_permission(command, run.settings)
-        if permission == "deny":
-            return ("Perintah ini ada di daftar larangan pengguna dan "
-                    "tidak dijalankan.")
-        if is_dangerous(command) and permission != "allow":
+        strict = classify_command(command, run.workspace)
+        if permission == "deny" or strict == "deny":
+            return ("Perintah ini ditolak kebijakan ketat/daftar "
+                    "larangan pengguna dan tidak dijalankan.")
+        if (strict == "ask" or is_dangerous(command)) \
+                and permission != "allow":
             refusal = ask_approval(run, emit, command)
             if refusal:
                 return refusal
@@ -1738,10 +1741,20 @@ def run_checkpoint(args, run, emit):
     except Exception:
         return "Checkpoint tidak ditemukan: " + checkpoint_id
     path = str(meta.get("path") or "")
-    if path_policy(path, write=True, workspace=run.workspace) == "deny":
+    policy = path_policy(path, write=True, workspace=run.workspace)
+    if policy == "deny":
         return "Checkpoint menunjuk jalur terlindungi; restore ditolak."
-    # No extra approval card here (Arif: next features should not
-    # focus on permissions); protected paths above still refuse.
+    if policy == "approval":
+        effect = ("menimpa file yang ada" if meta.get("existed") is True
+                  else "menghapus file yang ada sekarang")
+        refusal = ask_approval(
+            run, emit,
+            "Restore checkpoint %s ke %s: akan %s."
+            % (checkpoint_id, path, effect),
+            action_key_value="file-write:%s" % os.path.dirname(
+                _resolved(path, run.workspace)))
+        if refusal:
+            return refusal
     try:
         if meta.get("existed") is True:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -1913,8 +1926,9 @@ class Run:
                 except Exception:
                     pass
 
-    def begin_approval(self, approval_id, description=""):
-        self.approvals[approval_id] = [threading.Event(), False]
+    def begin_approval(self, approval_id, description="",
+                       action_key_value="", expires_at=0):
+        self.approvals[approval_id] = [threading.Event(), False, "once"]
         # Registry the app can poll (POST /approvals): the approval
         # dialog must not depend on one SSE event reaching the UI.
         # On the phone the card was reported missing while the run
@@ -1924,7 +1938,11 @@ class Run:
         with _PENDING_LOCK:
             PENDING_APPROVALS[approval_id] = {
                 "requestId": self.request_id, "id": approval_id,
-                "command": description, "since": int(time.time())}
+                "command": description, "since": int(time.time()),
+                "actionKey": action_key_value,
+                "contentHash": content_hash(description),
+                "expiresAt": int(expires_at or 0),
+                "scopes": ["once", "always", "session_total"]}
 
     def wait_approval(self, approval_id):
         """Returns (approved, timed_out). Unknown ids count as timed out."""
@@ -1939,10 +1957,13 @@ class Run:
             return False, True
         return slot[1], False
 
-    def decide(self, approval_id, approved):
+    def decide(self, approval_id, approved, scope="once"):
         slot = self.approvals.get(approval_id)
         if slot:
             slot[1] = bool(approved)
+            slot[2] = scope if scope in (
+                "once", "always", "session_total") else "once"
+            self._last_approval_scope = slot[2]
             # Leave the pending registry at once, so an app poll in
             # the gap before wait_approval wakes cannot resurrect a
             # dialog the user just answered.
@@ -1955,6 +1976,10 @@ class Run:
 
 RUNS = {}
 BACKGROUND = {}
+# session_total grants live only in engine memory, keyed by chat
+# session id: they end when the session changes or the engine
+# restarts, never persist to settings.
+SESSION_TOTAL_GRANTS = set()
 PENDING_APPROVALS = {}
 _PENDING_LOCK = threading.Lock()
 
@@ -2100,18 +2125,52 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
     raise last or GatewayError("Tidak ada rute provider.")
 
 
-def ask_approval(run, emit, description, log_description=None):
-    """Approval card round-trip. Returns None when approved, else the
-    tool result text explaining the refusal to the model. The card
-    shows `description` in full; the log gets `log_description` when
-    the full text must not be persisted (typed text, screen content)."""
+def ask_approval(run, emit, description, log_description=None,
+                 action_key_value=None):
+    """Approval card round-trip with the 3-tier permission model.
+
+    Contract with the UI (Anggota 2 card):
+    - Event/pending entry: {type:"approval", id, command (full,
+      never truncated), actionKey, contentHash, expiresAt,
+      scopes:["once","always","session_total"]}.
+    - Decision POST /approve: {requestId, approvalId, approved,
+      scope, contentHash, expiresAt, signature} where signature is
+      the Keystore signature over approval_message_v2(...).
+    - "once" approves only this action. "always" remembers the
+      actionKey permanently in settings permissionGrants (sent to
+      the app as a settings_change). "session_total" allows every
+      later action without a card for this chat session only; it
+      lives in engine memory keyed by session id and ends when the
+      session changes or the engine restarts.
+    - "Same action" is the actionKey (see permissions.action_key).
+    Returns None when approved, else refusal text for the model."""
+    key = action_key_value or action_key(description)
+    grants = (run.settings or {}).get("permissionGrants") or []
+    if key in grants or (run.session_id
+                         and run.session_id in SESSION_TOTAL_GRANTS):
+        log_approval("diizinkan izin tersimpan: " + key)
+        return None
     approval_id = uuid.uuid4().hex
+    expires_at = int(time.time()) + int(run.approval_timeout or 120)
     log_approval("diminta: " + (log_description or description))
-    run.begin_approval(approval_id, description)
-    emit({"type": "approval", "id": approval_id, "command": description})
+    run.begin_approval(approval_id, description, key, expires_at)
+    emit({"type": "approval", "id": approval_id, "command": description,
+          "actionKey": key, "contentHash": content_hash(description),
+          "expiresAt": expires_at,
+          "scopes": ["once", "always", "session_total"]})
     approved, timed_out = run.wait_approval(approval_id)
+    scope = "once"
+    # wait_approval popped the slot; scope was stashed by decide().
+    scope = getattr(run, "_last_approval_scope", "once")
     if approved and not run.stopped.is_set():
-        log_approval("disetujui pengguna")
+        if scope == "always" and key not in grants:
+            emit({"type": "settings_change", "key": "permissionGrants",
+                  "value": list(grants) + [key]})
+            run.settings = dict(run.settings or {})
+            run.settings["permissionGrants"] = list(grants) + [key]
+        elif scope == "session_total" and run.session_id:
+            SESSION_TOTAL_GRANTS.add(run.session_id)
+        log_approval("disetujui pengguna (%s)" % scope)
         emit({"type": "note", "text": "Disetujui pengguna."})
         return None
     if timed_out and not run.stopped.is_set():
@@ -2124,8 +2183,20 @@ def ask_approval(run, emit, description, log_description=None):
     return "Pengguna menolak. Jangan jalankan; jelaskan pilihan lain."
 
 
+_TOOL_ENV_ALLOW = (
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL",
+    "TERM", "TZ", "TMPDIR", "PWD", "ANDROID_ROOT", "ANDROID_DATA",
+    "EXTERNAL_STORAGE", "JAVA_HOME", "PYTHONPATH", "NODE_PATH",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "no_proxy")
+
+
 def build_tool_env(run, env_extra=None):
-    env = dict(os.environ)
+    # Allowlist, not denylist (audit A27): only named, non-secret
+    # variables ride into tool/plugin processes.
+    env = {k: os.environ[k] for k in _TOOL_ENV_ALLOW
+           if k in os.environ}
     env.update({
         "FIRE_AGENT_MODE": run.config.get("mode", "chat"),
         "FIRE_AGENT_HOME": FIRE_HOME,
@@ -2161,13 +2232,10 @@ def build_tool_env(run, env_extra=None):
             str(d) for d in
             (run.settings or {}).get("allowedDomains") or []),
     })
-    # Nothing secret rides into tool/plugin processes.
-    for name in list(env):
-        if any(w in name.upper() for w in
-               ("TOKEN", "API_KEY", "PASSWORD", "SECRET")):
-            env.pop(name, None)
     if env_extra:
-        env.update(env_extra)
+        for name, value in env_extra.items():
+            if name.startswith("FIRE_AGENT_"):
+                env[name] = value
     return env
 
 
@@ -2273,7 +2341,7 @@ def run_app_settings(args, run, emit):
             return ("Pengaturan %r tidak bisa diubah dari agent. Kunci yang "
                     "boleh: %s. API key hanya diisi pengguna di Pengaturan."
                     % (key, ", ".join(SETTING_KEYS)))
-        shown = json.dumps(value, ensure_ascii=False)[:300]
+        shown = json.dumps(value, ensure_ascii=False)
         emit({"type": "tool", "text": "Ubah pengaturan %s = %s" % (key, shown)})
         refusal = ask_approval(
             run, emit, "Ubah pengaturan aplikasi: %s = %s" % (key, shown))
@@ -2299,9 +2367,8 @@ def run_plugin(stem, args, run, emit):
     if plugin["sha256"] not in allowed:
         refusal = ask_approval(
             run, emit,
-            "Jalankan plugin %s (%s, sha256 %s…) dengan input: %s"
-            % (stem, plugin["file"], plugin["sha256"][:12],
-               raw_input[:200]))
+            "Jalankan plugin %s (%s, sha256 %s) dengan input: %s"
+            % (stem, plugin["file"], plugin["sha256"], raw_input))
         if refusal:
             return refusal
     argv = (["python3", plugin["path"], raw_input]
@@ -2367,11 +2434,15 @@ def _run_tool_inner(name, args, run, emit):
         command = args.get("command", "")
         emit({"type": "tool", "text": "$ " + command})
         permission = command_permission(command, run.settings)
-        if permission == "deny":
-            log_event("izin", "perintah ditolak daftar larangan: " + command)
-            return ("Perintah ini ada di daftar larangan pengguna "
-                    "(Pengaturan > Agent & konfigurasi) dan tidak dijalankan.")
-        if is_dangerous(command) and permission != "allow":
+        strict = classify_command(command, run.workspace)
+        if permission == "deny" or strict == "deny":
+            log_event("izin", "perintah ditolak kebijakan ketat: " + command)
+            return ("Perintah ini ditolak kebijakan terminal ketat/"
+                    "daftar larangan pengguna dan tidak dijalankan. "
+                    "Membaca kunci privat dan menulis path terlindungi "
+                    "selalu ditolak.")
+        if (strict == "ask" or is_dangerous(command)) \
+                and permission != "allow":
             refusal = ask_approval(run, emit, command)
             if refusal:
                 return refusal
@@ -2427,8 +2498,12 @@ def _run_tool_inner(name, args, run, emit):
                     "mengubahnya sendiri lewat Terminal.")
         if policy == "approval":
             refusal = ask_approval(
-                run, emit, "Tulis file di luar workspace: %s (%d karakter)"
-                % (path, len(content)))
+                run, emit,
+                "Tulis file di luar workspace: %s (%d karakter, "
+                "sha256 %s)\n\n%s"
+                % (path, len(content), content_hash(content), content),
+                action_key_value="file-write:%s" % os.path.dirname(
+                    _resolved(path, run.workspace)))
             if refusal:
                 return refusal
         resolved = _resolved(path, run.workspace)
@@ -3119,15 +3194,35 @@ class Handler(BaseHTTPRequestHandler):
             # nothing inside Ubuntu can forge (audit critical 1).
             request_id = request.get("requestId", "")
             approval_id = request.get("approvalId", "")
-            approved = bool(request.get("approved"))
+            # UI contract (Anggota 2): decision reject|once|always|
+            # session_total, signed over fire-approve-v2 message.
+            decision = request.get("decision")
+            if decision not in ("reject", "once", "always",
+                                "session_total"):
+                # Older body shape fallback, scope once only.
+                decision = ("once" if request.get("approved")
+                            else "reject")
+            approved = decision != "reject"
+            scope = decision if approved else "once"
+            with _PENDING_LOCK:
+                pending = dict(PENDING_APPROVALS.get(approval_id) or {})
+            # Engine-side binding (audit A36): the approval id only
+            # ever maps to the exact card content issued, and an
+            # expired card cannot be decided.
+            if (not pending
+                    or time.time() > int(pending.get("expiresAt") or 0)):
+                self.send_json({"ok": False,
+                                "error": "persetujuan kedaluwarsa atau tidak dikenal"}, 403)
+                return
             signed = verify_approval_signature(
-                approval_message(request_id, approval_id, approved),
+                approval_decision_message(
+                    request_id, approval_id, decision),
                 request.get("signature", ""))
             if not signed:
                 self.send_json({"ok": False, "error": "tanda tangan tidak valid"}, 403)
                 return
             run = RUNS.get(request_id)
-            ok = bool(run and run.decide(approval_id, approved))
+            ok = bool(run and run.decide(approval_id, approved, scope))
             self.send_json({"ok": ok})
             return
         if self.path == "/approvals":

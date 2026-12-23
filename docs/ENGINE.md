@@ -49,7 +49,7 @@ gateway reports that honestly rather than pretending to route it.
 | Session list / resume | Drawer saved chats with search |
 | Model picker | Small picker above the chat composer; only connected providers, then their models; primary and fallback sections |
 | Provider setup | Pengaturan > Provider, native form; account connection and connected status only |
-| Approve / deny command | Compact approval pop-up at the bottom of the screen (above the composer in Chat, also in Terminal/Settings); summary, Approve/Reject, Detail for the full command |
+| Approve / deny command | Compact approval pop-up at the bottom of the screen (above the composer in Chat, also in Terminal/Settings); summary, Detail for the full command, Reject / once / always (same action) / total (this session only); notification Approve (once) and Reject buttons |
 | Terminal tool output | Collapsible tool cards in chat (collapsed by default; Command/Output copy is a redacted summary capped at 300/600 characters), full PTY in the Terminal opened from the chat three-dot menu |
 | Settings | Pengaturan from the drawer, the gear icon, or the chat three-dot menu; there are no bottom tabs |
 | Status | Pengaturan and the install popup |

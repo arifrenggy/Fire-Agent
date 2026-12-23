@@ -694,4 +694,42 @@ class CoreTest {
         assertEquals("Gagal: penyebab tidak diketahui",
             RunOutcome.failureMessage("  "))
     }
+
+    @Test fun apiKeyStatusHonestAboutUnreadableKey() {
+        assertEquals(ApiKeyStatus.MISSING, ApiKeyLogic.status(null, ""))
+        assertEquals(ApiKeyStatus.MISSING, ApiKeyLogic.status("", ""))
+        assertEquals(ApiKeyStatus.MISSING, ApiKeyLogic.status("  ", ""))
+        // Tersimpan tapi dekripsi kosong = rusak, bukan terhubung.
+        assertEquals(ApiKeyStatus.UNREADABLE,
+            ApiKeyLogic.status("iv:ciphertext", ""))
+        assertEquals(ApiKeyStatus.OK,
+            ApiKeyLogic.status("iv:ciphertext", "sk-rahasia"))
+    }
+
+    @Test fun approvalDecisionWireAndScope() {
+        assertEquals("reject", ApprovalDecision.REJECT.wire)
+        assertEquals("once", ApprovalDecision.ONCE.wire)
+        assertEquals("always", ApprovalDecision.ALWAYS.wire)
+        assertEquals("session_total", ApprovalDecision.SESSION_TOTAL.wire)
+        assertFalse(ApprovalDecision.REJECT.approved)
+        assertTrue(ApprovalDecision.ONCE.approved)
+        assertTrue(ApprovalDecision.ALWAYS.approved)
+        assertTrue(ApprovalDecision.SESSION_TOTAL.approved)
+        assertEquals(ApprovalDecision.ALWAYS,
+            ApprovalDecision.fromWire("always"))
+        // Nilai tak dikenal tidak boleh jadi izin.
+        assertEquals(ApprovalDecision.REJECT,
+            ApprovalDecision.fromWire("apa-saja"))
+        assertEquals(ApprovalDecision.REJECT, ApprovalDecision.fromWire(""))
+    }
+
+    @Test fun approvalSignatureMessageBindsDecisionScope() {
+        val once = ApprovalKey.message("req-1", "ap-1",
+            ApprovalDecision.ONCE)
+        val always = ApprovalKey.message("req-1", "ap-1",
+            ApprovalDecision.ALWAYS)
+        assertTrue(once.contains("once"))
+        assertTrue(always.contains("always"))
+        assertFalse(once == always)
+    }
 }
