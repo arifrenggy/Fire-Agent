@@ -738,11 +738,40 @@ fun ModelSettings(store: Store) {
 
 @Composable
 fun TerminalScreen() {
-    AndroidView(factory = { TerminalHost(it).view }, modifier = Modifier.fillMaxSize())
+    val ctx = LocalContext.current
+    AndroidView(factory = { TerminalHost.attach(ctx) }, modifier = Modifier.fillMaxSize())
 }
-class TerminalHost(private val ctx: Context) : TerminalViewClient, TerminalSessionClient {
-    val view = TerminalView(ctx, null)
-    private val session: TerminalSession
+/** One shared PTY session for the whole app. Reopening the Terminal page
+ *  attaches a fresh view to the same Ubuntu session instead of leaking a
+ *  new PRoot process on every visit. */
+class TerminalHost private constructor(private val ctx: Context) :
+        TerminalViewClient, TerminalSessionClient {
+    companion object {
+        @Volatile private var instance: TerminalHost? = null
+        @Volatile private var sessionDead = false
+        fun attach(context: Context): TerminalView {
+            val app = context.applicationContext
+            var host = instance
+            if (host == null || sessionDead) {
+                host = TerminalHost(app); instance = host; sessionDead = false
+            }
+            val view = TerminalView(app, null)
+            view.setTerminalViewClient(host)
+            view.setTextSize(24)
+            view.setBackgroundColor(0xFF141414.toInt())
+            view.attachSession(host.session)
+            view.isFocusable = true; view.isFocusableInTouchMode = true
+            host.view = view
+            view.post {
+                view.requestFocus()
+                (app.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                    .showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            }
+            return view
+        }
+    }
+    @Volatile var view: TerminalView? = null
+    val session: TerminalSession
     init {
         Engine.prepareRootfs(ctx)
         val proot = File(Engine.nativeDir(ctx), "libproot.so").absolutePath
@@ -761,22 +790,13 @@ class TerminalHost(private val ctx: Context) : TerminalViewClient, TerminalSessi
             "TERM=xterm-256color", "COLORTERM=truecolor", "TMPDIR=/tmp",
             "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         session = TerminalSession(proot, ctx.filesDir.absolutePath, argv, env, 2000, this)
-        view.setTerminalViewClient(this)
-        view.setTextSize(24)
-        view.setBackgroundColor(0xFF141414.toInt())
-        view.attachSession(session)
-        view.isFocusable = true; view.isFocusableInTouchMode = true
-        view.post {
-            view.requestFocus()
-            (ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
-                .showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
-        }
     }
     override fun onScale(scale: Float) = scale
     override fun onSingleTapUp(e: MotionEvent?) {
-        view.requestFocus()
+        val v = view ?: return
+        v.requestFocus()
         (ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
-            .showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            .showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
     }
     override fun shouldBackButtonBeMappedToEscape() = false
     override fun shouldEnforceCharBasedInput() = true
@@ -792,9 +812,12 @@ class TerminalHost(private val ctx: Context) : TerminalViewClient, TerminalSessi
     override fun readFnKey() = false
     override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession?) = false
     override fun onEmulatorSet() {}
-    override fun onTextChanged(changedSession: TerminalSession?) { view.onScreenUpdated() }
+    override fun onTextChanged(changedSession: TerminalSession?) { view?.onScreenUpdated() }
     override fun onTitleChanged(changedSession: TerminalSession?) {}
-    override fun onSessionFinished(finishedSession: TerminalSession?) {}
+    override fun onSessionFinished(finishedSession: TerminalSession?) {
+        // The Ubuntu shell died; the next visit starts a fresh session.
+        sessionDead = true
+    }
     override fun onCopyTextToClipboard(session: TerminalSession?, text: String?) {
         (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("terminal", text))
