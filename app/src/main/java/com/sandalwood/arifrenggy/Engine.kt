@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.3.10"
+    const val ENGINE_VERSION = "0.4.0"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -277,6 +277,34 @@ object Engine {
             if (!schedules.exists()) check(writeIfChanged(schedules, "[]\n")) {
                 "gagal dibuat" }
         }
+        attempt("folder skill/proses/checkpoint") {
+            listOf("skills", "process-logs", "checkpoints").forEach {
+                val dir = File(home, it)
+                check(dir.mkdirs() || dir.isDirectory) { "gagal dibuat" }
+            }
+        }
+        attempt("MEMORY.md") {
+            val file = File(home, "MEMORY.md")
+            if (!file.exists()) check(writeIfChanged(file,
+                "# Memory\n\nCatatan agent lintas sesi.\n")) {
+                "gagal dibuat" }
+        }
+        attempt("USER.md") {
+            val file = File(home, "USER.md")
+            if (!file.exists()) check(writeIfChanged(file,
+                "# User\n\nPreferensi pengguna yang dinyatakan.\n")) {
+                "gagal dibuat" }
+        }
+        attempt("processes.json") {
+            val file = File(home, "processes.json")
+            if (!file.exists()) check(writeIfChanged(file, "[]\n")) {
+                "gagal dibuat" }
+        }
+        attempt("todo.json") {
+            val file = File(home, "todo.json")
+            if (!file.exists()) check(writeIfChanged(file, "[]\n")) {
+                "gagal dibuat" }
+        }
         attempt("phone_status.json") {
             // Fresh every sync (heartbeat cycle is 10 seconds): the
             // agent must never plan heavy work from a stale battery.
@@ -300,6 +328,21 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Mekanisme Hermes 0.4.0: verifikasi bukan lagi cuma aturan
+          prompt. Mesin mencatat setiap edit file/perintah dan
+          menahan jawaban akhir sampai ada bukti segar (baca ulang
+          plus uji/build/curl marker untuk kode); klaim selesai
+          tanpa bukti tidak sampai ke pengguna. Tool process adalah
+          registry proses latar (start/list/log/stop/restart dengan
+          pid, port, dan log tercatat; serve kedua dengan nama/port
+          sama ditolak selagi yang pertama jalan). Tool skill
+          menyimpan resep SKILL.md prosedural, todo persisten,
+          checkpoint otomatis sebelum edit pertama dan bisa
+          dipulihkan, session_search mencari isi sesi lama dengan
+          FTS5, memory dua file terbatas MEMORY.md/USER.md, konteks
+          sistem dibekukan per sesi, riwayat panjang dikompresi
+          mesin tanpa panggilan model tambahan, dan tool yang tidak
+          bisa dilayani HP saat ini tidak dikirim ke model.
         - Perbaikan 0.3.10: izin ACCESS_NETWORK_STATE ditambahkan dan
           status jaringan tidak lagi menggagalkan chat; agent wajib
           memverifikasi hasil kerja dengan bukti sebelum bilang

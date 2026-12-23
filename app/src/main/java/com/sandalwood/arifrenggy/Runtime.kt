@@ -296,6 +296,14 @@ object Runtime {
                         "/root/.fire-agent/schedules.json",
                     "FIRE_AGENT_PHONE_STATUS" to
                         "/root/.fire-agent/phone_status.json",
+                    "FIRE_AGENT_SKILLS_DIR" to "/root/.fire-agent/skills",
+                    "FIRE_AGENT_MEMORY_MD" to "/root/.fire-agent/MEMORY.md",
+                    "FIRE_AGENT_USER_MD" to "/root/.fire-agent/USER.md",
+                    "FIRE_AGENT_PROCESSES" to
+                        "/root/.fire-agent/processes.json",
+                    "FIRE_AGENT_TODO" to "/root/.fire-agent/todo.json",
+                    "FIRE_AGENT_CHECKPOINT_DIR" to
+                        "/root/.fire-agent/checkpoints",
                     "FIRE_AGENT_ALLOWED_DOMAINS" to store.allowedDomains
                         .lines().map { it.trim() }
                         .filter { it.isNotEmpty() }.joinToString(","),

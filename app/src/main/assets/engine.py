@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -23,7 +25,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.10"
+VERSION = "0.4.0"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -55,6 +57,17 @@ SCHEDULES_PATH = os.environ.get("FIRE_AGENT_SCHEDULES",
                                 FIRE_HOME + "/schedules.json")
 PHONE_STATUS_PATH = os.environ.get("FIRE_AGENT_PHONE_STATUS",
                                    FIRE_HOME + "/phone_status.json")
+SKILLS_DIR = os.environ.get("FIRE_AGENT_SKILLS_DIR", FIRE_HOME + "/skills")
+MEMORY_MD_PATH = os.environ.get("FIRE_AGENT_MEMORY_MD",
+                                FIRE_HOME + "/MEMORY.md")
+USER_MD_PATH = os.environ.get("FIRE_AGENT_USER_MD", FIRE_HOME + "/USER.md")
+PROCESSES_PATH = os.environ.get("FIRE_AGENT_PROCESSES",
+                                FIRE_HOME + "/processes.json")
+PROCESS_LOG_DIR = os.environ.get("FIRE_AGENT_PROCESS_LOG_DIR",
+                                 FIRE_HOME + "/process-logs")
+TODO_PATH = os.environ.get("FIRE_AGENT_TODO", FIRE_HOME + "/todo.json")
+CHECKPOINT_DIR = os.environ.get("FIRE_AGENT_CHECKPOINT_DIR",
+                                FIRE_HOME + "/checkpoints")
 VERSION_FILE = os.environ.get("FIRE_AGENT_VERSION_FILE", "/etc/fire_agent_version")
 STARTED_AT = time.time()
 # Fixed, agent-readable debug log. It lives outside the workspace so the
@@ -444,7 +457,8 @@ def _under(path, root):
 
 AGENT_READABLE = (LOG_PATH, APPROVAL_LOG_PATH, CONFIG_PATH, FIRE_HOME + "/config.json",
                   RELEASE_NOTES_PATH, VERSION_FILE, HEARTBEAT_PATH,
-                  CACHE_PATH, MEMORY_PATH, SCHEDULES_PATH, PHONE_STATUS_PATH)
+                  CACHE_PATH, MEMORY_PATH, SCHEDULES_PATH, PHONE_STATUS_PATH,
+                  MEMORY_MD_PATH, USER_MD_PATH, PROCESSES_PATH, TODO_PATH)
 
 
 def path_policy(path, write, workspace=None):
@@ -452,7 +466,8 @@ def path_policy(path, write, workspace=None):
     resolved = _resolved(path)
     if not write and (resolved in [_resolved(p) for p in AGENT_READABLE]
                       or _under(resolved, _resolved(SESSION_DIR))
-                      or _under(resolved, _resolved(PLUGINS_DIR))):
+                      or _under(resolved, _resolved(PLUGINS_DIR))
+                      or _under(resolved, _resolved(SKILLS_DIR))):
         return "allow"
     if resolved in PROTECTED_FILES or any(
             _under(resolved, p) for p in PROTECTED_PREFIXES):
@@ -1121,7 +1136,8 @@ def ensure_agent_files():
     now guarantees the pieces it owns: folders, cache file, version
     file, heartbeat, and a session pointer. config.yaml/config.json
     are mirrored per chat from the settings snapshot (below)."""
-    for folder in (FIRE_HOME, SESSION_DIR, PLUGINS_DIR):
+    for folder in (FIRE_HOME, SESSION_DIR, PLUGINS_DIR, SKILLS_DIR,
+                   PROCESS_LOG_DIR, CHECKPOINT_DIR):
         try:
             os.makedirs(folder, exist_ok=True)
         except Exception as e:
@@ -1137,6 +1153,11 @@ def ensure_agent_files():
         _write_if_changed(PHONE_STATUS_PATH, json.dumps(
             {"available": False,
              "note": "Aplikasi Android belum menulis status HP."}) + "\n")
+    if not os.path.exists(PROCESSES_PATH):
+        _write_if_changed(PROCESSES_PATH, "[]\n")
+    if not os.path.exists(TODO_PATH):
+        _write_if_changed(TODO_PATH, "[]\n")
+    ensure_memory_files()
     _write_if_changed(VERSION_FILE,
                       "Fire Agent %s\nengine %s\n" % (VERSION, VERSION))
     if not os.path.exists(os.path.join(SESSION_DIR, "current.json")):
@@ -1204,6 +1225,12 @@ def build_config_yaml(settings, config):
         + '  memory: "/root/.fire-agent/memory.json"\n'
         + '  schedules: "/root/.fire-agent/schedules.json"\n'
         + '  phone_status: "/root/.fire-agent/phone_status.json"\n'
+        + '  skills_dir: "/root/.fire-agent/skills"\n'
+        + '  memory_md: "/root/.fire-agent/MEMORY.md"\n'
+        + '  user_md: "/root/.fire-agent/USER.md"\n'
+        + '  processes: "/root/.fire-agent/processes.json"\n'
+        + '  todo: "/root/.fire-agent/todo.json"\n'
+        + '  checkpoints: "/root/.fire-agent/checkpoints"\n'
         + '  log: "/root/.fire-agent/agent.log"\n')
     digest = hashlib.sha256(body.encode()).hexdigest()
     return "# generated-sha256: %s\n" % digest + body
@@ -1240,6 +1267,30 @@ def sync_config_mirror(settings, config):
 # writes it, and secrets are redacted before storage.
 _MEMORY_LOCK = threading.Lock()
 _SCHEDULE_LOCK = threading.Lock()
+
+
+def ensure_memory_files():
+    """Create bounded MEMORY.md/USER.md (Hermes pattern) once,
+    seeding MEMORY.md from the older memory.json so nothing is lost."""
+    if not os.path.exists(MEMORY_MD_PATH):
+        lines = ["# Memory", "", "Catatan agent lintas sesi.", ""]
+        try:
+            with open(MEMORY_PATH, encoding="utf-8") as f:
+                old = json.load(f)
+            if old.get("currentTask"):
+                lines.append("- Tugas berjalan: " + str(old["currentTask"]))
+            if old.get("step"):
+                lines.append("- Sudah sampai: " + str(old["step"]))
+            for note in (old.get("notes") or [])[-20:]:
+                if isinstance(note, dict) and note.get("text"):
+                    lines.append("- " + str(note["text"]))
+        except Exception:
+            pass
+        _write_if_changed(MEMORY_MD_PATH,
+                          redact_log(chr(10).join(lines))[:2200] + chr(10))
+    if not os.path.exists(USER_MD_PATH):
+        _write_if_changed(USER_MD_PATH,
+                          "# User" + chr(10)*2 + "Preferensi pengguna yang dinyatakan." + chr(10))
 
 
 def load_memory():
@@ -1316,6 +1367,31 @@ def run_memory(args):
     if action == "clear":
         save_memory({"currentTask": "", "step": "", "notes": []})
         return "Memory dibersihkan."
+    if action == "read_files":
+        ensure_memory_files()
+        return json.dumps({
+            "memoryMd": _read_bounded(MEMORY_MD_PATH, MEMORY_MD_LIMIT),
+            "userMd": _read_bounded(USER_MD_PATH, USER_MD_LIMIT),
+            "limits": {"memoryMd": MEMORY_MD_LIMIT,
+                       "userMd": USER_MD_LIMIT}},
+            ensure_ascii=False, indent=2)
+    if action == "append_memory":
+        return _append_bounded(MEMORY_MD_PATH, args.get("note", ""),
+                               MEMORY_MD_LIMIT, "# Memory\n")
+    if action == "append_user":
+        return _append_bounded(USER_MD_PATH, args.get("note", ""),
+                               USER_MD_LIMIT, "# User\n")
+    if action in ("replace_memory", "replace_user"):
+        path = MEMORY_MD_PATH if action == "replace_memory" else USER_MD_PATH
+        limit = MEMORY_MD_LIMIT if action == "replace_memory" \
+            else USER_MD_LIMIT
+        content = redact_log(str(args.get("content") or ""))[:limit]
+        if not content.strip():
+            return "Isi pengganti kosong tidak disimpan."
+        ensure_memory_files()
+        _write_if_changed(path, content.rstrip() + "\n")
+        return "Tersimpan di %s (%d/%d karakter)." % (
+            path, len(content), limit)
     return "Action memory tidak dikenal: " + action
 
 
@@ -1618,6 +1694,788 @@ def run_notify(args, emit):
     return "Notifikasi dikirim ke aplikasi: %s — %s" % (title, text)
 
 
+# ------------------------------------------- Hermes-pattern mechanisms
+# Learned from Hermes Agent's internals (MIT, Nous Research) and adapted
+# to one phone: verification is a mechanism in the engine, not only a
+# prompt rule, and background processes live in a registry instead of
+# the model's memory. The inside agent claimed a Laravel portfolio was
+# done without writing files, then forgot a still-running serve; both
+# failures are structural, so both fixes are structural.
+_CODE_EXTS = {
+    ".php", ".py", ".js", ".jsx", ".ts", ".tsx", ".kt", ".kts", ".java",
+    ".html", ".htm", ".css", ".scss", ".json", ".yaml", ".yml", ".toml",
+    ".sh", ".xml", ".sql", ".vue", ".rb", ".go", ".rs", ".c", ".cpp",
+}
+_MUTATING_RE = [re.compile(p, re.I) for p in (
+    r"(^|[;&|]\s*)(cp|mv|install|mkdir|touch|ln)\b",
+    r"\b(sed\s+-i|perl\s+-[a-z]*pi|tee\b)",
+    r"(?<![0-9<>])>>?\s*[^&\s]",
+    r"\b(composer\s+(create-project|require|install|update)"
+    r"|npm\s+(install|ci|create)|yarn\s+add|pnpm\s+(add|install)"
+    r"|pip3?\s+install|apt(-get)?\s+install"
+    r"|php\s+artisan\s+(make:|migrate|db:seed)"
+    r"|git\s+(apply|checkout|clone|pull|merge|rebase|commit)"
+    r"|laravel\s+new)\b",
+    r"\b(python3?|node)\b.*\b(open\([^)]*['\"][wa]|writeFile|write_text)\b",
+)]
+_FUNCTIONAL_VERIFY_RE = [re.compile(p, re.I) for p in (
+    r"\b(pytest|unittest|phpunit|jest|vitest|mocha)\b",
+    r"\b(gradle|gradlew|mvn|make|cargo|go)\b[^;&|]*\b(test|build|check|lint)\b",
+    r"\bnpm\s+(test|run\s+(test|build|lint|check))\b",
+    r"\bphp\s+artisan\s+(--version|route:list|test)\b",
+    r"\bphp\s+-l\b",
+    r"\bpython3?\s+-m\s+(py_compile|unittest|pytest)\b",
+    r"\bnode\s+--check\b",
+    r"\bcomposer\s+(validate|test)\b",
+    r"\bcurl\b[^;&|]*https?://(127\.0\.0\.1|localhost)",
+    r"\b(php|python3?|node|ruby)\s+(-v|--version|version)\b",
+    r"\b(composer|npm|git)\s+--version\b",
+)]
+_REREAD_VERIFY_RE = [re.compile(p, re.I) for p in (
+    r"(^|[;&|]\s*)(cat|head|tail|grep|rg|ls|stat|sha256sum|md5sum|wc)\b",
+    r"\bgit\s+(diff|status)\b",
+)]
+
+
+def _is_code_target(target):
+    return os.path.splitext(str(target).split(" ")[0])[1].lower() in _CODE_EXTS
+
+
+def record_edit(run, target, kind="file"):
+    target = str(target or "").strip()[:300]
+    if not target:
+        return
+    run.edited_targets[target] = {
+        "time": int(time.time()), "kind": kind,
+        "code": _is_code_target(target) or kind == "terminal",
+        "reread": False}
+    log_event("verifikasi", "edit tercatat, menunggu bukti: " + target)
+
+
+def pending_verification(run):
+    return sorted(run.edited_targets.keys())
+
+
+def record_verification(run, evidence, ok=True, functional=False,
+                        reread_path=""):
+    """Fresh evidence clears the ledger. Re-reading proves a document;
+    code also needs a functional check (test/build/curl marker), which
+    is the exact gap the Laravel claim fell through."""
+    if not ok or not run.edited_targets:
+        return False
+    if functional:
+        cleared = pending_verification(run)
+        run.edited_targets.clear()
+        run.verification_evidence.append({
+            "time": int(time.time()), "evidence": str(evidence)[:300],
+            "cleared": cleared})
+        log_event("verifikasi", "bukti diterima: " + str(evidence)[:200])
+        return True
+    if reread_path:
+        resolved = _resolved(reread_path)
+        for target in list(run.edited_targets):
+            if _resolved(target) == resolved:
+                if run.edited_targets[target].get("code"):
+                    run.edited_targets[target]["reread"] = True
+                    log_event("verifikasi",
+                              "file kode dibaca ulang, masih perlu uji: "
+                              + target)
+                else:
+                    del run.edited_targets[target]
+                    run.verification_evidence.append({
+                        "time": int(time.time()),
+                        "evidence": "baca ulang " + target,
+                        "cleared": [target]})
+                return True
+    return False
+
+
+def command_mutates(command):
+    return any(p.search(command or "") for p in _MUTATING_RE)
+
+
+def command_verification_kind(command):
+    if any(p.search(command or "") for p in _FUNCTIONAL_VERIFY_RE):
+        return "functional"
+    if any(p.search(command or "") for p in _REREAD_VERIFY_RE):
+        return "reread"
+    return ""
+
+
+# Process registry: servers the agent starts detached are recorded with
+# pid + process start-time + port + log path, so list/stop/restart do
+# not depend on the model remembering, and a second serve on the same
+# name/port is refused while the first is alive. The start-time check
+# refuses to kill a recycled pid that is no longer our process.
+_PROCESS_LOCK = threading.Lock()
+
+
+def _pid_start_time(pid):
+    try:
+        with open("/proc/%d/stat" % int(pid), encoding="utf-8") as f:
+            return f.read().rsplit(") ", 1)[-1].split()[19]
+    except Exception:
+        return ""
+
+
+def load_processes():
+    try:
+        with open(PROCESSES_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [p for p in data if isinstance(p, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def save_processes(processes):
+    with _PROCESS_LOCK:
+        os.makedirs(os.path.dirname(PROCESSES_PATH) or ".", exist_ok=True)
+        tmp = PROCESSES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(processes[-50:], f, ensure_ascii=False, indent=2)
+        os.replace(tmp, PROCESSES_PATH)
+    return processes
+
+
+def process_alive(entry):
+    pid = int(entry.get("pid") or 0)
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        with open("/proc/%d/stat" % pid, encoding="utf-8") as f:
+            state = f.read().rsplit(") ", 1)[-1].split()[0]
+        if state == "Z":
+            return False
+    except Exception:
+        return False
+    recorded = str(entry.get("pidStartTime") or "")
+    return not recorded or recorded == _pid_start_time(pid)
+
+
+def refresh_processes():
+    processes = load_processes()
+    changed = False
+    for entry in processes:
+        alive = process_alive(entry)
+        status = "jalan" if alive else "berhenti"
+        if entry.get("status") != status:
+            entry["status"] = status
+            if not alive and not entry.get("stoppedAt"):
+                entry["stoppedAt"] = int(time.time())
+            changed = True
+    if changed:
+        save_processes(processes)
+    return processes
+
+
+def _process_port(command, explicit=None):
+    if explicit:
+        try:
+            return int(explicit)
+        except Exception:
+            pass
+    match = re.search(r"--port[= ](\d{2,5})", command or "") \
+        or re.search(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d{2,5})",
+                     command or "") \
+        or re.search(r"\bPORT=(\d{2,5})\b", command or "")
+    return int(match.group(1)) if match else None
+
+
+def _stop_process_entry(entry):
+    if not process_alive(entry):
+        entry["status"] = "berhenti"
+        return "sudah berhenti"
+    pid = int(entry["pid"])
+    recorded = str(entry.get("pidStartTime") or "")
+    if recorded and recorded != _pid_start_time(pid):
+        return "ditolak: pid sudah dipakai proses lain"
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception as e:
+            return "gagal berhenti: %s" % e
+    for _ in range(30):
+        if not process_alive(entry):
+            break
+        time.sleep(0.1)
+    if process_alive(entry):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:
+            pass
+        time.sleep(0.2)
+    entry["status"] = "berhenti" if not process_alive(entry) else "jalan"
+    entry["stoppedAt"] = int(time.time())
+    return "berhenti" if entry["status"] == "berhenti" else "masih jalan"
+
+
+def run_process(args, run, emit):
+    action = str(args.get("action", "list")).lower()
+    processes = refresh_processes()
+    if action == "list":
+        return json.dumps(processes, ensure_ascii=False, indent=2)
+    if action in ("stop", "restart", "log"):
+        key = str(args.get("id") or args.get("name") or "").strip()
+        entry = next((p for p in processes
+                      if key in (p.get("id"), p.get("name"))), None)
+        if entry is None:
+            return "Proses tidak ditemukan di registry: " + key
+        if action == "log":
+            try:
+                with open(entry.get("logPath", ""), encoding="utf-8",
+                          errors="replace") as f:
+                    return f.read()[-8000:] or "(log kosong)"
+            except Exception as e:
+                return "Log tidak terbaca: %s" % e
+        result = _stop_process_entry(entry)
+        save_processes(processes)
+        log_event("proses", "%s %s: %s" % (action, entry.get("name"), result))
+        if action == "stop" or result.startswith("ditolak"):
+            return "Proses %s (%s) %s." % (
+                entry.get("name"), entry.get("pid"), result)
+        args = dict(args, action="start", name=entry.get("name"),
+                    command=entry.get("command"), port=entry.get("port"))
+        action = "start"
+        processes = refresh_processes()
+    if action == "start":
+        command = str(args.get("command") or "").strip()
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "-",
+                      str(args.get("name") or "proses").strip())[:60] \
+            or "proses"
+        if not command:
+            return "process start perlu command."
+        port = _process_port(command, args.get("port"))
+        for entry in processes:
+            if entry.get("status") == "jalan" and (
+                    entry.get("name") == name
+                    or (port and entry.get("port") == port)):
+                return ("Proses %s sudah jalan (pid %s, port %s, log %s). "
+                        "Pakai ulang sesudah curl membuktikan isinya "
+                        "sekarang, atau process action=stop dulu; jangan "
+                        "start kedua di atasnya." % (
+                            entry.get("name"), entry.get("pid"),
+                            entry.get("port"), entry.get("logPath")))
+        permission = command_permission(command, run.settings)
+        if permission == "deny":
+            return ("Perintah ini ada di daftar larangan pengguna dan "
+                    "tidak dijalankan.")
+        if is_dangerous(command) and permission != "allow":
+            refusal = ask_approval(run, emit, command)
+            if refusal:
+                return refusal
+        os.makedirs(PROCESS_LOG_DIR, exist_ok=True)
+        os.makedirs(run.workspace, exist_ok=True)
+        entry_id = uuid.uuid4().hex[:12]
+        log_path = os.path.join(PROCESS_LOG_DIR, name + ".log")
+        try:
+            log_file = open(log_path, "ab")
+            proc = subprocess.Popen(
+                ["/bin/sh", "-lc", command], cwd=run.workspace,
+                env=build_tool_env(run), stdin=subprocess.DEVNULL,
+                stdout=log_file, stderr=subprocess.STDOUT,
+                start_new_session=True)
+            log_file.close()
+            # Reap the child when it exits so a stopped server does
+            # not linger as a zombie the registry thinks is alive.
+            threading.Thread(target=proc.wait, daemon=True).start()
+        except Exception as e:
+            return "Gagal start proses: %s" % e
+        entry = {
+            "id": entry_id, "name": name, "command": redact_log(command),
+            "pid": proc.pid, "pidStartTime": _pid_start_time(proc.pid),
+            "port": port, "cwd": run.workspace, "logPath": log_path,
+            "startedAt": int(time.time()), "status": "jalan"}
+        processes.append(entry)
+        save_processes(processes)
+        record_edit(run, "proses:" + name, kind="terminal")
+        emit({"type": "tool", "text": "Proses %s pid %s" % (name, proc.pid)})
+        log_event("proses", "start %s pid=%s port=%s" % (name, proc.pid, port))
+        url = (" Buka http://127.0.0.1:%d di browser HP sesudah curl "
+               "membuktikan marker-nya." % port) if port else ""
+        return ("Proses %s jalan detached (id %s, pid %s, log %s).%s "
+                "Verifikasi sekarang dengan curl/cek log; berhenti lewat "
+                "process action=stop name=%s." % (
+                    name, entry_id, proc.pid, log_path, url, name))
+    return "Action process tidak dikenal: " + action
+
+
+# Skills as procedural memory, todo, checkpoints, session search, and
+# context compression: the rest of the Hermes mapping that fits a
+# phone. Skills are SKILL.md recipes the agent writes after complex
+# work; memory is two small bounded files; both are frozen into the
+# system context per session so prompt caching is not broken by every
+# small change mid-conversation.
+MEMORY_MD_LIMIT = 2200
+USER_MD_LIMIT = 1375
+_SKILL_LOCK = threading.Lock()
+_TODO_LOCK = threading.Lock()
+_FROZEN_CONTEXT = {}
+_FROZEN_LOCK = threading.Lock()
+
+
+def _read_bounded(path, limit):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()[:limit]
+    except Exception:
+        return ""
+
+
+def _append_bounded(path, text, limit, header):
+    text = redact_log(str(text or "").strip())[:1000]
+    if not text:
+        return "Teks kosong tidak disimpan."
+    ensure_memory_files()
+    current = _read_bounded(path, limit * 2) or header
+    addition = "\n- " + text.replace("\n", " ") + "\n"
+    combined = current.rstrip() + "\n" + addition
+    trimmed = False
+    while len(combined) > limit:
+        lines = combined.splitlines(True)
+        # Drop the oldest bullet, never the header.
+        index = next((i for i, line in enumerate(lines)
+                      if line.startswith("- ")), None)
+        if index is None:
+            return "Memory penuh dan tidak bisa dipadatkan otomatis."
+        del lines[index]
+        combined = "".join(lines)
+        trimmed = True
+    _write_if_changed(path, combined)
+    return "Tersimpan di %s (%d/%d karakter%s)." % (
+        path, len(combined), limit,
+        ", catatan tertua dipadatkan" if trimmed else "")
+
+
+def memory_files_context():
+    ensure_memory_files()
+    memory = _read_bounded(MEMORY_MD_PATH, MEMORY_MD_LIMIT).strip()
+    user = _read_bounded(USER_MD_PATH, USER_MD_LIMIT).strip()
+    parts = []
+    if memory:
+        parts.append("MEMORY.md:\n" + memory)
+    if user:
+        parts.append("USER.md:\n" + user)
+    return ("\n\nMemory terbatas (beku untuk sesi ini; baca versi "
+            "terbaru lewat tool memory action=read_files):\n"
+            + "\n\n".join(parts)) if parts else ""
+
+
+def _skill_slug(name):
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", str(name or "").strip().lower())
+    return slug.strip(".-")[:64]
+
+
+def _skill_meta_path(slug):
+    return os.path.join(SKILLS_DIR, slug, ".meta.json")
+
+
+def _load_skill_meta(slug):
+    try:
+        with open(_skill_meta_path(slug), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_skill_meta(slug, meta):
+    path = _skill_meta_path(slug)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def list_skills():
+    ensure_agent_files()
+    skills = []
+    try:
+        names = sorted(os.listdir(SKILLS_DIR))
+    except Exception:
+        names = []
+    for slug in names:
+        if slug.startswith("."):
+            continue
+        path = os.path.join(SKILLS_DIR, slug, "SKILL.md")
+        if not os.path.isfile(path):
+            continue
+        text = _read_bounded(path, 4000)
+        description = ""
+        match = re.search(r"^description:\s*(.+)$", text, re.M)
+        if match:
+            description = match.group(1).strip().strip("\"'")
+        meta = _load_skill_meta(slug)
+        last_used = int(meta.get("lastUsedAt") or os.path.getmtime(path))
+        age_days = max(0, int((time.time() - last_used) // 86400))
+        skills.append({
+            "name": slug, "description": description, "path": path,
+            "lastUsedAt": last_used, "ageDays": age_days,
+            "stale": age_days >= 14})
+    return skills
+
+
+def skills_index_context():
+    skills = list_skills()
+    if not skills:
+        return ""
+    lines = ["- %s: %s (%s)" % (s["name"], s["description"] or "tanpa deskripsi",
+                                s["path"]) for s in skills[:40]]
+    return ("\n\nSkill prosedural tersimpan (indeks beku untuk sesi ini; "
+            "baca SKILL.md lewat tool skill sebelum memakai resepnya):\n"
+            + "\n".join(lines))[:3500]
+
+
+def run_skill(args):
+    action = str(args.get("action", "list")).lower()
+    if action == "list":
+        return json.dumps(list_skills(), ensure_ascii=False, indent=2)
+    if action == "curator":
+        archived, stale = [], []
+        for skill in list_skills():
+            if skill["ageDays"] >= 30:
+                source = os.path.join(SKILLS_DIR, skill["name"])
+                archive_dir = os.path.join(SKILLS_DIR, ".archive")
+                os.makedirs(archive_dir, exist_ok=True)
+                target = os.path.join(
+                    archive_dir, "%s-%d" % (skill["name"], int(time.time())))
+                shutil.move(source, target)
+                archived.append(skill["name"])
+            elif skill["stale"]:
+                stale.append(skill["name"])
+        return json.dumps({"archived": archived, "stale": stale},
+                          ensure_ascii=False)
+    slug = _skill_slug(args.get("name"))
+    if not slug:
+        return "Skill perlu name yang valid."
+    folder = os.path.join(SKILLS_DIR, slug)
+    path = os.path.join(folder, "SKILL.md")
+    if action == "read":
+        if not os.path.isfile(path):
+            return "Skill tidak ditemukan: " + slug
+        meta = _load_skill_meta(slug)
+        meta["lastUsedAt"] = int(time.time())
+        _save_skill_meta(slug, meta)
+        return _read_bounded(path, 20000)
+    if action == "write":
+        description = redact_log(str(args.get("description") or ""))[:300]
+        content = redact_log(str(args.get("content") or ""))[:20000]
+        if not description or not content.strip():
+            return "Skill write perlu description dan content."
+        with _SKILL_LOCK:
+            os.makedirs(folder, exist_ok=True)
+            body = ("---\nname: %s\ndescription: %s\n---\n\n%s\n"
+                    % (slug, description, content.strip()))
+            _write_if_changed(path, body)
+            meta = _load_skill_meta(slug)
+            meta.setdefault("createdAt", int(time.time()))
+            meta["lastUsedAt"] = int(time.time())
+            _save_skill_meta(slug, meta)
+        log_event("skill", "skill tersimpan: " + slug)
+        return ("Skill %s tersimpan di %s. Indeksnya masuk konteks "
+                "sesi berikutnya." % (slug, path))
+    if action == "archive":
+        if not os.path.isdir(folder):
+            return "Skill tidak ditemukan: " + slug
+        archive_dir = os.path.join(SKILLS_DIR, ".archive")
+        os.makedirs(archive_dir, exist_ok=True)
+        target = os.path.join(archive_dir,
+                              "%s-%d" % (slug, int(time.time())))
+        shutil.move(folder, target)
+        return "Skill %s diarsipkan ke %s." % (slug, target)
+    return "Action skill tidak dikenal: " + action
+
+
+def load_todos():
+    try:
+        with open(TODO_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [t for t in data if isinstance(t, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def save_todos(todos):
+    with _TODO_LOCK:
+        os.makedirs(os.path.dirname(TODO_PATH) or ".", exist_ok=True)
+        tmp = TODO_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(todos[-100:], f, ensure_ascii=False, indent=2)
+        os.replace(tmp, TODO_PATH)
+    return todos
+
+
+def todo_context():
+    open_items = [t for t in load_todos() if t.get("status") != "done"]
+    if not open_items:
+        return ""
+    lines = ["- [%s] %s (%s)" % (t.get("status", "pending"),
+                                 t.get("text", ""), t.get("id", ""))
+             for t in open_items[:30]]
+    return "\n\nTodo terbuka (beku untuk sesi ini):\n" + "\n".join(lines)
+
+
+def run_todo(args):
+    action = str(args.get("action", "list")).lower()
+    todos = load_todos()
+    if action == "list":
+        return json.dumps(todos, ensure_ascii=False, indent=2)
+    if action == "add":
+        text = redact_log(str(args.get("text") or "").strip())[:500]
+        if not text:
+            return "Todo perlu text."
+        item = {"id": uuid.uuid4().hex[:8], "text": text,
+                "status": "pending", "createdAt": int(time.time()),
+                "updatedAt": int(time.time())}
+        todos.append(item)
+        save_todos(todos)
+        return "Todo tersimpan: %s (%s)" % (text, item["id"])
+    if action == "clear":
+        save_todos([])
+        return "Todo dibersihkan."
+    item_id = str(args.get("id") or "")
+    item = next((t for t in todos if t.get("id") == item_id), None)
+    if item is None:
+        return "Todo tidak ditemukan: " + item_id
+    if action == "delete":
+        save_todos([t for t in todos if t.get("id") != item_id])
+        return "Todo dihapus: " + item_id
+    if action in ("update", "complete"):
+        status = "done" if action == "complete" else str(
+            args.get("status") or item.get("status", "pending")).lower()
+        if status not in ("pending", "in_progress", "done"):
+            return "Status todo harus pending, in_progress, atau done."
+        item["status"] = status
+        if args.get("text"):
+            item["text"] = redact_log(str(args["text"]))[:500]
+        item["updatedAt"] = int(time.time())
+        save_todos(todos)
+        return "Todo %s sekarang %s: %s" % (item_id, status, item["text"])
+    return "Action todo tidak dikenal: " + action
+
+
+def make_checkpoint(run, resolved):
+    """Snapshot a file before the agent's first edit in this run, so a
+    bad edit can be undone. Bounded: 1 MB per file, 50 checkpoints."""
+    if resolved in run.checkpointed:
+        return ""
+    run.checkpointed.add(resolved)
+    try:
+        os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+        stamp = "%d-%s" % (int(time.time()),
+                           hashlib.sha256(resolved.encode()).hexdigest()[:10])
+        folder = os.path.join(CHECKPOINT_DIR, stamp)
+        os.makedirs(folder, exist_ok=True)
+        existed = os.path.isfile(resolved)
+        if existed and os.path.getsize(resolved) <= 1024 * 1024:
+            shutil.copyfile(resolved, os.path.join(folder, "file"))
+        elif existed:
+            existed = "too-large"
+        meta = {"id": stamp, "path": resolved, "existed": existed,
+                "time": int(time.time()), "sessionId": run.session_id}
+        with open(os.path.join(folder, "meta.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        folders = sorted(
+            (os.path.join(CHECKPOINT_DIR, name)
+             for name in os.listdir(CHECKPOINT_DIR)
+             if os.path.isdir(os.path.join(CHECKPOINT_DIR, name))),
+            key=os.path.getmtime)
+        for old in folders[:-50]:
+            shutil.rmtree(old, ignore_errors=True)
+        return stamp
+    except Exception as e:
+        log_event("checkpoint", "gagal membuat checkpoint %s: %s"
+                  % (resolved, e))
+        return ""
+
+
+def list_checkpoints():
+    checkpoints = []
+    try:
+        names = sorted(os.listdir(CHECKPOINT_DIR), reverse=True)
+    except Exception:
+        names = []
+    for name in names[:50]:
+        try:
+            with open(os.path.join(CHECKPOINT_DIR, name, "meta.json"),
+                      encoding="utf-8") as f:
+                checkpoints.append(json.load(f))
+        except Exception:
+            continue
+    return checkpoints
+
+
+def run_checkpoint(args, run, emit):
+    action = str(args.get("action", "list")).lower()
+    if action == "list":
+        return json.dumps(list_checkpoints(), ensure_ascii=False, indent=2)
+    if action != "restore":
+        return "Action checkpoint tidak dikenal: " + action
+    checkpoint_id = re.sub(r"[^A-Za-z0-9_.-]+", "",
+                           str(args.get("id") or ""))
+    folder = os.path.join(CHECKPOINT_DIR, checkpoint_id)
+    try:
+        with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        return "Checkpoint tidak ditemukan: " + checkpoint_id
+    path = str(meta.get("path") or "")
+    if path_policy(path, write=True, workspace=run.workspace) == "deny":
+        return "Checkpoint menunjuk jalur terlindungi; restore ditolak."
+    # No extra approval card here (Arif: next features should not
+    # focus on permissions); protected paths above still refuse.
+    try:
+        if meta.get("existed") is True:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            shutil.copyfile(os.path.join(folder, "file"), path)
+        elif meta.get("existed") is False:
+            if os.path.isfile(path):
+                os.remove(path)
+        else:
+            return "Checkpoint file terlalu besar; tidak ada salinan."
+    except Exception as e:
+        return "Gagal restore checkpoint: %s" % e
+    record_edit(run, path)
+    return ("Checkpoint %s dipulihkan ke %s. Verifikasi isinya sebelum "
+            "bilang selesai." % (checkpoint_id, path))
+
+
+def _session_text(record):
+    parts = []
+    for message in record.get("messages") or []:
+        if isinstance(message, dict):
+            parts.append(str(message.get("content")
+                             or message.get("text") or ""))
+    parts.append(str(record.get("finalText") or ""))
+    return "\n".join(parts)
+
+
+def run_session_search(args):
+    """Full-text search over saved sessions with SQLite FTS5, rebuilt
+    from the session files on each search (bounded, no stale index)."""
+    query = str(args.get("query") or "").strip()
+    tokens = re.findall(r"[A-Za-z0-9_]+", query.lower())
+    if not tokens:
+        return "session_search perlu query."
+    limit = _clamp_int(args.get("limit"), 10, 1, 30)
+    records = []
+    try:
+        names = sorted(os.listdir(SESSION_DIR),
+                       key=lambda n: os.path.getmtime(
+                           os.path.join(SESSION_DIR, n)), reverse=True)
+    except Exception:
+        names = []
+    for name in names[:200]:
+        if not name.endswith(".json") or name == "current.json":
+            continue
+        try:
+            with open(os.path.join(SESSION_DIR, name),
+                      encoding="utf-8") as f:
+                record = json.load(f)
+        except Exception:
+            continue
+        records.append((str(record.get("id") or name[:-5]),
+                        int(record.get("updatedAt") or 0),
+                        _session_text(record)[:50000]))
+    hits = []
+    try:
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE VIRTUAL TABLE sessions USING fts5(id, body)")
+        db.executemany("INSERT INTO sessions(id, body) VALUES (?, ?)",
+                       [(sid, body) for sid, _t, body in records])
+        match = " OR ".join('"%s"' % token for token in tokens[:10])
+        rows = db.execute(
+            "SELECT id, snippet(sessions, 1, '[', ']', '…', 24) "
+            "FROM sessions WHERE sessions MATCH ? ORDER BY rank LIMIT ?",
+            (match, limit)).fetchall()
+        times = {sid: updated for sid, updated, _b in records}
+        hits = [{"id": sid, "updatedAt": times.get(sid, 0),
+                 "snippet": redact_log(snippet)[:600]}
+                for sid, snippet in rows]
+        db.close()
+    except Exception:
+        for sid, updated, body in records:
+            low = body.lower()
+            if any(token in low for token in tokens):
+                index = min((low.find(t) for t in tokens if t in low),
+                            default=0)
+                hits.append({"id": sid, "updatedAt": updated,
+                             "snippet": redact_log(
+                                 body[max(0, index - 120):index + 240])})
+            if len(hits) >= limit:
+                break
+    return json.dumps({"query": query, "hits": hits},
+                      ensure_ascii=False, indent=2)
+
+
+def compress_messages(messages, max_chars=70000):
+    """Deterministic context compression: older turns become a bounded
+    extractive summary, the newest turns stay verbatim. No extra model
+    call, so it costs no quota on the phone."""
+    def size(items):
+        return sum(len(json.dumps(item, ensure_ascii=False, default=str))
+                   for item in items)
+    if size(messages) <= max_chars or len(messages) <= 14:
+        return messages
+    system = messages[:1] if messages and \
+        messages[0].get("role") == "system" else []
+    rest = messages[len(system):]
+    tail = rest[-12:]
+    while tail and tail[0].get("role") == "tool":
+        tail = tail[1:]
+    older = rest[:len(rest) - len(tail)]
+    lines = []
+    for message in older:
+        content = message.get("content") or ""
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False, default=str)
+        content = redact_log(content).replace("\n", " ").strip()
+        if content:
+            lines.append("- %s: %s" % (message.get("role", "?"),
+                                       content[:240]))
+    summary = ("[Ringkasan konteks terkompresi oleh mesin; %d pesan lama "
+               "dipadatkan, pesan terbaru tetap utuh]\n%s"
+               % (len(older), "\n".join(lines)[:6000]))
+    compressed_tail = []
+    for message in tail:
+        item = dict(message)
+        if isinstance(item.get("content"), str) \
+                and len(item["content"]) > 8000:
+            item["content"] = item["content"][:8000] + "\n…[dipotong mesin]"
+        compressed_tail.append(item)
+    return system + [{"role": "user", "content": summary}] + compressed_tail
+
+
+def frozen_system_context(session_id, system):
+    """System prompt + memory + skills index + todo, frozen per
+    session (Hermes prompt-cache rule). A changed app system prompt
+    (new version) recomputes; small memory edits mid-session do not
+    break the cache and are read back through their tools."""
+    digest = hashlib.sha256((system or "").encode()).hexdigest()
+    key = _safe_session_id(session_id) if session_id else ""
+    if key:
+        with _FROZEN_LOCK:
+            cached = _FROZEN_CONTEXT.get(key)
+            if cached and cached[0] == digest:
+                return cached[1]
+    content = ((system or "") + memory_context() + memory_files_context()
+               + skills_index_context() + todo_context())
+    if key:
+        with _FROZEN_LOCK:
+            _FROZEN_CONTEXT[key] = (digest, content)
+            while len(_FROZEN_CONTEXT) > 20:
+                _FROZEN_CONTEXT.pop(next(iter(_FROZEN_CONTEXT)))
+    return content
+
+
 TOOLS = [
     {"type": "function", "function": {
         "name": "terminal",
@@ -1669,9 +2527,12 @@ TOOLS = [
                         "every chat context, so update it as work moves."),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string",
-                       "enum": ["get", "set_task", "add_note", "clear"]},
+                       "enum": ["get", "set_task", "add_note", "clear",
+                       "read_files", "append_memory", "append_user",
+                       "replace_memory", "replace_user"]},
             "task": {"type": "string"}, "step": {"type": "string"},
-            "note": {"type": "string"}}, "required": ["action"]}}},
+            "note": {"type": "string"},
+            "content": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "schedule",
         "description": ("Recurring tasks run by the Android app. "
@@ -1744,6 +2605,74 @@ TOOLS = [
             "package": {"type": "string"}},
             "required": ["action"]}}},
     {"type": "function", "function": {
+        "name": "skill",
+        "description": ("Procedural memory: SKILL.md recipes saved "
+                        "after complex work so the next session reuses "
+                        "a proven route. action=list shows skills and "
+                        "staleness, read loads one (do this before "
+                        "using its recipe), write saves name+"
+                        "description+content, archive removes it from "
+                        "the index, curator archives skills unused "
+                        "for 30 days and reports stale ones."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["list", "read", "write", "archive",
+                                "curator"]},
+            "name": {"type": "string"},
+            "description": {"type": "string"},
+            "content": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "todo",
+        "description": ("Persistent task list across sessions. "
+                        "action=list, add (text), update (id, status "
+                        "pending/in_progress/done), complete, delete, "
+                        "clear. Keep it current on multi-step work."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["list", "add", "update", "complete",
+                                "delete", "clear"]},
+            "id": {"type": "string"}, "text": {"type": "string"},
+            "status": {"type": "string",
+                       "enum": ["pending", "in_progress", "done"]}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "checkpoint",
+        "description": ("Undo snapshots: the engine snapshots a file "
+                        "before your first write_file edit to it in a "
+                        "run. action=list shows checkpoints, restore "
+                        "(id) puts the old content back."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["list", "restore"]},
+            "id": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "session_search",
+        "description": ("Full-text search (SQLite FTS5) over saved "
+                        "chat sessions. Use it to recall what was "
+                        "decided or done in earlier sessions instead "
+                        "of guessing."),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer"}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "process",
+        "description": ("Background process registry for servers and "
+                        "long jobs. action=start runs command detached "
+                        "with a log file and records pid/port; starting "
+                        "the same name or port while it is alive is "
+                        "refused, so stop or reuse the old server "
+                        "instead of stacking a second one. list, log, "
+                        "stop, restart manage it by id or name. Use "
+                        "this instead of nohup in terminal for serve."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["list", "start", "stop", "restart", "log"]},
+            "id": {"type": "string"}, "name": {"type": "string"},
+            "command": {"type": "string"}, "port": {"type": "integer"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
         "name": "notify",
         "description": ("Send an Android notification to the user now, "
                         "for example when a background task finishes or "
@@ -1754,8 +2683,19 @@ TOOLS = [
 ]
 
 
-def build_tools(config):
-    return TOOLS + plugin_tools(config)
+def build_tools(config, settings=None):
+    """Toolset gating (Hermes check_fn pattern): a tool the phone
+    cannot currently serve is not sent to the model at all, saving
+    tokens and false attempts. android_ui needs the accessibility
+    service the user enables; plugins follow their config switch."""
+    settings = settings or {}
+    tools = []
+    for tool in TOOLS:
+        name = tool["function"]["name"]
+        if name == "android_ui" and settings.get("androidUiEnabled") is not True:
+            continue
+        tools.append(tool)
+    return tools + plugin_tools(config)
 
 
 class Run:
@@ -1776,6 +2716,12 @@ class Run:
         self.approvals = {}  # approval id -> [Event, decision]
         self.android_ui = {}  # request id -> [Event, result]
         self.process = None  # tool subprocess currently running, if any
+        # Verification ledger (Hermes verification_stop pattern): edits
+        # recorded here must gain fresh evidence before a final answer.
+        self.edited_targets = {}
+        self.verification_evidence = []
+        self.verify_followups = 0
+        self.checkpointed = set()
 
     def stop(self):
         """Stop means stop: flag the loop, wake approval waits, and kill
@@ -1953,53 +2899,63 @@ def ask_approval(run, emit, description, log_description=None):
     return "Pengguna menolak. Jangan jalankan; jelaskan pilihan lain."
 
 
-def run_subprocess(argv, run, input_text=None, env_extra=None):
-    """Run one tool subprocess in the run workspace with the configured
-    timeout; Stop kills the whole process group."""
+def build_tool_env(run, env_extra=None):
+    env = dict(os.environ)
+    env.update({
+        "FIRE_AGENT_MODE": run.config.get("mode", "chat"),
+        "FIRE_AGENT_HOME": FIRE_HOME,
+        "FIRE_AGENT_WORKSPACE": run.workspace,
+        "FIRE_AGENT_WORKING_DIRECTORY": run.workspace,
+        "FIRE_AGENT_CONFIG": CONFIG_PATH,
+        "FIRE_AGENT_SESSION_DIR": SESSION_DIR,
+        "FIRE_AGENT_PLUGINS_DIR": PLUGINS_DIR,
+        "FIRE_AGENT_SKILLS_DIR": SKILLS_DIR,
+        "FIRE_AGENT_MEMORY_MD": MEMORY_MD_PATH,
+        "FIRE_AGENT_USER_MD": USER_MD_PATH,
+        "FIRE_AGENT_PROCESSES": PROCESSES_PATH,
+        "FIRE_AGENT_TODO": TODO_PATH,
+        "FIRE_AGENT_CACHE": CACHE_PATH,
+        "FIRE_AGENT_LOG": LOG_PATH,
+        "FIRE_AGENT_VERSION": VERSION,
+        "FIRE_AGENT_VERSION_FILE": VERSION_FILE,
+        "FIRE_AGENT_TOOL_TIMEOUT":
+            str(run.config["timeouts"]["tool_seconds"]),
+        "FIRE_AGENT_APPROVAL_TIMEOUT":
+            str(run.config["timeouts"]["approval_seconds"]),
+        "FIRE_AGENT_PROVIDER_TIMEOUT":
+            str(run.config["timeouts"]["provider_seconds"]),
+        "FIRE_AGENT_MAX_STEPS": str(run.config["agent"]["max_steps"]),
+        "FIRE_AGENT_CACHE_ENABLED":
+            str(run.config["cache"]["enabled"]).lower(),
+        "FIRE_AGENT_CACHE_TTL":
+            str(run.config["cache"]["ttl_seconds"]),
+        "FIRE_AGENT_MEMORY": MEMORY_PATH,
+        "FIRE_AGENT_SCHEDULES": SCHEDULES_PATH,
+        "FIRE_AGENT_PHONE_STATUS": PHONE_STATUS_PATH,
+        "FIRE_AGENT_ALLOWED_DOMAINS": ",".join(
+            str(d) for d in
+            (run.settings or {}).get("allowedDomains") or []),
+    })
+    # Nothing secret rides into tool/plugin processes.
+    for name in list(env):
+        if any(w in name.upper() for w in
+               ("TOKEN", "API_KEY", "PASSWORD", "SECRET")):
+            env.pop(name, None)
+    if env_extra:
+        env.update(env_extra)
+    return env
+
+
+def run_subprocess_result(argv, run, input_text=None, env_extra=None):
+    """Returns (text, returncode). The verification ledger needs the
+    real exit code: a test command that printed nicely but failed is
+    not evidence."""
     proc = None
     timeout = run.config["timeouts"]["tool_seconds"]
     try:
         os.makedirs(run.workspace, exist_ok=True)
-        env = dict(os.environ)
-        env.update({
-            "FIRE_AGENT_MODE": run.config.get("mode", "chat"),
-            "FIRE_AGENT_HOME": FIRE_HOME,
-            "FIRE_AGENT_WORKSPACE": run.workspace,
-            "FIRE_AGENT_WORKING_DIRECTORY": run.workspace,
-            "FIRE_AGENT_CONFIG": CONFIG_PATH,
-            "FIRE_AGENT_SESSION_DIR": SESSION_DIR,
-            "FIRE_AGENT_PLUGINS_DIR": PLUGINS_DIR,
-            "FIRE_AGENT_CACHE": CACHE_PATH,
-            "FIRE_AGENT_LOG": LOG_PATH,
-            "FIRE_AGENT_VERSION": VERSION,
-            "FIRE_AGENT_VERSION_FILE": VERSION_FILE,
-            "FIRE_AGENT_TOOL_TIMEOUT":
-                str(run.config["timeouts"]["tool_seconds"]),
-            "FIRE_AGENT_APPROVAL_TIMEOUT":
-                str(run.config["timeouts"]["approval_seconds"]),
-            "FIRE_AGENT_PROVIDER_TIMEOUT":
-                str(run.config["timeouts"]["provider_seconds"]),
-            "FIRE_AGENT_MAX_STEPS": str(run.config["agent"]["max_steps"]),
-            "FIRE_AGENT_CACHE_ENABLED":
-                str(run.config["cache"]["enabled"]).lower(),
-            "FIRE_AGENT_CACHE_TTL":
-                str(run.config["cache"]["ttl_seconds"]),
-            "FIRE_AGENT_MEMORY": MEMORY_PATH,
-            "FIRE_AGENT_SCHEDULES": SCHEDULES_PATH,
-            "FIRE_AGENT_PHONE_STATUS": PHONE_STATUS_PATH,
-            "FIRE_AGENT_ALLOWED_DOMAINS": ",".join(
-                str(d) for d in
-                (run.settings or {}).get("allowedDomains") or []),
-        })
-        # Nothing secret rides into tool/plugin processes.
-        for name in list(env):
-            if any(w in name.upper() for w in
-                   ("TOKEN", "API_KEY", "PASSWORD", "SECRET")):
-                env.pop(name, None)
-        if env_extra:
-            env.update(env_extra)
         proc = subprocess.Popen(
-            argv, cwd=run.workspace, env=env,
+            argv, cwd=run.workspace, env=build_tool_env(run, env_extra),
             stdin=subprocess.PIPE if input_text is not None else None,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, start_new_session=True)
@@ -2012,16 +2968,22 @@ def run_subprocess(argv, run, input_text=None, env_extra=None):
             except Exception:
                 proc.kill()
             proc.communicate()
-            return "Perintah melewati batas %d detik dan dihentikan." % timeout
+            return ("Perintah melewati batas %d detik dan dihentikan."
+                    % timeout, None)
         if run.stopped.is_set():
-            return "Dihentikan pengguna."
-        return ((out or "").strip()
-                or f"(selesai, kode keluar {proc.returncode})")[-8000:]
+            return "Dihentikan pengguna.", proc.returncode
+        return (((out or "").strip()
+                 or f"(selesai, kode keluar {proc.returncode})")[-8000:],
+                proc.returncode)
     except Exception as e:
-        return f"Gagal menjalankan: {e}"
+        return f"Gagal menjalankan: {e}", None
     finally:
         if run.process is proc:
             run.process = None
+
+
+def run_subprocess(argv, run, input_text=None, env_extra=None):
+    return run_subprocess_result(argv, run, input_text, env_extra)[0]
 
 
 SETTING_ALIASES = {
@@ -2090,10 +3052,16 @@ def run_app_settings(args, run, emit):
             "versionFile": VERSION_FILE, "workspace": run.workspace,
             "memory": MEMORY_PATH, "schedules": SCHEDULES_PATH,
             "phoneStatus": PHONE_STATUS_PATH,
+            "skillsDir": SKILLS_DIR, "memoryMd": MEMORY_MD_PATH,
+            "userMd": USER_MD_PATH, "processes": PROCESSES_PATH,
+            "todo": TODO_PATH, "checkpoints": CHECKPOINT_DIR,
             "screenshots": WORKSPACE + "/screenshots",
             "phone": PHONE}
         snapshot["memory"] = load_memory()
         snapshot["schedules"] = load_schedules()
+        snapshot["skills"] = list_skills()
+        snapshot["todos"] = load_todos()
+        snapshot["processes"] = refresh_processes()
         try:
             with open(PHONE_STATUS_PATH, encoding="utf-8") as f:
                 snapshot["phoneStatus"] = json.load(f)
@@ -2185,6 +3153,19 @@ def run_tool(name, args, run, emit):
     if name == "phone_status":
         emit({"type": "tool", "text": "Cek status HP"})
         return run_phone_status()
+    if name == "skill":
+        emit({"type": "tool", "text": "Skill " + str(args.get("action", "list"))})
+        return run_skill(args)
+    if name == "todo":
+        emit({"type": "tool", "text": "Todo " + str(args.get("action", "list"))})
+        return run_todo(args)
+    if name == "checkpoint":
+        return run_checkpoint(args, run, emit)
+    if name == "session_search":
+        emit({"type": "tool", "text": "Cari sesi: " + str(args.get("query", ""))})
+        return run_session_search(args)
+    if name == "process":
+        return run_process(args, run, emit)
     if name == "notify":
         return run_notify(args, emit)
     if name == "plugin_catalog":
@@ -2205,7 +3186,26 @@ def run_tool(name, args, run, emit):
             refusal = ask_approval(run, emit, command)
             if refusal:
                 return refusal
-        return run_subprocess(["/bin/sh", "-lc", command], run)
+        mutates = command_mutates(command)
+        if mutates:
+            record_edit(run, "terminal: " + command[:160], kind="terminal")
+        result, returncode = run_subprocess_result(
+            ["/bin/sh", "-lc", command], run)
+        kind = command_verification_kind(command)
+        # A curl that returns the framework default page proves the
+        # opposite of done, however clean its exit code is.
+        default_page = "Let's get started" in result
+        if returncode == 0 and kind == "functional" and not default_page:
+            record_verification(run, command[:200], functional=True)
+        elif returncode == 0 and kind == "reread" and not mutates:
+            # Re-reading through terminal clears documents; code still
+            # needs a functional check, so only clear non-code here.
+            for target in list(run.edited_targets):
+                if not run.edited_targets[target].get("code"):
+                    record_verification(
+                        run, "baca ulang lewat terminal",
+                        reread_path=target)
+        return result
     if name == "read_file":
         path = args.get("path", "")
         emit({"type": "tool", "text": "Baca " + path})
@@ -2219,7 +3219,10 @@ def run_tool(name, args, run, emit):
                 return refusal
         try:
             with open(_resolved(path), encoding="utf-8", errors="replace") as f:
-                return f.read()[-12000:]
+                content = f.read()[-12000:]
+            record_verification(run, "baca ulang " + path,
+                                reread_path=path)
+            return content
         except Exception as e:
             return f"Gagal membaca: {e}"
     if name == "write_file":
@@ -2240,11 +3243,16 @@ def run_tool(name, args, run, emit):
             if refusal:
                 return refusal
         resolved = _resolved(path)
+        make_checkpoint(run, resolved)
         try:
             os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
             with open(resolved, "w", encoding="utf-8") as f:
                 f.write(content)
-            return "Tertulis: " + resolved
+            record_edit(run, resolved)
+            return ("Tertulis: " + resolved + ". Verifikasi wajib: baca "
+                    "ulang file ini dan jalankan uji/build/curl yang "
+                    "membuktikan hasilnya sebelum bilang selesai; mesin "
+                    "menahan jawaban akhir tanpa bukti itu.")
         except Exception as e:
             return f"Gagal menulis: {e}"
     return "Tool tidak dikenal: " + name
@@ -2283,8 +3291,10 @@ def agent_loop(request, run, emit):
                   "text": "Sesi dipulihkan dari %s/%s.json."
                           % (SESSION_DIR, _safe_session_id(run.session_id))})
     messages = [{"role": "system",
-                 "content": request.get("system", "") + memory_context()}]
+                 "content": frozen_system_context(
+                     run.session_id, request.get("system", ""))}]
     messages += history
+    messages = compress_messages(messages)
     save_session(run, request, "berjalan")
     cached = cache_lookup(routes, messages, config)
     if cached:
@@ -2293,16 +3303,68 @@ def agent_loop(request, run, emit):
         emit({"type": "delta", "text": cached})
         save_session(run, request, "selesai-cache", cached)
         return cached
-    tools = build_tools(config)
+    tools = build_tools(config, run.settings)
     final_text = ""
     for _ in range(config["agent"]["max_steps"]):
         if run.stopped.is_set():
             emit({"type": "note", "text": "Dihentikan pengguna."})
             save_session(run, request, "dihentikan", final_text)
             return final_text
-        text, calls = gateway_chat(routes, messages, emit, tools=tools)
+        # Verify-on-stop (Hermes): while edits lack fresh evidence,
+        # buffer this step's deltas. If the model tries to finish,
+        # its unverified claim never reaches the user; the engine
+        # injects one bounded follow-up demanding real proof instead.
+        buffered = []
+        if pending_verification(run):
+            def step_emit(event, buffered=buffered):
+                if event.get("type") == "delta":
+                    buffered.append(event)
+                else:
+                    emit(event)
+        else:
+            step_emit = emit
+        text, calls = gateway_chat(routes, messages, step_emit, tools=tools)
+        if calls:
+            for event in buffered:
+                emit(event)
         final_text = text or final_text
         if not calls:
+            pending = pending_verification(run)
+            if pending and run.verify_followups < 2 \
+                    and not run.stopped.is_set():
+                run.verify_followups += 1
+                emit({"type": "note", "text":
+                      "Mesin menahan jawaban akhir: edit belum "
+                      "terverifikasi (" + ", ".join(pending[:5]) + ")."})
+                log_event("verifikasi",
+                          "jawaban akhir ditahan, belum ada bukti: "
+                          + ", ".join(pending[:5]))
+                messages.append({"role": "assistant",
+                                 "content": text or ""})
+                messages.append({"role": "user", "content":
+                    "[Verifikasi wajib dari mesin] Kamu mengubah: "
+                    + ", ".join(pending[:10])
+                    + ". Belum ada bukti segar sesudah edit itu, jadi "
+                    "kamu belum boleh bilang selesai. Sekarang baca "
+                    "ulang file yang diubah, lalu jalankan uji/build/"
+                    "lint atau curl ke server lokal dan pastikan "
+                    "marker unik hasilmu muncul (bukan halaman default "
+                    "framework). Laporkan output aslinya sebagai bukti. "
+                    "Kalau verifikasi gagal, perbaiki dan ulangi; kalau "
+                    "tidak bisa, bilang belum selesai beserta alasannya."})
+                continue
+            if pending:
+                for event in buffered:
+                    emit(event)
+                warning = ("\n\nBelum diverifikasi: edit berikut belum "
+                           "punya bukti uji sesudah diubah: "
+                           + ", ".join(pending[:10]) + ".")
+                emit({"type": "delta", "text": warning})
+                text = (text or "") + warning
+                final_text = text
+            else:
+                for event in buffered:
+                    emit(event)
             log_event("chat", "selesai")
             if not run.used_tools:
                 cache_store(routes, messages, text, config)
@@ -2328,6 +3390,10 @@ def agent_loop(request, run, emit):
                              "tool_call_id": c["id"] or "",
                              "content": result})
     emit({"type": "note", "text": "Batas langkah agent tercapai."})
+    pending = pending_verification(run)
+    if pending:
+        final_text = (final_text or "") + (
+            "\n\nBelum diverifikasi: " + ", ".join(pending[:10]) + ".")
     save_session(run, request, "batas-langkah", final_text)
     return final_text
 

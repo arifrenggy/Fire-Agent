@@ -347,6 +347,12 @@ object AgentConfigYaml {
         append("  memory: \"/root/.fire-agent/memory.json\"\n")
         append("  schedules: \"/root/.fire-agent/schedules.json\"\n")
         append("  phone_status: \"/root/.fire-agent/phone_status.json\"\n")
+        append("  skills_dir: \"/root/.fire-agent/skills\"\n")
+        append("  memory_md: \"/root/.fire-agent/MEMORY.md\"\n")
+        append("  user_md: \"/root/.fire-agent/USER.md\"\n")
+        append("  processes: \"/root/.fire-agent/processes.json\"\n")
+        append("  todo: \"/root/.fire-agent/todo.json\"\n")
+        append("  checkpoints: \"/root/.fire-agent/checkpoints\"\n")
         append("  log: \"/root/.fire-agent/agent.log\"\n")
     }
 }
@@ -611,6 +617,9 @@ class Store(c: Context) {
                 JSONObject().put("available", false)
                     .put("error", it.message ?: "tidak terbaca")
             })
+            .put("androidUiEnabled", runCatching {
+                AndroidUiBridge.enabledInSettings(appContext)
+            }.getOrDefault(false))
             .put("currentSessionId", currentSessionId)
             .put("writableKeys", JSONArray(AgentSettings.writableKeys))
     }

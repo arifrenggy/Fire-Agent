@@ -302,6 +302,13 @@ class CoreTest {
         assertTrue(t.contains("already running"))
         assertTrue(t.contains("stop the old one first"))
         assertTrue(t.contains("nohup php artisan serve"))
+        // Hermes mechanisms 0.4.0: prompt surface snapshot markers.
+        assertTrue(t.contains("held back until fresh verification"))
+        assertTrue(t.contains("process (background process registry"))
+        assertTrue(t.contains("skill (procedural memory"))
+        assertTrue(t.contains("session_search"))
+        assertTrue(t.contains("frozen into the system"))
+        assertTrue(t.contains("MEMORY.md and USER.md"))
         // PhoneStatus reads ConnectivityManager, which needs this
         // manifest permission or every chat dies (0.3.9 bug).
         val manifest = listOf(

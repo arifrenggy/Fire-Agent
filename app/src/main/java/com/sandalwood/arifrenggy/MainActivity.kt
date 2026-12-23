@@ -1089,6 +1089,7 @@ fun AgentConfigSettings(store: Store) {
     var phoneInfo by remember { mutableStateOf("Status HP: memeriksa…") }
     var scheduleInfo by remember { mutableStateOf("Jadwal: memeriksa…") }
     var memoryInfo by remember { mutableStateOf("Memory: memeriksa…") }
+    var hermesInfo by remember { mutableStateOf("Proses/skill/todo: memeriksa…") }
     var status by remember { mutableStateOf("") }
     var plugins by remember { mutableStateOf<List<String>>(emptyList()) }
     var catalog by remember {
@@ -1150,6 +1151,28 @@ fun AgentConfigSettings(store: Store) {
         plugins = loaded.first.first; cacheInfo = loaded.first.second
         phoneInfo = loaded.second
         scheduleInfo = loaded.third.first; memoryInfo = loaded.third.second
+        hermesInfo = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO) {
+            val home = File(Engine.rootfs(ctx), "root/.fire-agent")
+            val processes = runCatching {
+                org.json.JSONArray(File(home, "processes.json").readText())
+            }.getOrNull()
+            val running = if (processes == null) 0 else
+                (0 until processes.length()).count {
+                    processes.optJSONObject(it)
+                        ?.optString("status") == "jalan" }
+            val skills = File(home, "skills").listFiles()
+                ?.count { it.isDirectory && !it.name.startsWith(".") } ?: 0
+            val todos = runCatching {
+                org.json.JSONArray(File(home, "todo.json").readText())
+            }.getOrNull()
+            val openTodos = if (todos == null) 0 else
+                (0 until todos.length()).count {
+                    todos.optJSONObject(it)?.optString("status") != "done" }
+            "Proses latar jalan: $running · skill tersimpan: $skills · " +
+                "todo terbuka: $openTodos. Agent mengelolanya lewat " +
+                "tool process, skill, dan todo."
+        }
         androidUiInfo = if (AndroidUiBridge.enabledInSettings(ctx))
             "Layanan aksesibilitas Fire Agent UI menyala. Agent bisa " +
                 "screenshot, membaca isi layar, mengetuk, dan mengetik " +
@@ -1247,6 +1270,8 @@ fun AgentConfigSettings(store: Store) {
         SettingsRow("◷", "Jadwal berulang", scheduleInfo)
         HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
         SettingsRow("✎", "Memory lintas sesi", memoryInfo)
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("⚙", "Proses, skill, todo", hermesInfo)
     }
     SettingsCard {
         SettingsRow("▤", "Config agent",

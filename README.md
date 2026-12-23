@@ -103,6 +103,23 @@ done.
   apps — every action except status asks your approval card first,
   and password fields are never read or typed into.
 
+- **Hermes-pattern mechanisms.** Verification is enforced by the
+  engine, not only requested in the prompt: edits are recorded in a
+  ledger and a final answer is held back until fresh evidence
+  arrives (re-read plus a test/build/curl marker for code), so an
+  unverified "done" never reaches you. The `process` tool is a
+  background process registry (start/list/log/stop/restart with pid,
+  port, and log recorded; a second server on the same name or port
+  is refused while the first is alive). `skill` saves procedural
+  `SKILL.md` recipes, `todo` persists across sessions, files are
+  checkpointed before the agent's first edit and can be restored,
+  `session_search` full-text searches saved sessions (SQLite FTS5),
+  memory is two bounded files (`MEMORY.md`, `USER.md`) beside
+  `memory.json`, the system context is frozen per session, long
+  histories are compressed by the engine without an extra model
+  call, and tools the phone cannot currently serve are not sent to
+  the model.
+
 ## Install
 
 Download the latest APK from

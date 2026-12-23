@@ -1004,6 +1004,225 @@ class EngineTest(unittest.TestCase):
         finally:
             server.shutdown(); server.server_close()
 
+    def _temp_engine_paths(self, folder):
+        names = {
+            "FIRE_HOME": folder,
+            "SESSION_DIR": folder + "/session",
+            "PLUGINS_DIR": folder + "/plugins",
+            "SKILLS_DIR": folder + "/skills",
+            "PROCESS_LOG_DIR": folder + "/process-logs",
+            "CHECKPOINT_DIR": folder + "/checkpoints",
+            "CACHE_PATH": folder + "/cache.json",
+            "MEMORY_PATH": folder + "/memory.json",
+            "MEMORY_MD_PATH": folder + "/MEMORY.md",
+            "USER_MD_PATH": folder + "/USER.md",
+            "TODO_PATH": folder + "/todo.json",
+            "PROCESSES_PATH": folder + "/processes.json",
+            "SCHEDULES_PATH": folder + "/schedules.json",
+            "PHONE_STATUS_PATH": folder + "/phone_status.json",
+            "LOG_PATH": folder + "/agent.log",
+            "APPROVAL_LOG_PATH": folder + "/approvals.log",
+            "CONFIG_PATH": folder + "/config.yaml",
+            "VERSION_FILE": folder + "/fire_agent_version",
+            "WORKSPACE": folder + "/workspace",
+        }
+        for name, value in names.items():
+            original = getattr(engine, name)
+            setattr(engine, name, value)
+            self.addCleanup(setattr, engine, name, original)
+        pathlib.Path(folder + "/workspace").mkdir(parents=True, exist_ok=True)
+        engine._FROZEN_CONTEXT.clear()
+        self.addCleanup(engine._FROZEN_CONTEXT.clear)
+
+    def test_verification_ledger_code_needs_functional_evidence(self):
+        run = engine.Run()
+        engine.record_edit(run, "/root/workspace/app.php")
+        # Re-reading code is necessary but not sufficient.
+        engine.record_verification(run, "baca", reread_path="/root/workspace/app.php")
+        self.assertEqual(engine.pending_verification(run),
+                         ["/root/workspace/app.php"])
+        engine.record_verification(run, "curl marker", functional=True)
+        self.assertEqual(engine.pending_verification(run), [])
+        # A document is proven by re-reading it.
+        engine.record_edit(run, "/root/workspace/catatan.md")
+        engine.record_verification(
+            run, "baca", reread_path="/root/workspace/catatan.md")
+        self.assertEqual(engine.pending_verification(run), [])
+        self.assertTrue(engine.command_mutates(
+            "composer create-project laravel/laravel app --no-interaction"))
+        self.assertEqual(engine.command_verification_kind(
+            "php artisan route:list"), "functional")
+        self.assertEqual(engine.command_verification_kind(
+            "grep Portfolio routes/web.php"), "reread")
+
+    def test_verify_on_stop_holds_unverified_claim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            target = folder + "/workspace/app.py"
+            responses = [
+                ("", [{"id": "1", "name": "write_file",
+                       "arguments": json.dumps(
+                           {"path": target, "content": "x = 1\n"})}]),
+                ("Selesai, sudah jadi!", []),
+                ("", [{"id": "2", "name": "terminal",
+                       "arguments": json.dumps(
+                           {"command": "python3 -m py_compile " + target})}]),
+                ("Selesai dan terverifikasi.", []),
+            ]
+            seen_messages = []
+            original = engine.gateway_chat
+
+            def fake_gateway(routes, messages, emit, tools=None):
+                seen_messages.append(json.loads(json.dumps(messages)))
+                text, calls = responses.pop(0)
+                if text:
+                    emit({"type": "delta", "text": text})
+                return text, calls
+
+            engine.gateway_chat = fake_gateway
+            self.addCleanup(setattr, engine, "gateway_chat", original)
+            run = engine.Run(session_id="uji-verifikasi",
+                             request_id="req-verifikasi")
+            events = []
+            result = engine.agent_loop(
+                {"routes": [{"provider": "openrouter", "model": "m"}],
+                 "messages": [{"role": "user", "content": "buat app.py"}],
+                 "system": "sistem", "settings": {},
+                 "sessionId": "uji-verifikasi",
+                 "requestId": "req-verifikasi"},
+                run, events.append)
+            deltas = "".join(e.get("text", "") for e in events
+                             if e["type"] == "delta")
+            # The unverified claim was buffered and discarded; only the
+            # verified final answer reached the user.
+            self.assertNotIn("Selesai, sudah jadi!", deltas)
+            self.assertIn("terverifikasi", result)
+            self.assertTrue(any(
+                "Verifikasi wajib dari mesin" in str(m.get("content"))
+                for m in seen_messages[2]))
+            self.assertEqual(engine.pending_verification(run), [])
+            self.assertTrue(pathlib.Path(target).exists())
+
+    def test_process_registry_refuses_duplicate_and_stops(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            run = engine.Run()
+            run.workspace = folder + "/workspace"
+            started = engine.run_tool(
+                "process",
+                {"action": "start", "name": "serve-uji",
+                 "command": "sleep 30", "port": 18080},
+                run, lambda e: None)
+            self.assertIn("jalan detached", started)
+            duplicate = engine.run_tool(
+                "process",
+                {"action": "start", "name": "serve-lain",
+                 "command": "sleep 30", "port": 18080},
+                run, lambda e: None)
+            self.assertIn("sudah jalan", duplicate)
+            listed = json.loads(engine.run_tool(
+                "process", {"action": "list"}, run, lambda e: None))
+            self.assertEqual(listed[0]["status"], "jalan")
+            stopped = engine.run_tool(
+                "process", {"action": "stop", "name": "serve-uji"},
+                run, lambda e: None)
+            self.assertIn("berhenti", stopped)
+            listed = json.loads(engine.run_tool(
+                "process", {"action": "list"}, run, lambda e: None))
+            self.assertEqual(listed[0]["status"], "berhenti")
+
+    def test_skill_todo_checkpoint_memory_search_compression(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._temp_engine_paths(folder)
+            run = engine.Run(session_id="uji-hermes")
+            run.workspace = folder + "/workspace"
+            # Skill procedural memory.
+            saved = engine.run_tool(
+                "skill",
+                {"action": "write", "name": "laravel-hp",
+                 "description": "Laravel di HP",
+                 "content": "composer create-project --no-interaction"},
+                run, lambda e: None)
+            self.assertIn("tersimpan", saved)
+            self.assertIn("laravel-hp", engine.skills_index_context())
+            self.assertIn("create-project", engine.run_tool(
+                "skill", {"action": "read", "name": "laravel-hp"},
+                run, lambda e: None))
+            # Todo persists.
+            added = engine.run_tool(
+                "todo", {"action": "add", "text": "uji serve"},
+                run, lambda e: None)
+            todo_id = engine.load_todos()[0]["id"]
+            self.assertIn(todo_id, added)
+            engine.run_tool(
+                "todo", {"action": "complete", "id": todo_id},
+                run, lambda e: None)
+            self.assertEqual(engine.load_todos()[0]["status"], "done")
+            # Checkpoint before first edit, restore without a card.
+            target = pathlib.Path(folder + "/workspace/file.txt")
+            target.write_text("lama\n")
+            engine.run_tool(
+                "write_file", {"path": str(target), "content": "baru\n"},
+                run, lambda e: None)
+            checkpoints = engine.list_checkpoints()
+            self.assertEqual(len(checkpoints), 1)
+            restored = engine.run_tool(
+                "checkpoint",
+                {"action": "restore", "id": checkpoints[0]["id"]},
+                engine.Run(), lambda e: None)
+            self.assertIn("dipulihkan", restored)
+            self.assertEqual(target.read_text(), "lama\n")
+            # Bounded memory files.
+            engine.run_tool(
+                "memory", {"action": "append_memory",
+                           "note": "serve lewat process tool"},
+                run, lambda e: None)
+            files = json.loads(engine.run_tool(
+                "memory", {"action": "read_files"}, run, lambda e: None))
+            self.assertIn("process tool", files["memoryMd"])
+            # Session full-text search.
+            pathlib.Path(engine.SESSION_DIR).mkdir(parents=True,
+                                                   exist_ok=True)
+            pathlib.Path(engine.SESSION_DIR + "/s1.json").write_text(
+                json.dumps({"id": "s1", "updatedAt": 1,
+                            "messages": [{"role": "user",
+                                          "content": "portofolio laravel"}],
+                            "finalText": "selesai"}))
+            hits = json.loads(engine.run_tool(
+                "session_search", {"query": "portofolio"},
+                run, lambda e: None))
+            self.assertEqual(hits["hits"][0]["id"], "s1")
+            # Compression keeps system + summary + newest turns.
+            messages = [{"role": "system", "content": "sistem"}] + [
+                {"role": "user", "content": "pesan %d " % i + "x" * 4000}
+                for i in range(30)]
+            compressed = engine.compress_messages(messages, max_chars=20000)
+            self.assertEqual(compressed[0]["role"], "system")
+            self.assertIn("terkompresi", compressed[1]["content"])
+            self.assertLess(len(compressed), len(messages))
+            # Frozen context: same session does not change mid-session.
+            first = engine.frozen_system_context("sesi-beku", "sistem")
+            engine.run_tool(
+                "memory", {"action": "append_memory",
+                           "note": "catatan sesudah beku"},
+                run, lambda e: None)
+            self.assertEqual(
+                engine.frozen_system_context("sesi-beku", "sistem"), first)
+            self.assertIn(
+                "catatan sesudah beku",
+                engine.frozen_system_context("sesi-baru", "sistem"))
+            # Tool gating: android_ui only while accessibility is on.
+            config = engine.load_config("/tidak-ada.yaml", {})
+            names_off = [t["function"]["name"] for t in
+                         engine.build_tools(config, {})]
+            names_on = [t["function"]["name"] for t in engine.build_tools(
+                config, {"androidUiEnabled": True})]
+            self.assertNotIn("android_ui", names_off)
+            self.assertIn("android_ui", names_on)
+            for name in ("process", "skill", "todo", "checkpoint",
+                         "session_search"):
+                self.assertIn(name, names_off)
+
 
 if __name__ == "__main__":
     unittest.main()
