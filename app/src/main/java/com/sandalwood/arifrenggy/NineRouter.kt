@@ -24,11 +24,15 @@ object NineRouter {
     fun installed(c: Context): Boolean =
         File(Engine.rootfs(c), "usr/local/lib/node_modules/9router/cli.js").exists()
 
+    /** Upstream /api/health answers {ok:true} unauthenticated
+     *  (src/app/api/health/route.js in v0.6.5). Strict 200 only, so a
+     *  foreign service on the port never counts as 9Router. */
     fun up(): Boolean = runCatching {
-        val conn = URL("http://127.0.0.1:$PORT/api/auth/status")
+        val conn = URL("http://127.0.0.1:$PORT/api/health")
             .openConnection() as HttpURLConnection
         conn.connectTimeout = 1500; conn.readTimeout = 1500
-        conn.responseCode in 200..499
+        conn.responseCode == 200 &&
+            conn.inputStream.bufferedReader().readText().contains("\"ok\":true")
     }.getOrDefault(false)
 
     /** Random per-install dashboard password, stored encrypted. The upstream
@@ -97,8 +101,24 @@ object NineRouter {
                        onLine: (String) -> Unit): Boolean = runCatching {
         val env = if (withInitialPassword)
             mapOf("INITIAL_PASSWORD" to password(c)) else emptyMap()
+        // Launch the standalone server directly, the same child process
+        // upstream cli.js spawns (node app/custom-server.js with PORT and
+        // HOSTNAME env, cwd = app dir). Going through cli.js with
+        // --skip-update and no TTY forces its tray mode: it downloads a
+        // systray runtime into ~/.9router/runtime and tries to show a
+        // desktop tray icon that cannot exist on the phone. Direct
+        // launch also drops one Node process. NODE_PATH mirrors
+        // hooks/sqliteRuntime.js buildEnvWithRuntime so sql.js and
+        // better-sqlite3 resolve; DATA_DIR pins the data folder.
+        // HOSTNAME is set inside the shell because Engine.shell reserves
+        // it for the guest hostname. Heap cap 768 MB instead of the
+        // launcher's 6144, sized for the phone.
         val p = Engine.shell(c,
-            "exec 9router --host 127.0.0.1 --port $PORT --no-browser --skip-update",
+            "cd /usr/local/lib/node_modules/9router/app && " +
+            "PORT=$PORT HOSTNAME=127.0.0.1 DATA_DIR=/root/.9router " +
+            "NODE_PATH=/root/.9router/runtime/node_modules:" +
+            "/usr/local/lib/node_modules/9router/app/node_modules " +
+            "exec node --max-old-space-size=768 custom-server.js",
             env)
         process = p
         Thread {
@@ -118,7 +138,8 @@ object NineRouter {
         runCatching { process?.destroy() }
         process = null
         runCatching {
-            Engine.shell(c, "pkill -f '[9]router' || true")
+            Engine.shell(c, "pkill -f '[c]ustom-server.js' || true; " +
+                "pkill -f '[9]router' || true")
                 .inputStream.bufferedReader().readText()
         }
         repeat(20) { if (!up()) return; Thread.sleep(500) }

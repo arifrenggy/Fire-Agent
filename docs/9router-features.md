@@ -22,6 +22,17 @@ web, dan tidak ada install terpisah.
   berubah tiap rilis upstream. Yang disalin ke aplikasi adalah
   layarnya: Android memanggil API lokal 9Router, jadi fitur upstream
   tetap utuh dan update cukup menaikkan pin versi.
+- Source v0.6.5 diunduh dan dibaca 2026-12-23 (tarball tag, commit
+  `e6214d7`). Temuan yang diterapkan: launcher `cli/cli.js` dengan
+  `--skip-update` tanpa TTY memaksa mode tray, yang mengunduh runtime
+  systray ke `~/.9router/runtime` dan mencoba ikon tray desktop yang
+  tidak bisa ada di HP. Karena itu aplikasi menjalankan proses anak
+  yang sama seperti launcher: `node app/custom-server.js` dengan env
+  `PORT`/`HOSTNAME=127.0.0.1`, `NODE_PATH` meniru
+  `hooks/sqliteRuntime.js`, `DATA_DIR=/root/.9router`, batas heap
+  768 MB (launcher memakai 6144). Satu proses Node lebih sedikit.
+- Cek jalan memakai `GET /api/health` (`{ok:true}`), 200 saja, supaya
+  layanan asing di port yang sama tidak terhitung 9Router.
 
 ## Inventaris fitur dan keadaan layarnya
 
