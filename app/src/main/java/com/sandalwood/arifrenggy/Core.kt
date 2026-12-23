@@ -1,6 +1,14 @@
 package com.sandalwood.arifrenggy
 
+import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
+import android.os.Environment
+import android.os.StatFs
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -208,7 +216,8 @@ object AgentSettings {
         "toolTimeoutSeconds", "approvalTimeoutSeconds",
         "providerTimeoutSeconds", "maxSteps",
         "cacheEnabled", "cacheTtlSeconds",
-        "allowCommands", "denyCommands", "pluginAllowHashes")
+        "allowCommands", "denyCommands", "pluginAllowHashes",
+        "allowedDomains")
 
     /** Validate and normalize one agent-requested change. Returns the
      *  normalized string form, or throws with a user-readable reason. */
@@ -267,6 +276,18 @@ object AgentSettings {
             "maxSteps" -> intIn(1..100)
             "cacheTtlSeconds" -> intIn(0..86400)
             "allowCommands", "denyCommands" -> lines()
+            "allowedDomains" -> value.lines()
+                .map { it.trim().lowercase().removePrefix("https://")
+                    .removePrefix("http://").substringBefore('/')
+                    .substringBefore(':').trimEnd('.') }
+                .filter { it.isNotEmpty() }.distinct().also { items ->
+                    require(items.size <= 30) {
+                        "allowedDomains maksimal 30 domain" }
+                    items.forEach {
+                        require(it.matches(Regex(
+                            """(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"""))) {
+                            "Domain tidak valid: $it" } }
+                }.joinToString("\n")
             "pluginAllowHashes" -> value.lines().map { it.trim().lowercase() }
                 .filter { it.isNotEmpty() }.also { items ->
                     require(items.size <= 20 &&
@@ -316,18 +337,120 @@ object AgentConfigYaml {
         append("permissions:\n")
         append(listBlock("allow_commands", store.allowCommands))
         append(listBlock("deny_commands", store.denyCommands))
+        append(listBlock("allowed_domains", store.allowedDomains))
         append("paths:\n")
         append("  workspace: \"/root/workspace\"\n")
         append("  phone: \"/root/phone\"\n")
         append("  config: \"/root/.fire-agent/config.yaml\"\n")
         append("  session_dir: \"/root/.fire-agent/session\"\n")
         append("  plugins_dir: \"/root/.fire-agent/plugins\"\n")
+        append("  memory: \"/root/.fire-agent/memory.json\"\n")
+        append("  schedules: \"/root/.fire-agent/schedules.json\"\n")
+        append("  phone_status: \"/root/.fire-agent/phone_status.json\"\n")
         append("  log: \"/root/.fire-agent/agent.log\"\n")
     }
 }
 
 
+/**
+ * Real phone status for the in-app agent, written to
+ * /root/.fire-agent/phone_status.json on every sync. Battery, RAM,
+ * storage, and network come from Android itself; data quota is not
+ * exposed by Android, so it is reported as unknown, never guessed.
+ */
+object PhoneStatus {
+    fun snapshot(c: Context): JSONObject {
+        val battery = c.registerReceiver(null,
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val status = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val percent = if (level >= 0 && scale > 0) level * 100 / scale else -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        val memory = ActivityManager.MemoryInfo().also {
+            (c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager)
+                .getMemoryInfo(it) }
+        val storage = runCatching { StatFs(c.filesDir.absolutePath) }
+            .getOrNull()
+        val external = runCatching {
+            StatFs(Environment.getExternalStorageDirectory().absolutePath)
+        }.getOrNull()
+        val cm = c.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as ConnectivityManager
+        val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val network = when {
+            caps == null -> "tidak ada"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ->
+                "seluler"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
+                "ethernet"
+            else -> "lainnya"
+        }
+        fun mb(bytes: Long) = bytes / (1024 * 1024)
+        return JSONObject()
+            .put("available", true)
+            .put("batteryPercent", percent)
+            .put("charging", charging)
+            .put("ramAvailableMb", mb(memory.availMem))
+            .put("ramTotalMb", mb(memory.totalMem))
+            .put("lowMemory", memory.lowMemory)
+            .put("storageAvailableMb",
+                storage?.let { mb(it.availableBytes) } ?: -1)
+            .put("storageTotalMb", storage?.let { mb(it.totalBytes) } ?: -1)
+            .put("phoneStorageAvailableMb",
+                external?.let { mb(it.availableBytes) } ?: -1)
+            .put("network", network)
+            .put("networkMetered", cm.isActiveNetworkMetered)
+            .put("dataQuota", "tidak diketahui (Android tidak membuka kuota)")
+            .put("updatedAt", System.currentTimeMillis() / 1000)
+    }
+
+    fun summary(c: Context): String = runCatching {
+        val s = snapshot(c)
+        "Baterai ${s.optInt("batteryPercent")}%" +
+            (if (s.optBoolean("charging")) " (mengisi)" else "") +
+            " · RAM bebas ${s.optLong("ramAvailableMb")} MB dari " +
+            "${s.optLong("ramTotalMb")} MB · penyimpanan bebas " +
+            "${s.optLong("storageAvailableMb")} MB · jaringan " +
+            s.optString("network") +
+            (if (s.optBoolean("networkMetered")) " (berbayar/metered)" else "")
+    }.getOrElse { "Status HP belum terbaca: ${it.message}" }
+}
+
+/** Pure schedule timing, shared by the service runner and unit tests. */
+object ScheduleLogic {
+    fun isDue(enabled: Boolean, nextRunAtSeconds: Long,
+              nowSeconds: Long): Boolean =
+        enabled && nextRunAtSeconds in 1..nowSeconds
+
+    /** Next run epoch seconds after [nowSeconds] (local time daily). */
+    fun nextAfter(intervalMinutes: Int?, dailyTime: String?,
+                  nowSeconds: Long): Long {
+        val daily = dailyTime?.trim().orEmpty()
+        val match = Regex("""^([01]\d|2[0-3]):([0-5]\d)$""")
+            .matchEntire(daily)
+        if (match != null) {
+            val cal = java.util.Calendar.getInstance().apply {
+                timeInMillis = nowSeconds * 1000
+                set(java.util.Calendar.HOUR_OF_DAY,
+                    match.groupValues[1].toInt())
+                set(java.util.Calendar.MINUTE, match.groupValues[2].toInt())
+                set(java.util.Calendar.SECOND, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }
+            if (cal.timeInMillis / 1000 <= nowSeconds)
+                cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+            return cal.timeInMillis / 1000
+        }
+        val interval = (intervalMinutes ?: 60).coerceIn(5, 10080)
+        return nowSeconds + interval * 60L
+    }
+}
+
 class Store(c: Context) {
+    private val appContext = c.applicationContext
     private val prefs = c.getSharedPreferences("sandalwood", Context.MODE_PRIVATE)
 
     var provider: String
@@ -387,6 +510,12 @@ class Store(c: Context) {
     var pluginAllowHashes: String
         get() = prefs.getString("pluginAllowHashes", "") ?: ""
         set(v) = prefs.edit().putString("pluginAllowHashes", v).apply()
+    /** Permanent per-domain network permission, one hostname per
+     *  line (*.example.com covers subdomains). Fetch/upload commands
+     *  whose every URL host is listed skip the approval card. */
+    var allowedDomains: String
+        get() = prefs.getString("allowedDomains", "") ?: ""
+        set(v) = prefs.edit().putString("allowedDomains", v).apply()
 
     /** One-time migration marker: versions up to 0.2.7 installed a
      *  separate 9Router process. It is removed once, on first start
@@ -464,6 +593,8 @@ class Store(c: Context) {
             .put("allowCommands", linesJson(allowCommands))
             .put("denyCommands", linesJson(denyCommands))
             .put("pluginAllowHashes", linesJson(pluginAllowHashes))
+            .put("allowedDomains", linesJson(allowedDomains))
+            .put("phoneStatus", PhoneStatus.snapshot(appContext))
             .put("currentSessionId", currentSessionId)
             .put("writableKeys", JSONArray(AgentSettings.writableKeys))
     }
@@ -495,6 +626,7 @@ class Store(c: Context) {
             "allowCommands" -> allowCommands = normalized
             "denyCommands" -> denyCommands = normalized
             "pluginAllowHashes" -> pluginAllowHashes = normalized
+            "allowedDomains" -> allowedDomains = normalized
         }
         return "Pengaturan diterapkan: $key = $normalized"
     }

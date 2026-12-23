@@ -217,6 +217,7 @@ fun App() {
                 Button(onClick = {
                     ChatRunState.lastDecidedApprovalId = ap.id
                     ChatRunState.approval = null
+                    AgentService.clearApproval(ctx)
                     thread { Runtime.approve(ctx, id, ap.id, true) }
                 }) { Text("Setujui") }
             },
@@ -224,6 +225,7 @@ fun App() {
                 OutlinedButton(onClick = {
                     ChatRunState.lastDecidedApprovalId = ap.id
                     ChatRunState.approval = null
+                    AgentService.clearApproval(ctx)
                     thread { Runtime.approve(ctx, id, ap.id, false) }
                 }) { Text("Tolak") }
             })
@@ -573,7 +575,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         requestId = id; approval = id to ap
                         notes = (notes + "Menunggu persetujuanmu: ${ap.command}")
                             .takeLast(6)
-                        AgentService.notifyApproval(ctx, ap.command)
+                        AgentService.notifyApproval(ctx, ap.id, ap.command)
                     },
                     onSettingsChange = { key, value ->
                         val applied = runCatching {
@@ -581,6 +583,11 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         }.getOrElse { "Pengaturan ditolak aplikasi: ${it.message}" }
                         notes = (notes + applied).takeLast(6)
                         thread { Runtime.reloadConfig(ctx) }
+                    },
+                    onNotify = { title, text ->
+                        AgentService.notifyAgent(ctx, title, text)
+                        notes = (notes + "Notifikasi: $title — $text")
+                            .takeLast(6)
                     })
                 val finalText = when {
                     answer.isNotBlank() -> answer.toString()
@@ -596,6 +603,9 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 }
             } finally {
                 // The send button always comes back, whatever happened.
+                // Any approval notification left is stale once the run
+                // ends, decided or not.
+                AgentService.clearApproval(ctx)
                 streaming = ""; working = false; approval = null
                 ChatRunState.sessionId = null
                 ChatRunState.backgroundWorking = false
@@ -1075,6 +1085,10 @@ fun AgentConfigSettings(store: Store) {
     var allow by remember { mutableStateOf(store.allowCommands) }
     var deny by remember { mutableStateOf(store.denyCommands) }
     var pluginHashes by remember { mutableStateOf(store.pluginAllowHashes) }
+    var domains by remember { mutableStateOf(store.allowedDomains) }
+    var phoneInfo by remember { mutableStateOf("Status HP: memeriksa…") }
+    var scheduleInfo by remember { mutableStateOf("Jadwal: memeriksa…") }
+    var memoryInfo by remember { mutableStateOf("Memory: memeriksa…") }
     var status by remember { mutableStateOf("") }
     var plugins by remember { mutableStateOf<List<String>>(emptyList()) }
     var cacheInfo by remember { mutableStateOf("Cache: memeriksa…") }
@@ -1097,9 +1111,39 @@ fun AgentConfigSettings(store: Store) {
         val loaded = kotlinx.coroutines.withContext(
             kotlinx.coroutines.Dispatchers.IO) {
             Engine.syncAgentFiles(ctx)
-            readPlugins() to readCacheInfo()
+            val home = File(Engine.rootfs(ctx), "root/.fire-agent")
+            val schedules = runCatching {
+                org.json.JSONArray(
+                    File(home, "schedules.json").readText())
+            }.getOrNull()
+            val scheduleText = if (schedules == null ||
+                schedules.length() == 0) "Jadwal: belum ada. Agent " +
+                "membuatnya lewat tool schedule sesudah persetujuanmu."
+            else "Jadwal: " + (0 until schedules.length()).joinToString(
+                "; ") { i ->
+                val s = schedules.optJSONObject(i)
+                val whenText = if (s != null && !s.isNull("dailyTime"))
+                    "tiap hari ${s.optString("dailyTime")}"
+                else "tiap ${s?.optInt("intervalMinutes")} menit"
+                "${s?.optString("title")} ($whenText" +
+                    (if (s?.optBoolean("enabled") == true) "" else ", mati") +
+                    ")"
+            }
+            val memory = runCatching {
+                JSONObject(File(home, "memory.json").readText())
+            }.getOrNull()
+            val memoryText = if (memory == null) "Memory: belum ada."
+            else "Memory: tugas \"" +
+                memory.optString("currentTask").ifBlank { "-" } +
+                "\", langkah \"" +
+                memory.optString("step").ifBlank { "-" } + "\", " +
+                (memory.optJSONArray("notes")?.length() ?: 0) + " catatan."
+            Triple(readPlugins() to readCacheInfo(),
+                PhoneStatus.summary(ctx), scheduleText to memoryText)
         }
-        plugins = loaded.first; cacheInfo = loaded.second
+        plugins = loaded.first.first; cacheInfo = loaded.first.second
+        phoneInfo = loaded.second
+        scheduleInfo = loaded.third.first; memoryInfo = loaded.third.second
     }
     fun field(label: String, value: String, onChange: (String) -> Unit,
               singleLine: Boolean = true, hint: String = ""): @Composable () -> Unit = {
@@ -1158,7 +1202,25 @@ fun AgentConfigSettings(store: Store) {
             singleLine = false, hint = "contoh: ^git status$")()
         field("SHA-256 plugin yang boleh jalan tanpa persetujuan",
             pluginHashes, { pluginHashes = it }, singleLine = false)()
+        Text("Domain jaringan permanen", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        Text("Satu domain per baris, contoh github.com atau " +
+            "*.openrouter.ai. Perintah unduh/unggah curl, wget, git, " +
+            "dan pip yang semua alamatnya ke domain ini jalan tanpa " +
+            "kartu persetujuan tiap kali. Domain lain tetap meminta " +
+            "persetujuan.", color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        field("Domain yang diizinkan permanen", domains,
+            { domains = it }, singleLine = false,
+            hint = "contoh: github.com")()
         Spacer(Modifier.height(10.dp))
+    }
+    SettingsCard {
+        SettingsRow("▦", "Status HP", phoneInfo)
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("◷", "Jadwal berulang", scheduleInfo)
+        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+        SettingsRow("✎", "Memory lintas sesi", memoryInfo)
     }
     SettingsCard {
         SettingsRow("▤", "Config agent",
@@ -1331,6 +1393,8 @@ fun AgentConfigSettings(store: Store) {
                 AgentSettings.validate("denyCommands", deny)
             store.pluginAllowHashes =
                 AgentSettings.validate("pluginAllowHashes", pluginHashes)
+            store.allowedDomains =
+                AgentSettings.validate("allowedDomains", domains)
             // Report the real sync result instead of claiming the
             // config was written when the write may have failed.
             thread {

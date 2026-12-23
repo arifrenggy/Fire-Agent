@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.7"
+VERSION = "0.3.8"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -50,6 +50,11 @@ CACHE_PATH = os.environ.get("FIRE_AGENT_CACHE", FIRE_HOME + "/cache.json")
 RELEASE_NOTES_PATH = FIRE_HOME + "/release_notes.md"
 HEARTBEAT_PATH = FIRE_HOME + "/heartbeat.json"
 APPROVAL_LOG_PATH = FIRE_HOME + "/approvals.log"
+MEMORY_PATH = os.environ.get("FIRE_AGENT_MEMORY", FIRE_HOME + "/memory.json")
+SCHEDULES_PATH = os.environ.get("FIRE_AGENT_SCHEDULES",
+                                FIRE_HOME + "/schedules.json")
+PHONE_STATUS_PATH = os.environ.get("FIRE_AGENT_PHONE_STATUS",
+                                   FIRE_HOME + "/phone_status.json")
 VERSION_FILE = os.environ.get("FIRE_AGENT_VERSION_FILE", "/etc/fire_agent_version")
 STARTED_AT = time.time()
 # Fixed, agent-readable debug log. It lives outside the workspace so the
@@ -439,7 +444,7 @@ def _under(path, root):
 
 AGENT_READABLE = (LOG_PATH, APPROVAL_LOG_PATH, CONFIG_PATH, FIRE_HOME + "/config.json",
                   RELEASE_NOTES_PATH, VERSION_FILE, HEARTBEAT_PATH,
-                  CACHE_PATH)
+                  CACHE_PATH, MEMORY_PATH, SCHEDULES_PATH, PHONE_STATUS_PATH)
 
 
 def path_policy(path, write, workspace=None):
@@ -508,7 +513,7 @@ SETTING_KEYS = (
     "toolTimeoutSeconds", "approvalTimeoutSeconds",
     "providerTimeoutSeconds", "maxSteps",
     "cacheEnabled", "cacheTtlSeconds",
-    "allowCommands", "denyCommands", "pluginAllowHashes",
+    "allowCommands", "denyCommands", "pluginAllowHashes", "allowedDomains",
 )
 SECRET_SETTING_WORDS = ("apikey", "api_key", "token", "password",
                         "secret", "keystore", "bridge")
@@ -552,7 +557,54 @@ def command_permission(command, settings):
                 return "allow"
         except re.error:
             continue
+    if network_domain_allowed(command, settings):
+        return "allow"
     return "ask"
+
+
+# Permanent per-domain network permission (user-written in Pengaturan,
+# or proposed by the agent through the signed app_settings card). A
+# fetch/upload command whose every URL host is on the list skips the
+# approval card, including curl|sh from that exact domain — that is
+# what "permanent for this domain" means, and the user chose it.
+# Anything destructive beyond the fetch itself still needs the card.
+_URL_HOST_RE = re.compile(
+    r"(?:https?|ftp)://(?:[^/@\s'\"]+@)?([A-Za-z0-9.-]+)", re.I)
+_SCP_HOST_RE = re.compile(r"\bgit@([A-Za-z0-9.-]+):")
+_NETWORK_CMD_RE = re.compile(
+    r"\b(curl|wget)\b|\bgit\s+(clone|pull|fetch|push)\b"
+    r"|\bpip3?\s+install\b", re.I)
+_PIPE_SHELL_RE = re.compile(r"\|\s*(ba)?sh\b")
+
+
+def extract_hosts(command):
+    hosts = [h.lower().rstrip(".") for h in _URL_HOST_RE.findall(command or "")]
+    hosts += [h.lower().rstrip(".") for h in _SCP_HOST_RE.findall(command or "")]
+    return hosts
+
+
+def domain_matches(host, pattern):
+    pattern = str(pattern or "").strip().lower().rstrip(".")
+    if not pattern or not host:
+        return False
+    if pattern.startswith("*."):
+        return host.endswith(pattern[1:]) and host != pattern[2:]
+    return host == pattern
+
+
+def network_domain_allowed(command, settings):
+    allowed = (settings or {}).get("allowedDomains") or []
+    if not allowed or not _NETWORK_CMD_RE.search(command or ""):
+        return False
+    hosts = extract_hosts(command)
+    if not hosts:
+        return False
+    if not all(any(domain_matches(h, p) for p in allowed) for h in hosts):
+        return False
+    # Destructive parts beyond fetching from the allowed domain
+    # (rm -rf, mkfs, writing system paths, ...) still need the card.
+    rest = _PIPE_SHELL_RE.sub("", command or "")
+    return not is_dangerous(rest)
 
 
 # ---------------------------------------------------------------- plugins
@@ -782,6 +834,15 @@ def ensure_agent_files():
             log_event("sinkron", "gagal membuat %s: %s" % (folder, e))
     if not os.path.exists(CACHE_PATH):
         _write_if_changed(CACHE_PATH, "{}\n")
+    if not os.path.exists(MEMORY_PATH):
+        _write_if_changed(MEMORY_PATH, json.dumps(
+            {"currentTask": "", "step": "", "notes": []}) + "\n")
+    if not os.path.exists(SCHEDULES_PATH):
+        _write_if_changed(SCHEDULES_PATH, "[]\n")
+    if not os.path.exists(PHONE_STATUS_PATH):
+        _write_if_changed(PHONE_STATUS_PATH, json.dumps(
+            {"available": False,
+             "note": "Aplikasi Android belum menulis status HP."}) + "\n")
     _write_if_changed(VERSION_FILE,
                       "Fire Agent %s\nengine %s\n" % (VERSION, VERSION))
     if not os.path.exists(os.path.join(SESSION_DIR, "current.json")):
@@ -839,12 +900,16 @@ def build_config_yaml(settings, config):
         + "permissions:\n"
         + lines("allow_commands", settings.get("allowCommands"))
         + lines("deny_commands", settings.get("denyCommands"))
+        + lines("allowed_domains", settings.get("allowedDomains"))
         + "paths:\n"
         + '  workspace: "/root/workspace"\n'
         + '  phone: "/root/phone"\n'
         + '  config: "/root/.fire-agent/config.yaml"\n'
         + '  session_dir: "/root/.fire-agent/session"\n'
         + '  plugins_dir: "/root/.fire-agent/plugins"\n'
+        + '  memory: "/root/.fire-agent/memory.json"\n'
+        + '  schedules: "/root/.fire-agent/schedules.json"\n'
+        + '  phone_status: "/root/.fire-agent/phone_status.json"\n'
         + '  log: "/root/.fire-agent/agent.log"\n')
     digest = hashlib.sha256(body.encode()).hexdigest()
     return "# generated-sha256: %s\n" % digest + body
@@ -871,6 +936,218 @@ def sync_config_mirror(settings, config):
     if not existing.strip() or intact:
         _write_if_changed(CONFIG_PATH, generated)
 
+
+
+# ------------------------------------------------- memory, schedules
+# Working memory across sessions: current task, step, and notes the
+# agent writes for itself. Injected into the system context of every
+# chat (bounded), so a restart does not erase where work stood. The
+# file lives in the protected .fire-agent folder; only this tool
+# writes it, and secrets are redacted before storage.
+_MEMORY_LOCK = threading.Lock()
+_SCHEDULE_LOCK = threading.Lock()
+
+
+def load_memory():
+    try:
+        with open(MEMORY_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("currentTask", "")
+            data.setdefault("step", "")
+            data.setdefault("notes", [])
+            return data
+    except Exception:
+        pass
+    return {"currentTask": "", "step": "", "notes": []}
+
+
+def save_memory(memory):
+    memory = dict(memory or {})
+    memory["currentTask"] = redact_log(
+        str(memory.get("currentTask", "")))[:500]
+    memory["step"] = redact_log(str(memory.get("step", "")))[:500]
+    notes = []
+    for note in (memory.get("notes") or [])[-100:]:
+        if isinstance(note, dict):
+            text = redact_log(str(note.get("text", "")))[:500]
+            if text:
+                notes.append({"time": int(note.get("time") or time.time()),
+                              "text": text})
+    memory["notes"] = notes
+    memory["updatedAt"] = int(time.time())
+    with _MEMORY_LOCK:
+        os.makedirs(os.path.dirname(MEMORY_PATH) or ".", exist_ok=True)
+        tmp = MEMORY_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(memory, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, MEMORY_PATH)
+    return memory
+
+
+def memory_context():
+    memory = load_memory()
+    parts = []
+    if memory.get("currentTask"):
+        parts.append("Tugas berjalan: " + memory["currentTask"])
+    if memory.get("step"):
+        parts.append("Sudah sampai: " + memory["step"])
+    for note in (memory.get("notes") or [])[-20:]:
+        parts.append("- " + str(note.get("text", "")))
+    if not parts:
+        return ""
+    return ("\n\nMemory lintas sesi (ditulis agent sendiri lewat tool "
+            "memory, perbarui bila berubah):\n" + "\n".join(parts))[:4000]
+
+
+def run_memory(args):
+    action = str(args.get("action", "get")).lower()
+    memory = load_memory()
+    if action == "get":
+        return json.dumps(memory, ensure_ascii=False, indent=2)
+    if action == "set_task":
+        memory["currentTask"] = str(args.get("task", ""))
+        memory["step"] = str(args.get("step", memory.get("step", "")))
+        save_memory(memory)
+        return "Memory tugas tersimpan: %s (langkah: %s)" % (
+            memory["currentTask"], memory["step"])
+    if action == "add_note":
+        text = str(args.get("note", "")).strip()
+        if not text:
+            return "Catatan kosong tidak disimpan."
+        memory.setdefault("notes", []).append(
+            {"time": int(time.time()), "text": text})
+        saved = save_memory(memory)
+        return "Catatan memory tersimpan (%d catatan)." % len(saved["notes"])
+    if action == "clear":
+        save_memory({"currentTask": "", "step": "", "notes": []})
+        return "Memory dibersihkan."
+    return "Action memory tidak dikenal: " + action
+
+
+def load_schedules():
+    try:
+        with open(SCHEDULES_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [s for s in data if isinstance(s, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def save_schedules(schedules):
+    with _SCHEDULE_LOCK:
+        os.makedirs(os.path.dirname(SCHEDULES_PATH) or ".", exist_ok=True)
+        tmp = SCHEDULES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(schedules, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SCHEDULES_PATH)
+    return schedules
+
+
+def schedule_next_run(schedule, after=None):
+    """Next epoch run time for an interval or daily schedule."""
+    after = int(after if after is not None else time.time())
+    daily = str(schedule.get("dailyTime", "") or "")
+    match = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", daily)
+    if match:
+        local = time.localtime(after)
+        candidate = time.mktime((
+            local.tm_year, local.tm_mon, local.tm_mday,
+            int(match.group(1)), int(match.group(2)), 0,
+            0, 0, -1))
+        if candidate <= after:
+            candidate += 86400
+        return int(candidate)
+    interval = _clamp_int(schedule.get("intervalMinutes"), 60, 5, 10080)
+    return after + interval * 60
+
+
+def run_schedule(args, run, emit):
+    action = str(args.get("action", "list")).lower()
+    schedules = load_schedules()
+    if action == "list":
+        return json.dumps({"schedules": schedules,
+                           "note": "Jadwal dijalankan aplikasi Android "
+                                   "saat waktunya tiba; hasil masuk "
+                                   "sesi baru dan notifikasi."},
+                          ensure_ascii=False, indent=2)
+    if action == "create":
+        title = str(args.get("title", "")).strip()[:120]
+        prompt = str(args.get("prompt", "")).strip()[:4000]
+        if not title or not prompt:
+            return "Jadwal perlu title dan prompt."
+        daily = str(args.get("dailyTime", "") or "").strip()
+        interval = args.get("intervalMinutes")
+        if daily and not re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", daily):
+            return "dailyTime harus format HH:MM, contoh 08:00."
+        if not daily:
+            try:
+                interval = int(interval)
+            except Exception:
+                return ("Jadwal perlu intervalMinutes (5-10080) atau "
+                        "dailyTime HH:MM.")
+            if not 5 <= interval <= 10080:
+                return "intervalMinutes harus 5-10080."
+        if len(schedules) >= 20:
+            return "Maksimal 20 jadwal; hapus yang tidak dipakai dulu."
+        when = ("tiap hari %s" % daily) if daily else (
+            "tiap %d menit" % interval)
+        refusal = ask_approval(
+            run, emit, "Buat jadwal berulang %s: %s — %s"
+            % (when, title, prompt[:200]))
+        if refusal:
+            return refusal
+        schedule = {
+            "id": uuid.uuid4().hex[:12], "title": title, "prompt": prompt,
+            "intervalMinutes": None if daily else interval,
+            "dailyTime": daily or None, "enabled": True,
+            "createdAt": int(time.time()), "lastRunAt": None}
+        schedule["nextRunAt"] = schedule_next_run(schedule)
+        schedules.append(schedule)
+        save_schedules(schedules)
+        log_event("jadwal", "dibuat %s %s" % (when, title))
+        return json.dumps({"ok": True, "schedule": schedule},
+                          ensure_ascii=False, indent=2)
+    if action in ("delete", "enable", "disable"):
+        schedule_id = str(args.get("id", ""))
+        target = next((s for s in schedules
+                       if s.get("id") == schedule_id), None)
+        if target is None:
+            return "Jadwal tidak ditemukan: " + schedule_id
+        if action == "delete":
+            save_schedules([s for s in schedules
+                            if s.get("id") != schedule_id])
+            return "Jadwal dihapus: " + str(target.get("title", ""))
+        target["enabled"] = action == "enable"
+        if target["enabled"]:
+            target["nextRunAt"] = schedule_next_run(target)
+        save_schedules(schedules)
+        return "Jadwal %s: %s" % (
+            "diaktifkan" if target["enabled"] else "dimatikan",
+            target.get("title", ""))
+    return "Action schedule tidak dikenal: " + action
+
+
+def run_phone_status():
+    try:
+        with open(PHONE_STATUS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return ("Status HP belum tersedia: aplikasi belum menulis "
+                "phone_status.json. Jangan mengarang baterai/RAM.")
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def run_notify(args, emit):
+    title = str(args.get("title", "Fire Agent")).strip()[:80] or "Fire Agent"
+    text = str(args.get("text", "")).strip()[:500]
+    if not text:
+        return "Notifikasi perlu text."
+    emit({"type": "notify", "title": title, "text": text})
+    log_event("notifikasi", "%s: %s" % (title, text))
+    return "Notifikasi dikirim ke aplikasi: %s — %s" % (title, text)
 
 
 TOOLS = [
@@ -901,7 +1178,10 @@ TOOLS = [
                         "toolTimeoutSeconds, approvalTimeoutSeconds, "
                         "providerTimeoutSeconds, maxSteps, cacheEnabled, "
                         "cacheTtlSeconds, allowCommands, denyCommands, "
-                        "pluginAllowHashes. action=list_keys returns that "
+                        "pluginAllowHashes, allowedDomains (permanent "
+                        "per-domain network permission, one hostname per "
+                        "line, *.example.com for subdomains). "
+                        "action=list_keys returns that "
                         "writableKeys list; action=get returns values plus "
                         "providers with hasKey. API keys, "
                         "tokens, and passwords are never readable or "
@@ -912,6 +1192,50 @@ TOOLS = [
             "key": {"type": "string"},
             "value": {"description": "New value for action=set"}},
             "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "memory",
+        "description": ("Working memory across sessions: current task, "
+                        "step reached, and notes. action=get reads it, "
+                        "set_task saves task+step, add_note appends a "
+                        "note, clear erases it. It is injected into "
+                        "every chat context, so update it as work moves."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["get", "set_task", "add_note", "clear"]},
+            "task": {"type": "string"}, "step": {"type": "string"},
+            "note": {"type": "string"}}, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "schedule",
+        "description": ("Recurring tasks run by the Android app. "
+                        "action=create needs title, prompt, and either "
+                        "intervalMinutes (5-10080) or dailyTime HH:MM; "
+                        "it asks the user's approval first. list, "
+                        "delete, enable, disable manage schedules by id. "
+                        "Results land in a new session plus a notification."),
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["create", "list", "delete", "enable",
+                                "disable"]},
+            "id": {"type": "string"}, "title": {"type": "string"},
+            "prompt": {"type": "string"},
+            "intervalMinutes": {"type": "integer"},
+            "dailyTime": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "phone_status",
+        "description": ("Real phone status written by the Android app: "
+                        "battery percent/charging, RAM, storage, network "
+                        "type and metered flag. Check before heavy work."),
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "notify",
+        "description": ("Send an Android notification to the user now, "
+                        "for example when a background task finishes or "
+                        "needs attention."),
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["text"]}}},
 ]
 
 
@@ -1140,6 +1464,12 @@ def run_subprocess(argv, run, input_text=None, env_extra=None):
                 str(run.config["cache"]["enabled"]).lower(),
             "FIRE_AGENT_CACHE_TTL":
                 str(run.config["cache"]["ttl_seconds"]),
+            "FIRE_AGENT_MEMORY": MEMORY_PATH,
+            "FIRE_AGENT_SCHEDULES": SCHEDULES_PATH,
+            "FIRE_AGENT_PHONE_STATUS": PHONE_STATUS_PATH,
+            "FIRE_AGENT_ALLOWED_DOMAINS": ",".join(
+                str(d) for d in
+                (run.settings or {}).get("allowedDomains") or []),
         })
         # Nothing secret rides into tool/plugin processes.
         for name in list(env):
@@ -1202,6 +1532,9 @@ SETTING_ALIASES = {
     "allow_commands": "allowCommands",
     "deny_commands": "denyCommands",
     "plugin_allow_hashes": "pluginAllowHashes",
+    "allowed_domains": "allowedDomains",
+    "domains": "allowedDomains",
+    "domainAllowlist": "allowedDomains",
 }
 
 
@@ -1235,7 +1568,16 @@ def run_app_settings(args, run, emit):
             "cache": CACHE_PATH, "heartbeat": HEARTBEAT_PATH,
             "log": LOG_PATH, "releaseNotes": RELEASE_NOTES_PATH,
             "versionFile": VERSION_FILE, "workspace": run.workspace,
+            "memory": MEMORY_PATH, "schedules": SCHEDULES_PATH,
+            "phoneStatus": PHONE_STATUS_PATH,
             "phone": PHONE}
+        snapshot["memory"] = load_memory()
+        snapshot["schedules"] = load_schedules()
+        try:
+            with open(PHONE_STATUS_PATH, encoding="utf-8") as f:
+                snapshot["phoneStatus"] = json.load(f)
+        except Exception:
+            snapshot["phoneStatus"] = {"available": False}
         snapshot["plugins"] = [
             {"name": p["name"], "file": p["file"], "sha256": p["sha256"]}
             for p in list_plugins()]
@@ -1306,6 +1648,18 @@ def run_tool(name, args, run, emit):
                                  .strip()))
     if name == "app_settings":
         return run_app_settings(args, run, emit)
+    if name == "memory":
+        emit({"type": "tool", "text": "Memory " + str(args.get("action", "get"))})
+        return run_memory(args)
+    if name == "schedule":
+        emit({"type": "tool",
+              "text": "Jadwal " + str(args.get("action", "list"))})
+        return run_schedule(args, run, emit)
+    if name == "phone_status":
+        emit({"type": "tool", "text": "Cek status HP"})
+        return run_phone_status()
+    if name == "notify":
+        return run_notify(args, emit)
     if name.startswith("plugin_"):
         return run_plugin(name[len("plugin_"):], args, run, emit)
     if name == "terminal":
@@ -1397,7 +1751,8 @@ def agent_loop(request, run, emit):
             emit({"type": "note",
                   "text": "Sesi dipulihkan dari %s/%s.json."
                           % (SESSION_DIR, _safe_session_id(run.session_id))})
-    messages = [{"role": "system", "content": request.get("system", "")}]
+    messages = [{"role": "system",
+                 "content": request.get("system", "") + memory_context()}]
     messages += history
     save_session(run, request, "berjalan")
     cached = cache_lookup(routes, messages, config)

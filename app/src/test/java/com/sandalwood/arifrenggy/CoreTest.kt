@@ -217,6 +217,49 @@ class CoreTest {
         assertTrue(exported.contains("Plugin **halo** jalan."))
     }
 
+    @Test fun notificationSlotsRotateAndNeverStackUnbounded() {
+        // Agent notifications rotate through five fixed ids: the
+        // sixth replaces the oldest instead of stacking a sixth,
+        // and fixed kinds keep their own single ids.
+        val slots = (0 until 12).map { NotificationIds.agentSlot(it) }
+        assertEquals(5, slots.toSet().size)
+        assertEquals(slots[0], slots[5])
+        assertEquals(slots[1], slots[6])
+        assertFalse(slots.contains(NotificationIds.APPROVAL))
+        assertFalse(slots.contains(NotificationIds.PROGRESS))
+        assertFalse(slots.contains(NotificationIds.DONE))
+        assertFalse(slots.contains(NotificationIds.FOREGROUND))
+    }
+
+    @Test fun allowedDomainsValidation() {
+        assertEquals("github.com\n*.openrouter.ai",
+            AgentSettings.validate("allowedDomains",
+                "https://GitHub.com/\n*.openrouter.ai"))
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSettings.validate("allowedDomains", "bukan domain!") }
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSettings.validate("allowedDomains", "localhost") }
+        assertTrue("allowedDomains" in AgentSettings.writableKeys)
+    }
+
+    @Test fun scheduleLogicDueAndNext() {
+        assertTrue(ScheduleLogic.isDue(true, 100, 100))
+        assertFalse(ScheduleLogic.isDue(true, 101, 100))
+        assertFalse(ScheduleLogic.isDue(false, 50, 100))
+        assertFalse(ScheduleLogic.isDue(true, 0, 100))
+        assertEquals(1000L + 30 * 60,
+            ScheduleLogic.nextAfter(30, null, 1000))
+        // Interval is clamped to the same bounds the engine enforces.
+        assertEquals(1000L + 5 * 60,
+            ScheduleLogic.nextAfter(1, null, 1000))
+        val daily = ScheduleLogic.nextAfter(null, "08:00", 1000)
+        assertTrue(daily > 1000)
+        val cal = java.util.Calendar.getInstance().apply {
+            timeInMillis = daily * 1000 }
+        assertEquals(8, cal.get(java.util.Calendar.HOUR_OF_DAY))
+        assertEquals(0, cal.get(java.util.Calendar.MINUTE))
+    }
+
     @Test fun logTailAndSizeFormatting() {
         val file = Files.createTempFile("fire-agent", ".log").toFile()
         try {

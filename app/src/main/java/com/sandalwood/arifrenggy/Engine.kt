@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.3.7"
+    const val ENGINE_VERSION = "0.3.8"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -263,6 +263,24 @@ object Engine {
             if (!log.exists()) check(writeIfChanged(log, "")) {
                 "gagal dibuat" }
         }
+        attempt("memory.json") {
+            val memory = File(home, "memory.json")
+            if (!memory.exists()) check(writeIfChanged(memory,
+                "{\"currentTask\":\"\",\"step\":\"\",\"notes\":[]}\n")) {
+                "gagal dibuat" }
+        }
+        attempt("schedules.json") {
+            val schedules = File(home, "schedules.json")
+            if (!schedules.exists()) check(writeIfChanged(schedules, "[]\n")) {
+                "gagal dibuat" }
+        }
+        attempt("phone_status.json") {
+            // Fresh every sync (heartbeat cycle is 10 seconds): the
+            // agent must never plan heavy work from a stale battery.
+            val file = File(home, "phone_status.json")
+            file.parentFile?.mkdirs()
+            file.writeText(PhoneStatus.snapshot(c).toString(2) + "\n")
+        }
         if (failures.isNotEmpty()) {
             // Leave the evidence where the agent and the log viewer can
             // read it instead of failing silently again.
@@ -330,6 +348,27 @@ object Engine {
         - Verifikasi environment: jalankan `env | grep FIRE_AGENT` lewat
           tool terminal; variabelnya ada di proses tool/plugin dan
           terminal aplikasi, bukan di shell lain di luar keduanya.
+        - Izin domain permanen: domain yang pengguna tulis di
+          Pengaturan > Agent & konfigurasi (allowedDomains) membuat
+          perintah unduh/unggah curl/wget/git/pip ke domain itu saja
+          jalan tanpa kartu persetujuan tiap kali. Domain lain dan
+          perintah merusak tetap meminta persetujuan.
+        - Status HP asli di /root/.fire-agent/phone_status.json dan
+          tool phone_status: baterai, RAM, penyimpanan, jaringan.
+          Kuota data tidak dibuka Android, jadi tertulis tidak
+          diketahui, bukan tebakan.
+        - Tool notify mengirim notifikasi Android sekarang juga.
+          Notifikasi lama tidak menumpuk basi: persetujuan dibatalkan
+          sesudah dijawab, progress install dibatalkan saat selesai
+          atau gagal, notifikasi agent berputar di lima slot dan
+          kedaluwarsa sendiri.
+        - Jadwal berulang lewat tool schedule (tiap N menit atau tiap
+          hari HH:MM, sesudah persetujuan pengguna): aplikasi
+          menjalankannya saat waktunya tiba, hasil masuk sesi baru
+          dan notifikasi. File: /root/.fire-agent/schedules.json.
+        - Memory lintas sesi lewat tool memory di
+          /root/.fire-agent/memory.json: tugas berjalan, langkah,
+          dan catatan disuntikkan ke konteks tiap chat.
         """.trimIndent() + "\n"
 
     /**

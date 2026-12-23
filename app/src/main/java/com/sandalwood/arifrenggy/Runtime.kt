@@ -146,6 +146,9 @@ object Installer {
                 step(3, "selesai")
                 log("Mesin siap")
                 update(state.copy(running = false, done = true, error = null))
+                // The ongoing progress notification must not outlive
+                // the install and stack stale under the done one.
+                AgentService.clearProgress(c)
                 AgentService.notifyDone(c, "Mesin siap. Atur provider dan model di Pengaturan.")
             } catch (e: Exception) {
                 val steps = state.steps.map {
@@ -153,6 +156,7 @@ object Installer {
                 log("Gagal: ${e.message ?: "Install gagal"}")
                 update(state.copy(running = false, steps = steps,
                     error = e.message ?: "Install gagal"))
+                AgentService.clearProgress(c)
                 AgentService.notifyDone(c, "Install mesin gagal: ${e.message}")
             }
         }.apply { start() }
@@ -287,6 +291,14 @@ object Runtime {
                         store.cacheEnabled.toString(),
                     "FIRE_AGENT_CACHE_TTL" to
                         store.cacheTtlSeconds.toString(),
+                    "FIRE_AGENT_MEMORY" to "/root/.fire-agent/memory.json",
+                    "FIRE_AGENT_SCHEDULES" to
+                        "/root/.fire-agent/schedules.json",
+                    "FIRE_AGENT_PHONE_STATUS" to
+                        "/root/.fire-agent/phone_status.json",
+                    "FIRE_AGENT_ALLOWED_DOMAINS" to store.allowedDomains
+                        .lines().map { it.trim() }
+                        .filter { it.isNotEmpty() }.joinToString(","),
                 ))
             engineProcess = p
             p.outputStream.use { it.write((store.bridgeToken + "\n").toByteArray()) }
@@ -433,7 +445,8 @@ object Runtime {
              sessionId: String = "",
              onDelta: (String) -> Unit, onNote: (String) -> Unit,
              onApproval: (String, Approval) -> Unit,
-             onSettingsChange: (String, Any?) -> Unit = { _, _ -> }
+             onSettingsChange: (String, Any?) -> Unit = { _, _ -> },
+             onNotify: (String, String) -> Unit = { _, _ -> }
     ): Result<String> = runCatching {
         if (!startEngine(c) { onNote(it) }) error("Mesin belum jalan. Periksa Pengaturan > Mesin.")
         val messages = JSONArray()
@@ -478,6 +491,8 @@ object Runtime {
                             Approval(event.optString("id"), event.optString("command")))
                         "settings_change" -> onSettingsChange(
                             event.optString("key"), event.opt("value"))
+                        "notify" -> onNotify(event.optString("title"),
+                            event.optString("text"))
                         "error" -> { failure = event.optString("text"); finished = true }
                         "done" -> finished = true
                     }
@@ -546,6 +561,124 @@ object LegacyGatewayCleanup {
     }
 }
 
+/**
+ * Notification identity policy. One fixed id per kind, so a newer
+ * notification replaces the older instead of stacking; agent-sent
+ * notifications rotate through a small slot ring so at most five can
+ * sit in the shade, oldest replaced first. Every transient kind is
+ * also cancelled explicitly when its event ends (approval decided,
+ * install finished) and carries a timeout as a backstop, so nothing
+ * stale survives its own event.
+ */
+object NotificationIds {
+    const val FOREGROUND = 1
+    const val DONE = 2
+    const val PROGRESS = 4
+    const val APPROVAL = 5
+    const val AGENT_BASE = 100
+    const val AGENT_SLOTS = 5
+    fun agentSlot(counter: Int): Int =
+        AGENT_BASE + ((counter % AGENT_SLOTS) + AGENT_SLOTS) % AGENT_SLOTS
+}
+
+/**
+ * Recurring schedules created by the agent's schedule tool (after the
+ * user's approval card) in /root/.fire-agent/schedules.json. The
+ * heartbeat monitor calls check() every cycle; a due schedule is
+ * claimed by advancing nextRunAt in the file before it runs, so it
+ * can never fire twice, then runs as a normal chat in a new session
+ * and reports through the done notification. If a chat is already
+ * working, the schedule is deferred five minutes instead of lost.
+ * Honest limit: Android may kill the app process; schedules then run
+ * late on next open, never silently duplicated.
+ */
+object Scheduler {
+    @Volatile private var running = false
+
+    private fun schedulesFile(c: Context) =
+        File(Engine.rootfs(c), "root/.fire-agent/schedules.json")
+
+    fun check(c: Context) {
+        if (running || !Engine.installed(c)) return
+        val file = schedulesFile(c)
+        if (!file.exists()) return
+        val schedules = runCatching { JSONArray(file.readText()) }
+            .getOrNull() ?: return
+        val now = System.currentTimeMillis() / 1000
+        var due: JSONObject? = null
+        for (i in 0 until schedules.length()) {
+            val s = schedules.optJSONObject(i) ?: continue
+            if (ScheduleLogic.isDue(s.optBoolean("enabled", false),
+                    s.optLong("nextRunAt", 0), now)) { due = s; break }
+        }
+        val schedule = due ?: return
+        if (ChatRunState.working || ChatRunState.backgroundWorking) {
+            schedule.put("nextRunAt", now + 300)
+            runCatching { file.writeText(schedules.toString(2) + "\n") }
+            return
+        }
+        val interval = if (schedule.isNull("intervalMinutes")) null
+            else schedule.optInt("intervalMinutes")
+        val daily = if (schedule.isNull("dailyTime")) null
+            else schedule.optString("dailyTime")
+        schedule.put("lastRunAt", now)
+        schedule.put("nextRunAt",
+            ScheduleLogic.nextAfter(interval, daily, now))
+        runCatching { file.writeText(schedules.toString(2) + "\n") }
+            .onFailure { return }
+        val title = schedule.optString("title", "Jadwal")
+        val prompt = schedule.optString("prompt")
+        if (prompt.isBlank()) return
+        running = true
+        Thread {
+            try {
+                val store = Store(c)
+                val sessionId = System.currentTimeMillis().toString()
+                val history = store.appendMessage(sessionId,
+                    ChatMessage("user", prompt))
+                // Title the new session after the schedule.
+                val all = store.loadSessions()
+                all.firstOrNull { it.id == sessionId }?.title =
+                    "Jadwal: $title"
+                store.saveSessions(all)
+                val answer = StringBuilder()
+                val rid = java.util.UUID.randomUUID().toString()
+                val result = Runtime.chat(c, store, history, rid,
+                    sessionId = sessionId,
+                    onDelta = { answer.append(it) },
+                    onNote = {},
+                    onApproval = { id, ap ->
+                        ChatRunState.approval = id to ap
+                        AgentService.notifyApproval(c, ap.id, ap.command)
+                    },
+                    onSettingsChange = { key, value ->
+                        runCatching { store.applyAgentSetting(key, value) }
+                        Thread { Runtime.reloadConfig(c) }.start()
+                    },
+                    onNotify = { t, text ->
+                        AgentService.notifyAgent(c, t, text) })
+                val finalText = when {
+                    answer.isNotBlank() -> answer.toString()
+                    result.isFailure ->
+                        "Gagal: ${result.exceptionOrNull()?.message}"
+                    else -> "Jadwal selesai tanpa jawaban tertulis."
+                }
+                store.appendMessage(sessionId,
+                    ChatMessage("agent", finalText))
+                AgentService.clearApproval(c)
+                AgentService.notifyDone(c,
+                    "Jadwal selesai: $title\n$finalText")
+            } catch (e: Exception) {
+                AgentService.clearApproval(c)
+                AgentService.notifyDone(c,
+                    "Jadwal gagal: $title\n${e.message}")
+            } finally {
+                running = false
+            }
+        }.apply { isDaemon = true; start() }
+    }
+}
+
 class AgentService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -561,6 +694,9 @@ class AgentService : Service() {
             desiredRunning = false
             HeartbeatState.healthy = false
             HeartbeatState.status = "dihentikan pengguna"
+            // A user stop ends every transient event too: no stale
+            // approval/progress/done/agent notification may survive it.
+            clearTransient(this)
             Thread {
                 Runtime.stopEngineProcess(this)
                 LegacyGatewayCleanup.run(this)
@@ -571,8 +707,9 @@ class AgentService : Service() {
         desiredRunning = true
         val notif = foregroundNotification(open, stop)
         if (Build.VERSION.SDK_INT >= 34)
-            startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(1, notif)
+            startForeground(NotificationIds.FOREGROUND, notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(NotificationIds.FOREGROUND, notif)
         startHeartbeat(open, stop)
         return START_STICKY
     }
@@ -639,14 +776,21 @@ class AgentService : Service() {
                     }
                 }
                 val statusKey = HeartbeatState.status + "/" +
-                    HeartbeatState.activeRuns
+                    HeartbeatState.activeRuns + "/" +
+                    HeartbeatState.version + "/" + HeartbeatState.healthy
                 if (statusKey != lastStatus) {
                     lastStatus = statusKey
                     runCatching {
                         getSystemService(NotificationManager::class.java)
-                            .notify(1, foregroundNotification(open, stop))
+                            .notify(NotificationIds.FOREGROUND,
+                                foregroundNotification(open, stop))
                     }
                 }
+                // Recurring schedules run from this monitor: due
+                // tasks start once (claimed by advancing nextRunAt
+                // before running) and report by notification.
+                if (HeartbeatState.healthy)
+                    runCatching { Scheduler.check(this) }
                 val waitSeconds = if (failures == 0) 10L
                     else minOf(60L, 10L shl minOf(failures, 3))
                 var waited = 0L
@@ -659,11 +803,19 @@ class AgentService : Service() {
                     // while the engine still waits (up to 10 minutes).
                     if (HeartbeatState.healthy && waited % 2000L == 0L) {
                         val pending = Runtime.pendingApproval(this)
-                        if (pending != null &&
-                            ChatRunState.approval?.second?.id != pending.second.id &&
+                        if (pending == null) {
+                            // Decided, timed out, or stopped elsewhere:
+                            // the approval notification is stale now.
+                            clearApproval(this)
+                        } else if (
                             ChatRunState.lastDecidedApprovalId != pending.second.id) {
-                            ChatRunState.approval = pending
-                            notifyApproval(this, pending.second.command)
+                            if (ChatRunState.approval?.second?.id !=
+                                pending.second.id)
+                                ChatRunState.approval = pending
+                            // Deduped by approval id inside: polling
+                            // every 2 seconds never re-alerts or stacks.
+                            notifyApproval(this, pending.second.id,
+                                pending.second.command)
                         }
                     }
                 }
@@ -679,27 +831,110 @@ class AgentService : Service() {
             val i = Intent(c, AgentService::class.java)
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
         }
+        // Dedupe state: the same approval (SSE event plus 2-second
+        // poll) and identical agent notifications must alert once,
+        // never stack or re-buzz.
+        @Volatile private var lastApprovalNotifiedId: String = ""
+        @Volatile private var agentNotifyCounter: Int = 0
+        @Volatile private var lastAgentNotifyKey: String = ""
+        @Volatile private var lastAgentNotifyAt: Long = 0L
+
+        private fun manager(c: Context): NotificationManager =
+            c.getSystemService(NotificationManager::class.java).also { nm ->
+                nm.createNotificationChannel(NotificationChannel(
+                    "done", "Selesai",
+                    NotificationManager.IMPORTANCE_DEFAULT))
+            }
+
         private fun notify(c: Context, id: Int, title: String, text: String,
-                           percent: Int = -1) {
-            val nm = c.getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(NotificationChannel(
-                "done", "Selesai", NotificationManager.IMPORTANCE_DEFAULT))
+                           percent: Int = -1, ongoing: Boolean = false,
+                           timeoutMs: Long = 0L) {
             val open = PendingIntent.getActivity(c, 1,
-                Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                Intent(c, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or
+                    PendingIntent.FLAG_UPDATE_CURRENT)
             val b = NotificationCompat.Builder(c, "done")
                 .setSmallIcon(R.drawable.ic_launcher_foreground)
                 .setContentTitle(title).setContentText(text.take(160))
                 .setStyle(NotificationCompat.BigTextStyle()
                     .bigText(text.take(1000)))
-                .setContentIntent(open).setAutoCancel(percent < 0)
-            if (percent >= 0) b.setProgress(100, percent, false).setOngoing(true)
-            nm.notify(id, b.build())
+                .setContentIntent(open)
+                .setAutoCancel(!ongoing)
+                .setOngoing(ongoing)
+                .setOnlyAlertOnce(ongoing)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+            if (percent >= 0) b.setProgress(100, percent, false)
+            else if (ongoing) b.setProgress(0, 0, true)
+            if (timeoutMs > 0) b.setTimeoutAfter(timeoutMs)
+            manager(c).notify(id, b.build())
         }
+
+        private fun cancel(c: Context, id: Int) {
+            runCatching { manager(c).cancel(id) }
+        }
+
         fun notifyProgress(c: Context, text: String, percent: Int) =
-            notify(c, 4, "Menyiapkan mesin", text, percent)
+            notify(c, NotificationIds.PROGRESS, "Menyiapkan mesin", text,
+                percent, ongoing = true)
+
+        /** Install ended (done, failed, or cancelled): the ongoing
+         *  progress notification is stale and must go at once. */
+        fun clearProgress(c: Context) = cancel(c, NotificationIds.PROGRESS)
+
         fun notifyDone(c: Context, text: String) =
-            notify(c, 2, "Fire Agent", text)
-        fun notifyApproval(c: Context, text: String) =
-            notify(c, 5, "Persetujuan diperlukan", text)
+            // Fixed id replaces the previous result; two-hour timeout
+            // is the backstop if it is never tapped.
+            notify(c, NotificationIds.DONE, "Fire Agent", text,
+                timeoutMs = 2 * 60 * 60 * 1000L)
+
+        fun clearDone(c: Context) = cancel(c, NotificationIds.DONE)
+
+        fun notifyApproval(c: Context, approvalId: String, text: String) {
+            if (approvalId.isNotBlank() &&
+                approvalId == lastApprovalNotifiedId) return
+            lastApprovalNotifiedId = approvalId
+            val timeoutSeconds = runCatching {
+                Store(c).approvalTimeoutSeconds }.getOrDefault(600)
+            notify(c, NotificationIds.APPROVAL, "Persetujuan diperlukan",
+                text, timeoutMs = timeoutSeconds * 1000L)
+        }
+
+        /** Approval decided, timed out, or run ended: cancel at once
+         *  instead of leaving a stale request in the shade. */
+        fun clearApproval(c: Context) {
+            if (lastApprovalNotifiedId.isBlank()) return
+            lastApprovalNotifiedId = ""
+            cancel(c, NotificationIds.APPROVAL)
+        }
+
+        /** Agent-sent notification (notify tool / scheduled result).
+         *  Rotates through five fixed slots so they can never pile
+         *  up unbounded, suppresses an identical repeat within a
+         *  minute, and expires after six hours. */
+        fun notifyAgent(c: Context, title: String, text: String) {
+            val cleanTitle = title.trim().ifBlank { "Fire Agent" }.take(80)
+            val cleanText = text.trim().take(500)
+            if (cleanText.isBlank()) return
+            val key = "$cleanTitle\n$cleanText"
+            val now = System.currentTimeMillis()
+            if (key == lastAgentNotifyKey && now - lastAgentNotifyAt < 60_000)
+                return
+            lastAgentNotifyKey = key
+            lastAgentNotifyAt = now
+            val slot = NotificationIds.agentSlot(agentNotifyCounter++)
+            notify(c, slot, cleanTitle, cleanText,
+                timeoutMs = 6 * 60 * 60 * 1000L)
+        }
+
+        /** User stop: every transient notification ends with it. */
+        fun clearTransient(c: Context) {
+            clearProgress(c)
+            clearApproval(c)
+            clearDone(c)
+            for (slot in 0 until NotificationIds.AGENT_SLOTS)
+                cancel(c, NotificationIds.agentSlot(slot))
+            lastAgentNotifyKey = ""
+        }
     }
 }

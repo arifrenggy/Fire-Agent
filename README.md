@@ -76,6 +76,21 @@ done.
   app, and the same page shows the answer-cache size and clears it.
   The background notification uses the flame mark and shows whether
   the engine is ready or actively working.
+- **Allowed domains, phone status, notify, schedules, memory.**
+  Domains you list in Pengaturan > Agent & konfigurasi are permanent
+  network permission: curl/wget/git/pip fetch and upload commands to
+  only those hosts skip the approval card, everything else still asks.
+  The agent reads real battery, RAM, storage, and network status
+  (`phone_status` tool, `/root/.fire-agent/phone_status.json`; data
+  quota is not exposed by Android and is reported unknown), sends
+  Android notifications with the `notify` tool, creates recurring
+  schedules (interval or daily time, after your approval) that run in
+  a new session and report by notification, and keeps cross-session
+  working memory (`memory` tool) injected into every chat.
+  Notifications never stack stale: one fixed id per kind, approval
+  and install-progress notifications are cancelled the moment their
+  event ends, agent notifications rotate through five slots, repeats
+  are suppressed, and transient notifications expire on their own.
 
 ## Install
 
