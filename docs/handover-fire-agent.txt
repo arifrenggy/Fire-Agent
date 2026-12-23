@@ -1,0 +1,501 @@
+HANDOVER FIRE AGENT
+Untuk AI coding yang melanjutkan pengembangan
+Disusun 23 Desember 2026 dari ide dan planning Arif (pemilik proyek)
+================================================================
+
+BACA DULU
+---------
+Dokumen ini merangkum SEMUA ide, keputusan planning, perubahan arah,
+dan keadaan kode terakhir Fire Agent, supaya AI coding lain bisa
+melanjutkan tanpa mengulang pertanyaan yang sudah diputuskan.
+
+Aturan membaca dokumen ini:
+- Bagian "KEPUTUSAN" adalah pilihan langsung Arif. Jangan diubah
+  tanpa keputusan baru dari Arif.
+- Bagian "KEADAAN KODE" adalah fakta terverifikasi per 23 Des 2026.
+- Bagian "BELUM TERBUKTI" jangan diklaim sudah jalan.
+- Bila ada pertentangan, planning versi 2 (23 Des 2026 pagi)
+  menggantikan versi 1 (23 Des 2026 dini hari).
+
+================================================================
+1. IDE AWAL ARIF
+================================================================
+
+Ide ini lahir 23 Desember 2026 dini hari WITA, setelah Arif
+menginstall 9Router v0.6.5 di Ubuntu RailHost (aplikasi server
+Android buatannya yang lain) dan menyambungkan provider Groq,
+OpenRouter, Antigravity, dan OpenCode. Arif bertanya agent apa
+yang bagus, dijawab Hermes. Lalu Arif menyampaikan idenya,
+kurang lebih kata-katanya sendiri:
+
+"Gua punya ide apk nih. Menggabungkan 9router dan agent ke dalam
+1 apk. 9router sebagai gerbangnya semua agent yang akan di
+install melalui pilihan agent untuk di install. Agent ini punya
+kuasa untuk bergerak sendiri dan punya terminal sendiri. Mirip
+seperti anda [Muse] yang bisa mesin sendiri. Mesinnya pakai
+Ubuntu. Agent yang di install akan terkonfigurasi otomatis biar
+nyambung otomatis ke 9 router. Kita planning dulu."
+
+Inti ide:
+1. Satu APK Android berisi Ubuntu sebagai mesin kerja agent.
+2. 9Router sebagai gerbang tunggal ke semua model/provider AI.
+3. Agent diinstall dari dalam aplikasi dan OTOMATIS
+   terkonfigurasi tersambung ke 9Router, tanpa pengguna
+   mengedit file konfigurasi sendiri.
+4. Agent bisa bergerak sendiri: menjalankan perintah di Ubuntu,
+   mengolah file, punya terminal sendiri, mirip agent AI yang
+   punya mesin sendiri.
+5. Pengguna ngobrol lewat chat di aplikasi.
+
+================================================================
+2. PLANNING VERSI 1 (23 Des 2026 dini hari)
+================================================================
+
+Planning dilakukan tanya-jawab satu per satu dengan pilihan
+klik. Semua keputusan berikut dipilih langsung oleh Arif:
+
+1.  Aplikasi BARU, terpisah dari RailHost.
+2.  Nama awal: "Sandalwood Agent" (dari cendana, kayu khas
+    Sumba; ejaan Sandalwood, bukan Sandelwood, tanpa "Mobile").
+3.  Agent versi pertama: Hermes dan Antigravity CLI saja.
+4.  Pengguna ngobrol lewat chat di aplikasi; terminal agent
+    berjalan di belakang dan bisa dibuka bila perlu.
+5.  Provider dan API key diatur lewat dashboard 9Router yang
+    dibuka di dalam aplikasi (WebView). [DIGANTI di versi 2]
+6.  Perintah yang bisa menghancurkan agent/Ubuntu DILARANG
+    jalan sendiri; minta persetujuan pengguna dulu, per
+    perintah, dengan teks perintah lengkap (Setujui/Tolak).
+    Tidak ada "setujui semua selamanya".
+7.  Agent bisa mengakses penyimpanan HP juga, bukan hanya
+    folder kerja di Ubuntu (dengan izin Android resmi).
+8.  Agent dan 9Router jalan terus di latar belakang,
+    notifikasi saat agent selesai bekerja.
+9.  Satu agent aktif pada satu waktu, bisa diganti (RAM HP
+    terbatas).
+10. Ubuntu, 9Router, dan agent di-DOWNLOAD saat pertama
+    dipilih, supaya APK kecil.
+11. Model dipilih di aplikasi.
+12. Repo GitHub publik.
+13. Logo DITUNDA. "Nanti aja, logonya. Bahas yang inti dulu."
+14. Teknologi: Kotlin native. Alasan yang dibahas: paling
+    powerful dan terintegrasi dengan Android (foreground
+    service, notifikasi, izin penyimpanan, proses latar
+    belakang adalah API asli Android tanpa jembatan), dan
+    tool/skill pendukungnya paling lengkap. Flutter kalah
+    penting untuk aplikasi jenis ini walau bisa memakai ulang
+    kode RailHost.
+15. UI: Jetpack Compose.
+16. Ubuntu sendiri, terpisah dari Ubuntu RailHost (tidak
+    berbagi, supaya tidak bentrok).
+17. Banyak sesi chat, tersimpan.
+18. Notifikasi saat agent selesai.
+19. Urutan bangun: MVP dulu, satu agent jalan sampai bisa
+    dichat, baru fitur lain. [URUTAN DIGANTI di versi 2:
+    UI/UX dulu]
+20. Agent MVP: Hermes dulu; Antigravity menyusul.
+21. Pengujian memakai skill Android resmi; TANPA Redroid dan
+    TANPA Android CLI; Arif menguji sendiri di HP-nya
+    (Redmi 12C, Android 13, RAM sekitar 3,65 GiB, hanya data
+    seluler tanpa Wi-Fi, tidak punya laptop).
+
+Tambahan dari Arif setelah planning v1:
+- "Ingat gunakan skill android yah" — untuk setiap tugas
+  Android, cari dan pakai skill Android resmi yang relevan
+  (google_android_*), plus skill umum terbaik untuk tugasnya.
+- "Redroid dan android cli gak usah di pakai, nanti saya
+  langsung cek sendiri."
+- Bangun sampai semua fitur yang direncanakan selesai; Arif
+  menguji APK-nya sendiri.
+- Prinsip instruksi bawaan Muse diterapkan ke agent di APK:
+  kerja tuntas satu per satu, verifikasi sebelum bilang
+  selesai, jujur soal batas, minta persetujuan untuk yang
+  berbahaya, tidak mengarang. File sistem pribadi Muse
+  TIDAK disalin ke aplikasi; yang dipakai prinsip umumnya,
+  ditulis khusus sebagai prompt sistem agent dan AGENTS.md
+  di folder kerja Ubuntu.
+
+Arsitektur v1:
+- Aplikasi Android (Kotlin + Compose): chat, pilihan agent,
+  pilihan model, terminal, dashboard 9Router WebView, kartu
+  persetujuan, foreground service, notifikasi, sesi chat.
+- Ubuntu PRoot (rootfs sendiri): 9Router di port lokal,
+  Hermes/Antigravity bicara ke 9Router, folder kerja agent.
+- Penyimpanan HP di-bind ke Ubuntu dengan izin pengguna.
+- PRoot memakai resep Termux yang sama dengan RailHost
+  (sudah terbukti), Ubuntu 24.04 ARM64 diunduh dengan
+  verifikasi SHA-256. Bukan proot-distro.
+- Yang dipakai ulang dari RailHost adalah resep dan
+  pelajarannya, ditulis ulang dalam Kotlin (RailHost itu
+  Flutter/Dart, tidak bisa disalin apa adanya).
+
+Tahap v1: 0 fondasi repo, 1 mesin Ubuntu, 2 9Router hidup,
+3 Hermes auto-konfigurasi + chat (inti MVP), 4 pagar +
+latar belakang, 5 Antigravity CLI, 6 rilis pertama.
+
+Bukan tujuan v1: agent lain di luar Hermes/Antigravity,
+dua agent bersamaan, logo final, berbagi Ubuntu dengan
+RailHost, model AI lokal di HP (model tetap dari provider).
+
+================================================================
+3. PLANNING VERSI 2 (23 Des 2026 pagi) — ARAH TERKINI
+================================================================
+
+Setelah versi 0.1.0 jadi dan Arif bangun, Arif mengubah arah.
+Ini kata-kata dan keputusannya:
+
+"Mulai dari UI/UX dulu, soal fitur inti setelah tampilan
+dirapikan. Saya mau tampilan kayak chatbot Muse, hanya saja
+fiturnya yang berbeda. Sebelum masuk ke tempat chat, setelah
+loading screen, muncul pop up loading install mesin dan ini
+otomatis."
+
+"Untuk agent pakai Hermes aja cuma yang sudah kita custom dan
+modif sendiri, karna Hermes juga kan open source untuk CLI-nya.
+Kan Hermes itu dijalankan dengan perintah Hermes dan muncul
+TUI. Dan pasti di setiap tombol dan fiturnya di CLI pasti
+punya jalur tertentu ke mesin belakangnya. Nah jalur ini lah
+yang kita tangkap dan hubungkan langsung dengan tombol yang
+mungkin kita custom sendiri menyesuaikan dengan tampilan
+Android dan gateway providernya kita langsung custom aja
+dengan cara mengambil source code 9router langsung lalu kita
+gabungkan jadi satu semua. Sehingga menghemat proses yang
+berjalan di latar belakang. Karna kalau terpisah juga kan
+artinya kita langsung jalankan dua proses yaitu 9router
+dengan Hermes."
+
+"9router juga harus kita modif dan custom biar sesuai dengan
+tombol dan tampilan yang kita buat nanti di pengaturan
+aplikasi yang menyesuaikan dengan tampilan android."
+
+Keputusan v2:
+1. UI/UX DULU, fitur inti setelah tampilan rapi.
+2. Tampilan mengikuti pola gambar aplikasi Muse yang dikirim
+   Arif (layar chat, drawer samping, halaman Pengaturan).
+   ISI CHAT PADA GAMBAR DIABAIKAN. Fitur dan halaman Fire
+   Agent berbeda; nama halaman Muse (Kabar, Ide, Sasaran,
+   Galeri, Konektor, WhatsApp, Dompet, Upgrade, dll) TIDAK
+   diambil.
+3. Setelah loading screen, sebelum masuk chat, muncul POPUP
+   loading install mesin, otomatis, bila mesin belum
+   terpasang/lengkap. Mesin lengkap = popup tidak muncul.
+4. Agent HANYA Hermes, tetapi Hermes yang dicustom/dimodif
+   sendiri (fork). Hermes open source MIT (Nous Research).
+   TUI Hermes tidak ditampilkan; jalur belakang tiap fitur
+   TUI dipetakan lalu disambungkan langsung ke tombol
+   Android custom. Hanya fitur terencana yang ditampilkan.
+5. Gateway provider dicustom dari source 9Router (open
+   source MIT, decolua/9router) lalu DIGABUNG jadi satu
+   dengan Hermes: SATU proses mesin tetap, bukan dua proses
+   (Hermes + 9Router) terpisah. Tujuannya hemat RAM/baterai.
+6. Pengaturan provider NATIVE Android sesuai tampilan
+   aplikasi. TIDAK ada dashboard web 9Router, TIDAK ada
+   WebView. API key terenkripsi Android Keystore.
+7. Fitur yang BELUM direncanakan JANGAN diambil dulu,
+   termasuk mikrofon dan tombol lampiran. Setiap tombol
+   yang tampil harus bekerja; tombol fitur belum jadi tidak
+   ditampilkan sama sekali, bukan ditampilkan lalu mati.
+8. Selama pembangunan UI, pakai DATA PALSU dulu (termasuk
+   popup install mesin) supaya penyesuaian tampilan bisa
+   dinilai dulu. Data contoh harus berlabel jelas dan tidak
+   disimpan sebagai data sungguhan.
+9. Nama diganti menjadi FIRE AGENT (mesinnya: Fire Engine).
+   Repo dan package Android tetap nama lama supaya update
+   terpasang di tempat dan Ubuntu/chat pengguna tidak hilang.
+
+Keputusan v1 yang tetap berlaku: aplikasi terpisah dari
+RailHost, Kotlin native + Jetpack Compose, Ubuntu sendiri,
+chat banyak sesi tersimpan, model dipilih di aplikasi,
+perintah berbahaya minta persetujuan, akses penyimpanan HP,
+jalan di latar belakang + notifikasi selesai, repo publik,
+logo ditunda, skill Android resmi, tanpa Redroid/Android
+CLI, Arif uji sendiri di Redmi 12C.
+
+Yang berubah dari v1: tidak ada lagi pilihan agent
+Hermes/Antigravity sebagai agent chat (Antigravity hanya
+login lewat Terminal, lihat bagian 5), tidak ada dashboard
+WebView, tidak ada dua proses terpisah, urutan bangun
+dibalik menjadi UI dulu.
+
+Catatan jujur soal "satu proses": Hermes ditulis Python,
+9Router ditulis JavaScript. Menggabungkan keduanya berarti
+memindahkan logika gateway 9Router yang dibutuhkan ke dalam
+proses Python mesin, bukan menempel dua runtime. Perintah
+yang dijalankan agent (git, python, dll) tetap proses anak
+sesaat; yang dihemat adalah proses latar belakang tetap:
+dari dua menjadi satu.
+
+Pola UI dari gambar acuan (yang diambil tampilannya saja):
+- Layar chat bersih, latar terang, avatar/nama agent di atas
+  tengah, tombol menu di kiri atas.
+- Gelembung pesan pengguna rata kanan abu muda membulat;
+  jawaban agent rata kiri tanpa gelembung berat.
+- Kotak kirim pesan membulat besar di bawah, placeholder
+  "Kirim pesan". TANPA mikrofon, TANPA lampiran.
+- Drawer samping dari kiri: nama aplikasi di atas, daftar
+  halaman ikon+label, bagian obrolan tersimpan, baris bawah
+  tombol pengaturan + kotak cari + tombol obrolan baru.
+- Pengaturan: kartu-kartu putih membulat berisi baris
+  ikon + label + panah kanan, dikelompokkan per kartu.
+- Navigasi bawah tiga saja: Chat, Terminal, Pengaturan.
+
+Halaman Fire Agent (hanya fitur terencana):
+- Chat: obrolan, kartu persetujuan perintah berbahaya,
+  tombol berhenti, nama model aktif.
+- Drawer: obrolan utama, daftar sesi tersimpan, Terminal,
+  Pengaturan, cari sesi, obrolan baru.
+- Terminal: PTY Ubuntu untuk melihat/mengambil alih kerja
+  agent.
+- Pengaturan: Provider & API key, Model, Mesin (status,
+  install ulang, versi), Izin (penyimpanan, baterai,
+  notifikasi), Tentang.
+- Popup install mesin: otomatis setelah loading screen.
+
+Popup install mesin, alur yang direncanakan:
+1. Loading screen singkat.
+2. Aplikasi memeriksa mesin: Ubuntu ada, engine ada, versi
+   cocok.
+3. Belum lengkap: popup "Menyiapkan mesin" muncul sebelum
+   chat, daftar langkah berstatus (Mengunduh Ubuntu,
+   Memasang mesin agent, Memasang paket dasar, Memeriksa
+   mesin), persen unduhan, tombol Batal. Gagal = sebab
+   jelas + tombol Coba lagi. Tidak ada status berhasil palsu.
+4. Lengkap: langsung chat, mesin menyala di latar belakang.
+5. Install adalah pekerjaan latar belakang yang tahan
+   aplikasi ditutup, notifikasi progres; membuka aplikasi
+   lagi menampilkan progres terakhir, bukan dari nol.
+
+Aturan UI:
+- Status selalu jujur: mesin mati ditulis mati, model gagal
+  ditulis gagal beserta sebabnya.
+- Sentuh minimal 48dp, label TalkBack, teks tidak terpotong
+  pada font besar, aman di layar sempit Redmi 12C.
+- Bahasa antarmuka Indonesia; istilah teknis dijelaskan
+  dengan kata sederhana di tempatnya.
+
+Mesin gabungan, rencana teknis v2:
+- Fork Hermes pada commit tercatat, atribusi MIT Nous
+  Research tetap ada. Yang dipakai inti agentnya: loop
+  agent, tool, sesi, memori, persetujuan perintah, jalur
+  belakang fitur TUI. Inventaris jalur TUI ke tombol dibuat
+  tertulis sebelum menyambung tombol.
+- Modul gateway dari 9Router: cara provider disambungkan,
+  routing model, fallback saat kena batas (429), daftar
+  model. Provider tahap pertama hanya yang Arif pakai:
+  Groq, OpenRouter, OpenCode, Antigravity. Bukan 40
+  provider sekaligus.
+- API key: dimasukkan pengguna di Pengaturan native,
+  terenkripsi Keystore, diberikan ke mesin lewat jembatan
+  lokal saat mesin menyala, tidak ditulis ke log, tidak
+  ter-commit, TIDAK PERNAH diminta lewat chat.
+- Fallback provider/model cadangan diatur pengguna;
+  perpindahannya terlihat di chat sebagai catatan kecil,
+  bukan diam-diam.
+- Jembatan aplikasi ke mesin: API lokal localhost bertoken
+  acak per install (atau socket Unix bila terbukti lebih
+  aman di PRoot). Port TIDAK dibuka ke jaringan luar/tunnel
+  karena isinya API key.
+- Jawaban streaming; perintah berbahaya berhenti di kartu
+  Setujui/Tolak dengan teks perintah lengkap.
+- Foreground service + notifikasi selesai + pengecualian
+  baterai. Force Stop menghentikan segalanya sampai aplikasi
+  dibuka lagi; UI tidak berpura-pura sebaliknya.
+- Patch dari upstream Hermes/9Router dicatat kecil-kecil
+  agar update berikutnya bisa digabungkan.
+
+Tahap bangun v2 (tiap tahap selesai hanya bila buktinya ada:
+CI hijau + test skill Android resmi + uji Arif di Redmi 12C):
+0 Fondasi UI. 1 Layar chat. 2 Drawer + Pengaturan.
+3 Popup install mesin (unduhan Ubuntu sungguhan mulai sini).
+4 Fork Hermes + jembatan (satu proses terbukti).
+5 Gateway gabungan (provider native, fallback tercatat).
+6 Chat sungguhan (streaming, sesi, ganti model, berhenti,
+  terminal). 7 Pagar + latar belakang + penyimpanan.
+8 Rilis + poles akhir.
+
+Kriteria selesai v2:
+1. Buka aplikasi: loading screen, popup install otomatis
+   bila belum terpasang, lalu chat.
+2. UI mengikuti acuan, hanya fitur terencana, tanpa
+   mikrofon, tanpa tombol mati.
+3. Satu proses mesin tetap: fork Hermes + gateway modifikasi
+   9Router di dalamnya.
+4. Provider/model dari Pengaturan native; key terenkripsi;
+   tidak ada dashboard web.
+5. Chat banyak sesi, streaming, tombol berhenti, ganti
+   model dari aplikasi.
+6. Persetujuan perintah berbahaya; notifikasi selesai;
+   akses penyimpanan HP dengan izin.
+7. Terbukti di Redmi 12C oleh Arif, bukan hanya CI hijau.
+
+================================================================
+4. LISENSI (sudah diverifikasi 23 Des 2026)
+================================================================
+
+- Hermes Agent (NousResearch/hermes-agent): MIT.
+- 9Router (decolua/9router): MIT.
+Keduanya boleh dicustom, digabung, didistribusikan, asal
+pemberitahuan lisensi dan copyright tetap disertakan.
+Atribusi ada di docs/THIRD-PARTY.md di repo.
+
+================================================================
+5. KEADAAN KODE TERAKHIR (fakta, 23 Des 2026)
+================================================================
+
+Repo publik: https://github.com/arifrenggy/Sandalwood-Agent
+(nama repo masih Sandalwood-Agent; nama aplikasi Fire Agent)
+Lokal: ~/workspace/sandalwood-agent
+Package: tetap package lama (update di tempat, data aman)
+Signing key stabil, backup di ~/workspace/sandalwood-signing/
+(jangan dihapus; isinya rahasia, jangan dicatat/dikirim).
+
+Versi 0.1.0 (planning v1, rilis 23 Des 2026 dini hari):
+Ubuntu PRoot, 9Router proses terpisah + dashboard WebView,
+Hermes auto-konfigurasi, chat, pagar persetujuan, latar
+belakang, penyimpanan HP. CI hijau run 51155688367.
+Download: https://github.com/arifrenggy/Sandalwood-Agent/releases/download/v0.1.0/Sandalwood-Agent-0.1.0-arm64.apk
+
+Versi 0.2.0 (planning v2, rilis 23 Des 2026 pagi, TERKINI):
+Download: https://github.com/arifrenggy/Sandalwood-Agent/releases/download/v0.2.0/Fire-Agent-0.2.0-arm64.apk
+Release: https://github.com/arifrenggy/Sandalwood-Agent/releases/tag/v0.2.0
+SHA-256 APK: 571a31bff1c568420c1f60bc70de3f50d152283b7f728076c75cccda41e17a0f
+Commit terakhir: b01d75e (rename Fire Agent), sebelumnya
+2655238 (0.2.0), a44f1df, c0a55bf. Semua sudah push.
+CI hijau penuh run 51208529777: unit test Python mesin 5/5
+(termasuk fallback 429 dan penolakan persetujuan), unit test
+Kotlin, build APK rilis ARM64, verifikasi tanda tangan.
+Tanpa Redroid, tanpa Android CLI.
+
+Isi 0.2.0:
+- Nama Fire Agent di label APK, UI, notifikasi, README;
+  mesin bernama Fire Engine.
+- UI acuan gambar: chat terang, gelembung membulat, kotak
+  "Kirim pesan" tanpa mikrofon/lampiran, drawer + cari,
+  Pengaturan kartu, navigasi bawah Chat/Terminal/Pengaturan.
+  Chat kosong menampilkan contoh berlabel jelas, tidak
+  disimpan sebagai data palsu.
+- Popup install mesin otomatis setelah loading screen bila
+  mesin belum lengkap: empat langkah, persen unduhan Ubuntu
+  sungguhan, Batal, Coba lagi, notifikasi progres.
+- SATU proses mesin: Fire Engine, satu proses Python stdlib
+  di Ubuntu berisi loop agent (tool terminal/baca/tulis
+  file, streaming, tombol berhenti, kartu persetujuan) dan
+  modul gateway provider (routing, daftar model, tes
+  sambungan, fallback 429/5xx tercatat di chat). Tidak ada
+  proses 9Router terpisah, tidak ada dashboard WebView.
+- Pengaturan provider native: Groq, OpenRouter, OpenCode
+  dengan API key terenkripsi Android Keystore; model dipilih
+  di aplikasi dari daftar nyata provider; cadangan
+  provider/model opsional. Jembatan localhost bertoken acak
+  per install; cleartext hanya ke 127.0.0.1.
+- Antigravity jujur: login akun Google lewat Terminal
+  perintah agy; tokennya BUKAN API key gateway, jadi model
+  chat memakai provider gateway. Ini ditulis di UI/README,
+  tidak dipaksakan.
+- Catatan jujur fork: pohon upstream Hermes sangat besar dan
+  9Router JavaScript, jadi yang dibawa adalah jalur intinya
+  dalam satu proses kecil, dipetakan di docs/ENGINE.md
+  (jalur TUI Hermes ke tombol Android); atribusi MIT di
+  docs/THIRD-PARTY.md. Bukan menempel dua runtime.
+- Latar belakang: foreground service aksi Berhenti,
+  notifikasi selesai, izin penyimpanan /root/phone,
+  pengecualian baterai.
+- Prompt sistem agent: prinsip umum ditulis khusus (kerja
+  sampai selesai dengan bukti, status jujur, persetujuan
+  perintah berbahaya, secret tidak lewat chat, hormati
+  urutan pengguna, hemat RAM/baterai/data), juga sebagai
+  AGENTS.md di folder kerja Ubuntu.
+
+Dokumen rencana di workspace Arif:
+- rencana-sandalwood-agent-2026-12-23.md/.pdf (v1, 12 hlm)
+- rencana-sandalwood-agent-v2-2026-12-23.md/.pdf (v2, 6 hlm)
+
+================================================================
+6. BELUM TERBUKTI — MENUNGGU UJI ARIF DI REDMI 12C
+================================================================
+
+Jangan klaim ini sudah jalan sebelum Arif menguji:
+- Install/update APK 0.2.0 di HP.
+- Popup install otomatis + unduh Ubuntu di data seluler.
+- Sambungkan provider, pilih model, chat pertama.
+- Perintah berbahaya tertahan dan batal bila ditolak.
+- Tugas jalan saat aplikasi ditutup/layar mati + notifikasi.
+- Kemulusan UI, RAM dan baterai saat agent bekerja lama.
+- Hidup lagi setelah reboot; perilaku Force Stop.
+Cara uji persisnya ada di README bagian Install.
+
+Risiko yang harus diverifikasi, bukan diasumsikan:
+- Inti Hermes tanpa TUI dan titik persetujuan perintahnya.
+- Jalur login OpenCode/Antigravity (mungkin bukan API key
+  sederhana). Bila tidak bisa digabung aman, laporkan apa
+  adanya dan ubah urutan, jangan dipaksakan.
+- Ukuran unduhan di data seluler; RAM Redmi 12C.
+- Penyimpangan fork dari upstream; atribusi lisensi.
+- Nama/merek Fire Agent perlu cek ketersediaan sebelum
+  rilis publik luas. Logo masih ditunda.
+
+Pertanyaan belum diputuskan:
+- Logo dan identitas visual.
+- Lisensi repo Fire Agent sendiri.
+- Agent/provider berikutnya setelah yang sekarang.
+- Ekspor sesi chat; ingatan jangka panjang lintas sesi.
+- Pengecualian tetap persetujuan perintah setelah MVP.
+
+================================================================
+7. ATURAN KERJA ARIF (berlaku untuk AI coding berikutnya)
+================================================================
+
+1. Selalu pakai skill dulu: cari skill terpasang yang paling
+   cocok, baca SKILL.md-nya, ikuti, sebutkan singkat. Untuk
+   Android juga skill Android resmi google_android_*.
+2. Kerjakan daftar perbaikan SATU PER SATU, verifikasi tiap
+   satu sebelum lanjut. Setiap perubahan kode yang utuh dan
+   terverifikasi langsung commit + push ke GitHub, laporkan
+   hash commit. Jangan menumpuk batch besar belum ter-push.
+3. APK rilis saja (bukan debug), ARM64, lewat GitHub
+   Releases. Kirim LINK download langsung saja; JANGAN
+   kirim file APK dan JANGAN kirim screenshot hasil kerja
+   kecuali Arif meminta (hemat token; Arif cek sendiri).
+4. Laporan selesai dalam teks: apa yang jadi, bukti test,
+   cara Arif menguji, apa yang belum terbukti.
+5. Status jujur: tombol/kontrol yang tampil harus terbukti
+   bekerja, bukan hanya ada. Data basi/contoh tidak boleh
+   ditampilkan sebagai data sungguhan. Fitur belum
+   direncanakan tidak ditampilkan.
+6. Secret tidak pernah lewat chat, log, commit, atau laporan:
+   API key, token, password, recovery code. Pengguna
+   memasukkan key sendiri di Pengaturan aplikasi. Port
+   mesin/gateway hanya lokal, jangan di-tunnel ke publik.
+7. Ikuti urutan kerja Arif. "Nanti saja, fokus yang lain
+   dulu" berarti tunda dan jangan terus ditawarkan. Bila
+   Arif bilang simpan daftar perbaikan dulu, catat saja
+   sampai ia bilang kerjakan. "Stop dulu" berarti berhenti
+   dan dengarkan.
+8. Bahasa: Indonesia informal, singkat, langsung. Untuk teks
+   yang akan dibaca/diterbitkan Arif (README dll) pakai
+   pemeriksaan anti-slop/humanizer: tanpa kalimat generik
+   AI, tanpa mengarang bukti (tahun pengalaman, klien,
+   testimoni, rating), jelaskan istilah teknis dengan kata
+   sederhana.
+9. Konteks Arif: mahasiswa Informatika, HP Redmi 12C,
+   tanpa laptop, hanya data seluler. Sarankan jalur
+   HP/browser/cloud yang gratis/murah tanpa kartu kredit.
+   Hemat RAM, baterai, dan kuota dalam setiap rancangan.
+10. Jangan menghapus signing key backup, repo, atau data
+    pengguna. Update APK harus terpasang di tempat agar
+    Ubuntu dan chat tidak hilang (signing key sama,
+    versionCode naik).
+
+================================================================
+8. LANGKAH BERIKUTNYA YANG MASUK AKAL
+================================================================
+
+1. Tunggu hasil uji Arif atas 0.2.0 di Redmi 12C; perbaiki
+   daftar bug-nya satu per satu dengan skill yang cocok.
+2. Verifikasi risiko bagian 6 dari instalasi nyata, bukan
+   ingatan: jalur Hermes, login OpenCode/Antigravity,
+   ukuran unduhan, RAM/baterai.
+3. Logo dan cek nama/merek bila Arif sudah mau membahasnya.
+4. Provider/agent tambahan hanya bila Arif merencanakannya.
+
+Selesai. Dokumen ini hidup: bila keputusan berubah, ubah
+dokumen rencana lebih dulu, baru kodenya mengikuti.
