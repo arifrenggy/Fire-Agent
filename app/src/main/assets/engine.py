@@ -17,12 +17,13 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.6"
+VERSION = "0.2.9"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -36,6 +37,44 @@ TOKEN = ""
 APPROVAL_PUBKEY = os.environ.get("SANDALWOOD_APPROVAL_PUBKEY", "")
 WORKSPACE = os.environ.get("SANDALWOOD_WORKSPACE", "/root/workspace")
 PHONE = "/root/phone"
+STARTED_AT = time.time()
+# Fixed, agent-readable debug log. It lives outside the workspace so the
+# file tools can read it but cannot rewrite it; the Android app shows the
+# same file in Pengaturan > Log agent. Secrets are redacted before write.
+LOG_PATH = os.environ.get("SANDALWOOD_LOG", "/root/.fire-agent/agent.log")
+_LOG_LOCK = threading.Lock()
+_SECRET_PATTERNS = [
+    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s'\"]+"), r"\1[disembunyikan]"),
+    (re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|bridge[_-]?token|password|passwd|secret)\b(\s*[:=]\s*)[^\s'\"]+"), r"\1\2[disembunyikan]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|sk-or-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,})\b"), "[disembunyikan]"),
+]
+
+
+def redact_log(text):
+    value = str(text or "")
+    for pattern, replacement in _SECRET_PATTERNS:
+        value = pattern.sub(replacement, value)
+    return value
+
+
+def log_event(event, detail=""):
+    """Append one bounded, redacted line to the agent-readable log."""
+    try:
+        line = "%s %-18s %s" % (
+            time.strftime("%Y-%m-%d %H:%M:%S"), str(event)[:18],
+            redact_log(detail).replace("\n", " ")[:1000])
+        with _LOG_LOCK:
+            os.makedirs(os.path.dirname(LOG_PATH) or ".", exist_ok=True)
+            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 512 * 1024:
+                with open(LOG_PATH, "rb") as f:
+                    f.seek(-256 * 1024, os.SEEK_END)
+                    tail = f.read().split(b"\n", 1)[-1]
+                with open(LOG_PATH, "wb") as f:
+                    f.write(tail)
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line.rstrip() + "\n")
+    except Exception:
+        pass
 
 
 def _b64url_decode(text):
@@ -130,7 +169,7 @@ DANGEROUS = [
     r"\b(pkill|killall)\b",
     r"\bkill\s+(-9\s+)?-?\d",
     r"\b(curl|wget)\b.*\|\s*(ba)?sh\b",
-    r"(>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b)[^|;&]*/(etc|usr|bin|sbin|root/sandalwood|root/\.hermes)/",
+    r"(>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b)[^|;&]*/(etc|usr|bin|sbin|root/sandalwood|root/\.hermes|root/\.fire-agent)/",
     r"\b(shutdown|reboot|poweroff)\b",
     r"\b(truncate)\b[^|;&]*\s-s\s*0",
     # Scripted deletion / process control that skips the rm spelling.
@@ -152,7 +191,8 @@ def is_dangerous(command):
 # writes anywhere else need the user's approval card. Reads follow the
 # same shape, minus the phone/workspace distinction for /root.
 PROTECTED_PREFIXES = (
-    "/root/sandalwood", "/root/.hermes", "/root/.ssh", "/root/.config/fish",
+    "/root/sandalwood", "/root/.hermes", "/root/.fire-agent",
+    "/root/.ssh", "/root/.config/fish",
     "/etc", "/usr", "/bin", "/sbin", "/proc", "/sys", "/dev", "/boot",
 )
 PROTECTED_FILES = ("/root/.bashrc", "/root/.bash_profile", "/root/.profile")
@@ -171,6 +211,8 @@ def _under(path, root):
 def path_policy(path, write):
     """Returns 'allow', 'approval', or 'deny' for a file tool path."""
     resolved = _resolved(path)
+    if not write and resolved == _resolved(LOG_PATH):
+        return "allow"
     if resolved in PROTECTED_FILES or any(
             _under(resolved, p) for p in PROTECTED_PREFIXES):
         return "deny"
@@ -369,21 +411,26 @@ def ask_approval(run, emit, description):
     """Approval card round-trip. Returns None when approved, else the
     tool result text explaining the refusal to the model."""
     approval_id = uuid.uuid4().hex
+    log_event("persetujuan", "diminta: " + description)
     run.begin_approval(approval_id)
     emit({"type": "approval", "id": approval_id, "command": description})
     approved, timed_out = run.wait_approval(approval_id)
     if approved and not run.stopped.is_set():
+        log_event("persetujuan", "disetujui pengguna")
         emit({"type": "note", "text": "Disetujui pengguna."})
         return None
     if timed_out and not run.stopped.is_set():
+        log_event("persetujuan", "waktu habis; tidak dijalankan")
         emit({"type": "note",
               "text": "Waktu persetujuan habis; tidak dijalankan."})
         return ("Waktu persetujuan habis; tidak dijalankan. "
                 "Tanyakan pengguna lagi bila ini masih perlu.")
+    log_event("persetujuan", "ditolak atau dihentikan")
     return "Pengguna menolak. Jangan jalankan; jelaskan pilihan lain."
 
 
 def run_tool(name, args, run, emit):
+    log_event("tool", "%s %s" % (name, args.get("command") or args.get("path") or ""))
     if name == "terminal":
         command = args.get("command", "")
         emit({"type": "tool", "text": "$ " + command})
@@ -465,6 +512,8 @@ def agent_loop(request, run, emit):
     routes = request.get("routes") or []
     if not routes:
         raise GatewayError("Belum ada provider dan model. Atur di Pengaturan dulu.")
+    log_event("chat", "mulai: " + ", ".join(
+        "%s/%s" % (r.get("provider", "?"), r.get("model", "?")) for r in routes))
     messages = [{"role": "system", "content": request.get("system", "")}]
     messages += request.get("messages") or []
     for _ in range(24):
@@ -473,6 +522,7 @@ def agent_loop(request, run, emit):
             return
         text, calls = gateway_chat(routes, messages, emit)
         if not calls:
+            log_event("chat", "selesai")
             return
         messages.append({"role": "assistant", "content": text or None,
                          "tool_calls": [{"id": c["id"] or uuid.uuid4().hex,
@@ -522,7 +572,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self.send_json({"ok": True, "version": VERSION,
-                            "providers": list(PROVIDERS)})
+                            "providers": list(PROVIDERS),
+                            "uptimeSeconds": int(time.time() - STARTED_AT),
+                            "activeRuns": len(RUNS),
+                            "logPath": LOG_PATH,
+                            "workspace": WORKSPACE})
         else:
             self.send_json({"error": "tidak ditemukan"}, 404)
 
@@ -563,6 +617,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/stop":
             run = RUNS.get(request.get("requestId", ""))
             if run:
+                log_event("chat", "dihentikan pengguna")
                 run.stop()
             self.send_json({"ok": bool(run)})
             return
@@ -592,8 +647,10 @@ class Handler(BaseHTTPRequestHandler):
                 agent_loop(request, run, emit)
                 emit({"type": "done"})
             except GatewayError as e:
+                log_event("chat-error", str(e))
                 emit({"type": "error", "text": str(e)})
             except Exception as e:
+                log_event("mesin-error", str(e))
                 emit({"type": "error", "text": f"Mesin error: {e}"})
             finally:
                 RUNS.pop(request_id, None)
@@ -608,4 +665,5 @@ if __name__ == "__main__":
         # It is consumed here and never stored in the environment, so
         # /proc/<pid>/environ holds nothing worth stealing.
         TOKEN = sys.stdin.readline().strip()
+    log_event("mesin", "jalan versi %s di 127.0.0.1:%d" % (VERSION, PORT))
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

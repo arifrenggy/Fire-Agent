@@ -3,6 +3,7 @@ package com.sandalwood.arifrenggy
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
 
 class CoreTest {
     @Test fun dangerousCommandsDetected() {
@@ -70,5 +71,67 @@ class CoreTest {
         assertFalse(script.contains("custom-server.js &"))
         // Node.js is a general runtime and stays.
         assertFalse(script.contains("/usr/local/bin/node"))
+    }
+
+    @Test fun markdownBlocksAndInlineStyles() {
+        val blocks = Markdown.parse(
+            "# Judul\n\nHalo **tebal** dan `kode`.\n\n" +
+            "- satu\n- dua\n\n| Fitur | Manfaat |\n|---|---|\n" +
+            "| Log | Debug |\n\n```kotlin\nval x = 1\n```")
+        assertEquals(MarkdownBlock.Heading(1, "Judul"), blocks[0])
+        assertTrue(blocks[1] is MarkdownBlock.Paragraph)
+        assertEquals(listOf("satu", "dua"),
+            blocks.filterIsInstance<MarkdownBlock.ListItem>().map { it.text })
+        val table = blocks.filterIsInstance<MarkdownBlock.Table>().single()
+        assertEquals(listOf("Fitur", "Manfaat"), table.headers)
+        assertEquals(listOf(listOf("Log", "Debug")), table.rows)
+        assertEquals(MarkdownBlock.Code("kotlin", "val x = 1"), blocks.last())
+        val inline = Markdown.inline("Halo **tebal** `kode` [tautan](https://example.com)")
+        assertTrue(inline.any { it.text == "tebal" && it.bold })
+        assertTrue(inline.any { it.text == "kode" && it.code })
+        assertTrue(inline.any { it.text == "tautan" && it.link == "https://example.com" })
+        // Identifiers with underscores are not turned into italics.
+        assertEquals("agent_log_path",
+            Markdown.inline("agent_log_path").joinToString("") { it.text })
+    }
+
+    @Test fun workspaceExplorerStaysInsideWorkspace() {
+        val root = Files.createTempDirectory("fire-workspace").toFile()
+        try {
+            File(root, "hasil").mkdirs()
+            File(root, "catatan.txt").writeText("halo")
+            File(root, "hasil/laporan.md").writeText("# Laporan")
+            val entries = WorkspaceFiles.list(root, "")
+            assertEquals(listOf("hasil", "catatan.txt"), entries.map { it.name })
+            assertEquals("halo", WorkspaceFiles.preview(
+                WorkspaceFiles.resolve(root, "catatan.txt")!!).text)
+            assertNull(WorkspaceFiles.resolve(root, "../di-luar.txt"))
+            val outside = Files.createTempFile("fire-outside", ".txt").toFile()
+            try {
+                outside.writeText("rahasia")
+                Files.createSymbolicLink(
+                    File(root, "tautan.txt").toPath(), outside.toPath())
+                val link = WorkspaceFiles.list(root, "")
+                    .single { it.name == "tautan.txt" }
+                assertTrue(link.outsideWorkspace)
+                assertNull(WorkspaceFiles.resolve(root, "tautan.txt"))
+            } finally {
+                outside.delete()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun logTailAndSizeFormatting() {
+        val file = Files.createTempFile("fire-agent", ".log").toFile()
+        try {
+            file.writeText((1..10).joinToString("\n") { "baris $it" })
+            assertEquals(listOf("baris 8", "baris 9", "baris 10"),
+                WorkspaceFiles.tailLines(file, maxLines = 3))
+            assertEquals("1.0 KB", WorkspaceFiles.formatSize(1024))
+        } finally {
+            file.delete()
+        }
     }
 }

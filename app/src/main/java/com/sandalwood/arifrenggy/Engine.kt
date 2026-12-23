@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.2.6"
+    const val ENGINE_VERSION = "0.2.9"
     @Volatile var installCancelled = false
 
     fun rootfs(c: Context) = File(c.filesDir, "ubuntu")
@@ -143,6 +143,10 @@ object Engine {
             File(dir, "engine.py").outputStream().use { input.copyTo(it) } }
         File(dir, "VERSION").writeText(ENGINE_VERSION + "\n")
         val ws = File(rootfs(c), "root/workspace"); ws.mkdirs()
+        // Agent-readable debug log at a fixed path. The engine writes
+        // it; file tools may read it but not rewrite it.
+        val logDir = File(rootfs(c), "root/.fire-agent"); logDir.mkdirs()
+        File(logDir, "agent.log").takeIf { !it.exists() }?.writeText("")
         // Only seed AGENTS.md once: reinstalling the engine must not
         // erase the user's own edits to it (audit 16).
         File(ws, "AGENTS.md").takeIf { !it.exists() }
@@ -196,7 +200,7 @@ object Engine {
     fun prepareRootfs(c: Context) {
         val root = rootfs(c)
         if (!File(root, "etc/os-release").exists()) return
-        listOf("tmp", "var/tmp", "root", "etc", "root/workspace",
+        listOf("tmp", "var/tmp", "root", "etc", "root/workspace", "root/.fire-agent",
             "var/lib/dpkg", "var/lib/dpkg/updates", "var/lib/dpkg/info",
             "var/lib/dpkg/triggers", "var/lib/apt/lists/partial",
             "var/cache/apt/archives/partial", "var/log/apt",

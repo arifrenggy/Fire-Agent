@@ -237,6 +237,54 @@ class EngineTest(unittest.TestCase):
             server.shutdown(); server.server_close()
             engine.RUNS.pop("req-1", None)
 
+    def test_agent_log_redacts_secrets_and_rotates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = engine.LOG_PATH
+            engine.LOG_PATH = str(pathlib.Path(folder) / "agent.log")
+            try:
+                engine.log_event(
+                    "tool", "curl -H 'Authorization: Bearer rahasia123' "
+                            "api_key=rahasia456")
+                text = pathlib.Path(engine.LOG_PATH).read_text()
+                self.assertNotIn("rahasia123", text)
+                self.assertNotIn("rahasia456", text)
+                self.assertIn("[disembunyikan]", text)
+                pathlib.Path(engine.LOG_PATH).write_bytes(
+                    b"lama\n" + b"x" * (600 * 1024))
+                engine.log_event("mesin", "jalan lagi")
+                rotated = pathlib.Path(engine.LOG_PATH).read_bytes()
+                self.assertLess(len(rotated), 300 * 1024)
+                self.assertIn(b"jalan lagi", rotated)
+            finally:
+                engine.LOG_PATH = original
+
+    def test_agent_log_readable_but_not_writable_by_file_tools(self):
+        self.assertEqual(
+            engine.path_policy("/root/.fire-agent/agent.log", False), "allow")
+        self.assertEqual(
+            engine.path_policy("/root/.fire-agent/agent.log", True), "deny")
+        self.assertTrue(engine.is_dangerous(
+            "echo palsu >> /root/.fire-agent/agent.log"))
+
+    def test_health_reports_heartbeat_fields(self):
+        engine.TOKEN = "token-uji"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            data = json.loads(response.read())
+            self.assertEqual(response.status, 200)
+            self.assertEqual(data["version"], engine.VERSION)
+            self.assertIn("uptimeSeconds", data)
+            self.assertIn("activeRuns", data)
+            self.assertEqual(data["logPath"], engine.LOG_PATH)
+        finally:
+            server.shutdown(); server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

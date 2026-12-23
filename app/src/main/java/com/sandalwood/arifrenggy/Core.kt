@@ -287,3 +287,252 @@ class Store(c: Context) {
         return session.messages.toList()
     }
 }
+
+/** Small native Markdown model/parser for agent answers. It deliberately
+ *  covers the shapes models actually emit here (headings, lists, tables,
+ *  code, quotes, emphasis, links) without adding a rendering dependency. */
+sealed interface MarkdownBlock {
+    data class Heading(val level: Int, val text: String) : MarkdownBlock
+    data class Paragraph(val text: String) : MarkdownBlock
+    data class ListItem(val text: String, val number: Int? = null) : MarkdownBlock
+    data class Quote(val text: String) : MarkdownBlock
+    data class Code(val language: String, val text: String) : MarkdownBlock
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
+    data object Rule : MarkdownBlock
+}
+
+data class MarkdownInline(
+    val text: String,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val code: Boolean = false,
+    val strike: Boolean = false,
+    val link: String? = null,
+)
+
+object Markdown {
+    private val heading = Regex("""^(#{1,6})\s+(.+?)\s*#*\s*$""")
+    private val bullet = Regex("""^\s*[-+*]\s+(.+)$""")
+    private val numbered = Regex("""^\s*(\d+)[.)]\s+(.+)$""")
+    private val quote = Regex("""^\s*>\s?(.*)$""")
+    private val rule = Regex("""^\s*([-*_])(\s*\1){2,}\s*$""")
+    private val tableDivider = Regex("""^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$""")
+    private val inlinePattern = Regex(
+        """(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(__[^_\n]+?__)|(~~[^~\n]+?~~)|(\[[^\]\n]+\]\([^)\s]+(?:\s+"[^"]*")?\))|(\*[^*\n]+?\*)|((?<![A-Za-z0-9_])_[^_\n]+?_(?![A-Za-z0-9_]))"""
+    )
+
+    private fun cells(line: String): List<String> =
+        line.trim().removePrefix("|").removeSuffix("|")
+            .split('|').map { it.trim() }
+
+    fun parse(source: String): List<MarkdownBlock> {
+        val lines = source.replace("\r\n", "\n").replace('\r', '\n').lines()
+        val blocks = mutableListOf<MarkdownBlock>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            if (trimmed.isBlank()) { i++; continue }
+            if (trimmed.startsWith("```")) {
+                val language = trimmed.removePrefix("```").trim()
+                val body = mutableListOf<String>()
+                i++
+                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                    body += lines[i]; i++
+                }
+                if (i < lines.size) i++
+                blocks += MarkdownBlock.Code(language, body.joinToString("\n"))
+                continue
+            }
+            heading.matchEntire(trimmed)?.let {
+                blocks += MarkdownBlock.Heading(it.groupValues[1].length, it.groupValues[2])
+                i++; continue
+            }
+            if (rule.matches(trimmed)) {
+                blocks += MarkdownBlock.Rule; i++; continue
+            }
+            if (line.contains('|') && i + 1 < lines.size &&
+                tableDivider.matches(lines[i + 1])) {
+                val headers = cells(line)
+                val rows = mutableListOf<List<String>>()
+                i += 2
+                while (i < lines.size && lines[i].isNotBlank() && lines[i].contains('|')) {
+                    val row = cells(lines[i])
+                    rows += List(headers.size) { row.getOrElse(it) { "" } }
+                    i++
+                }
+                blocks += MarkdownBlock.Table(headers, rows)
+                continue
+            }
+            bullet.matchEntire(line)?.let {
+                blocks += MarkdownBlock.ListItem(it.groupValues[1]); i++; continue
+            }
+            numbered.matchEntire(line)?.let {
+                blocks += MarkdownBlock.ListItem(
+                    it.groupValues[2], it.groupValues[1].toIntOrNull())
+                i++; continue
+            }
+            if (quote.matches(line)) {
+                val body = mutableListOf<String>()
+                while (i < lines.size) {
+                    val m = quote.matchEntire(lines[i]) ?: break
+                    body += m.groupValues[1]; i++
+                }
+                blocks += MarkdownBlock.Quote(body.joinToString("\n").trim())
+                continue
+            }
+            val body = mutableListOf(trimmed)
+            i++
+            while (i < lines.size && lines[i].isNotBlank()) {
+                val next = lines[i]
+                val nextTrimmed = next.trim()
+                if (nextTrimmed.startsWith("```") || heading.matches(nextTrimmed) ||
+                    rule.matches(nextTrimmed) || bullet.matches(next) ||
+                    numbered.matches(next) || quote.matches(next) ||
+                    (next.contains('|') && i + 1 < lines.size &&
+                        tableDivider.matches(lines[i + 1]))) break
+                body += nextTrimmed; i++
+            }
+            blocks += MarkdownBlock.Paragraph(body.joinToString("\n"))
+        }
+        return blocks
+    }
+
+    fun inline(source: String, bold: Boolean = false, italic: Boolean = false,
+               strike: Boolean = false, link: String? = null): List<MarkdownInline> {
+        val out = mutableListOf<MarkdownInline>()
+        var pos = 0
+        for (match in inlinePattern.findAll(source)) {
+            if (match.range.first > pos) {
+                out += MarkdownInline(
+                    source.substring(pos, match.range.first)
+                        .replace("\\*", "*").replace("\\_", "_")
+                        .replace("\\`", "`"),
+                    bold, italic, false, strike, link)
+            }
+            val token = match.value
+            when {
+                token.startsWith("`") -> out += MarkdownInline(
+                    token.drop(1).dropLast(1), bold, italic, true, strike, link)
+                token.startsWith("**") || token.startsWith("__") -> out += inline(
+                    token.drop(2).dropLast(2), true, italic, strike, link)
+                token.startsWith("~~") -> out += inline(
+                    token.drop(2).dropLast(2), bold, italic, true, link)
+                token.startsWith("[") -> {
+                    val close = token.indexOf("](")
+                    val label = token.substring(1, close)
+                    val url = token.substring(close + 2).dropLast(1)
+                        .substringBefore(' ').trim('<', '>')
+                    out += inline(label, bold, italic, strike, url)
+                }
+                token.startsWith("*") || token.startsWith("_") -> out += inline(
+                    token.drop(1).dropLast(1), bold, true, strike, link)
+            }
+            pos = match.range.last + 1
+        }
+        if (pos < source.length) {
+            out += MarkdownInline(
+                source.substring(pos).replace("\\*", "*")
+                    .replace("\\_", "_").replace("\\`", "`"),
+                bold, italic, false, strike, link)
+        }
+        return out.filter { it.text.isNotEmpty() }
+    }
+}
+
+data class WorkspaceEntry(
+    val name: String,
+    val relativePath: String,
+    val directory: Boolean,
+    val size: Long,
+    val modified: Long,
+    val outsideWorkspace: Boolean = false,
+)
+
+data class FilePreview(val text: String, val truncated: Boolean, val binary: Boolean)
+
+/** Read-only workspace browsing. Canonical paths are checked so a symlink
+ *  planted in the workspace cannot turn the explorer into a browser for
+ *  the engine files, credentials, or the rest of Ubuntu. */
+object WorkspaceFiles {
+    private fun under(root: File, file: File): Boolean {
+        val rootPath = root.canonicalPath
+        val path = file.canonicalPath
+        return path == rootPath || path.startsWith(rootPath + File.separator)
+    }
+
+    fun resolve(root: File, relativePath: String): File? {
+        val clean = relativePath.trim().trim('/')
+        val target = if (clean.isEmpty()) root else File(root, clean)
+        return target.takeIf { under(root, it) }
+    }
+
+    fun list(root: File, relativePath: String, limit: Int = 500): List<WorkspaceEntry> {
+        val dir = resolve(root, relativePath) ?: return emptyList()
+        if (!dir.isDirectory) return emptyList()
+        val base = relativePath.trim().trim('/')
+        return (dir.listFiles()?.toList() ?: emptyList())
+            .map { file ->
+                val outside = !under(root, file)
+                WorkspaceEntry(
+                    name = file.name,
+                    relativePath = if (base.isEmpty()) file.name else "$base/${file.name}",
+                    directory = file.isDirectory,
+                    size = if (file.isFile) file.length() else 0L,
+                    modified = file.lastModified(),
+                    outsideWorkspace = outside,
+                )
+            }
+            .sortedWith(compareBy<WorkspaceEntry> { !it.directory }
+                .thenBy { it.name.lowercase() })
+            .take(limit)
+    }
+
+    fun preview(file: File, maxBytes: Int = 256 * 1024): FilePreview {
+        if (!file.isFile) return FilePreview("", false, false)
+        val bytes = file.inputStream().use { input ->
+            val buffer = ByteArray(maxBytes + 1)
+            var total = 0
+            while (total < buffer.size) {
+                val read = input.read(buffer, total, buffer.size - total)
+                if (read < 0) break
+                total += read
+            }
+            buffer.copyOf(total)
+        }
+        val truncated = bytes.size > maxBytes
+        val shown = if (truncated) bytes.copyOf(maxBytes) else bytes
+        val binary = shown.any { it == 0.toByte() } ||
+            shown.count { byte ->
+                val value = byte.toInt() and 0xFF
+                value < 9 || value in 14..31
+            } > shown.size / 20 + 4
+        return FilePreview(
+            if (binary) "" else String(shown, Charsets.UTF_8),
+            truncated, binary)
+    }
+
+    fun formatSize(bytes: Long): String = when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> String.format("%.1f KB", bytes / 1024.0)
+        bytes < 1024L * 1024 * 1024 ->
+            String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+        else -> String.format("%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+
+    /** Last lines of a log without loading an unbounded file into memory. */
+    fun tailLines(file: File, maxLines: Int = 500,
+                  maxBytes: Int = 256 * 1024): List<String> {
+        if (!file.isFile || file.length() == 0L) return emptyList()
+        val length = file.length()
+        val start = maxOf(0L, length - maxBytes)
+        val bytes = ByteArray((length - start).toInt())
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            raf.readFully(bytes)
+        }
+        var text = String(bytes, Charsets.UTF_8)
+        if (start > 0) text = text.substringAfter('\n', text)
+        return text.lines().filter { it.isNotBlank() }.takeLast(maxLines)
+    }
+}

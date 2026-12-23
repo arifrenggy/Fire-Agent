@@ -22,10 +22,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -84,6 +86,7 @@ enum class Page(val label: String, val glyph: String) {
 }
 enum class SettingsPage(val label: String) {
     Home("Pengaturan"), ProviderModel("Provider & Model"),
+    Files("File workspace"), AgentLog("Log agent"),
     Engine("Mesin"), Permissions("Izin"), About("Tentang")
 }
 
@@ -296,15 +299,15 @@ fun EmptyState(title: String, body: String) {
 /** Scrollable, selectable process log with a copy button. Shared by the
  *  machine install popup. */
 @Composable
-fun LogPanel(lines: List<String>) {
+fun LogPanel(lines: List<String>, maxHeight: androidx.compose.ui.unit.Dp = 200.dp) {
     val ctx = LocalContext.current
     val scroll = rememberScrollState()
     LaunchedEffect(lines.size) { scroll.animateScrollTo(scroll.maxValue) }
     Column {
-        Box(Modifier.fillMaxWidth().heightIn(max = 200.dp)
+        Box(Modifier.fillMaxWidth().heightIn(max = maxHeight)
             .clip(RoundedCornerShape(16.dp)).background(Bubble)
             .verticalScroll(scroll).padding(14.dp)) {
-            androidx.compose.foundation.text.selection.SelectionContainer {
+            SelectionContainer {
                 Text(if (lines.isEmpty()) "Log belum ada." else lines.joinToString("\n"),
                     color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
             }
@@ -461,6 +464,10 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 contentAlignment = Alignment.Center) {
                 Text("F", color = Color.White, fontWeight = FontWeight.Bold) }
             Text("Fire Agent", fontSize = 13.sp, color = Dim)
+            Text((if (HeartbeatState.healthy) "● " else "○ ") +
+                "Mesin ${HeartbeatState.status}",
+                fontSize = 11.sp,
+                color = if (HeartbeatState.healthy) Color(0xFF2E7D32) else Dim)
         }
         Spacer(Modifier.weight(1f))
         CircleButton("✎", "Obrolan baru", onNewChat)
@@ -492,7 +499,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     "obrolan sebelumnya ada di menu ☰, bagian Obrolan tersimpan.",
                     color = Dim, fontSize = 14.sp, lineHeight = 20.sp)
             }
-            items(current.messages) { m ->
+            itemsIndexed(current.messages,
+                key = { index, m -> "${current.id}-$index-${m.time}" }) { _, m ->
                 if (m.role == "user") {
                     Row(Modifier.fillMaxWidth(), Arrangement.End) {
                         Box(Modifier.fillMaxWidth(0.82f)
@@ -502,12 +510,11 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         }
                     }
                 } else {
-                    Text(m.text, fontSize = 16.sp, lineHeight = 24.sp,
-                        modifier = Modifier.fillMaxWidth())
+                    AgentMessage(m.text)
                 }
             }
             if (streaming.isNotEmpty() && ChatRunState.sessionId == current.id) item {
-                Text(streaming, fontSize = 16.sp, lineHeight = 24.sp)
+                MarkdownText(streaming)
             }
             if (working && streaming.isEmpty() && ChatRunState.sessionId == current.id) item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -616,9 +623,13 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
         AppTopBar("Pengaturan", onMenu)
         Column(Modifier.verticalScroll(rememberScrollState())) {
             SettingsCard {
-                SettingsRow("●", "Mesin agent",
-                    if (engineReady) "Siap · satu proses di latar belakang"
-                    else "Belum terpasang lengkap")
+                SettingsRow(if (HeartbeatState.healthy) "●" else "○", "Mesin agent",
+                    when {
+                        HeartbeatState.healthy ->
+                            "Jalan · heartbeat aktif · versi ${HeartbeatState.version}"
+                        engineReady -> "Terpasang · ${HeartbeatState.status}"
+                        else -> "Belum terpasang lengkap"
+                    })
             }
             SettingsCard {
                 val providerLabel = Provider.entries
@@ -626,6 +637,15 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                 SettingsRow("⚿", "Provider & Model",
                     providerLabel + " · " + store.model.ifBlank { "model belum dipilih" }) {
                     onNavigate(SettingsPage.ProviderModel) }
+            }
+            SettingsCard {
+                SettingsRow("▤", "File workspace",
+                    "Lihat file hasil kerja agent di /root/workspace") {
+                    onNavigate(SettingsPage.Files) }
+                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                SettingsRow("≣", "Log agent",
+                    "Catatan mesin di /root/.fire-agent/agent.log") {
+                    onNavigate(SettingsPage.AgentLog) }
             }
             SettingsCard {
                 SettingsRow("▣", "Mesin", "Ubuntu, status, pasang ulang") {
@@ -649,13 +669,28 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
         Text(page.label, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.weight(1f)); Spacer(Modifier.width(48.dp))
     }
+    if (page == SettingsPage.Files) { WorkspaceExplorer(); return }
+    if (page == SettingsPage.AgentLog) { AgentLogScreen(); return }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         when (page) {
             SettingsPage.ProviderModel -> ProviderModelSettings(store)
+            SettingsPage.Files, SettingsPage.AgentLog -> Unit
             SettingsPage.Engine -> {
                 SettingsCard {
-                    SettingsRow("●", "Status mesin",
-                        if (engineReady) "Terpasang dan siap" else "Belum lengkap")
+                    SettingsRow(if (HeartbeatState.healthy) "●" else "○", "Status mesin",
+                        when {
+                            HeartbeatState.healthy ->
+                                "Jalan · versi ${HeartbeatState.version} · " +
+                                "hidup ${HeartbeatState.uptimeSeconds / 60} menit · " +
+                                "${HeartbeatState.activeRuns} tugas aktif"
+                            engineReady -> HeartbeatState.status
+                            else -> "Belum lengkap"
+                        })
+                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
+                    SettingsRow("♥", "Heartbeat",
+                        "Diperiksa tiap 10 detik; restart otomatis bila crash" +
+                        if (HeartbeatState.restarts > 0)
+                            " · ${HeartbeatState.restarts} kali restart sesi ini" else "")
                     HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
                     SettingsRow("▣", "Ubuntu",
                         if (Engine.installed(ctx)) "Terpasang, terpisah dari RailHost"

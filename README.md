@@ -10,7 +10,8 @@ done.
 ## What it does
 
 - **Chat first.** A clean chat screen, saved conversations in the drawer,
-  streaming answers, and a stop button. Only planned features are shown.
+  streaming answers rendered as Markdown (headings, lists, tables, code),
+  a copy-answer button, and a stop button. Only planned features are shown.
 - **One engine process.** Fire Engine runs inside Ubuntu through
   PRoot: the agent loop and the provider gateway in a single Python
   process. No second gateway process, no web dashboard.
@@ -38,6 +39,17 @@ done.
 - **Phone storage and background work.** With your permission the agent
   reads and writes phone storage at `/root/phone`. Long tasks keep
   running with a notification when they finish.
+- **Heartbeat and self-recovery.** The foreground service checks the
+  engine every 10 seconds, shows its real status in Chat and Pengaturan,
+  and restarts it automatically after a crash or an app update, with
+  backoff if restarting keeps failing. The notification stop button
+  stops the monitor too; it never restarts against your instruction.
+- **Workspace explorer and agent log.** Pengaturan > File workspace
+  browses `/root/workspace` read-only, with text preview and copy path /
+  copy contents; symlinks leaving the workspace are never opened.
+  Pengaturan > Log agent shows `/root/.fire-agent/agent.log`, the same
+  fixed log the agent can read to debug itself. Provider keys and tokens
+  are redacted before anything is written to it, and it rotates by size.
 
 ## Install
 

@@ -10,6 +10,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -158,23 +161,64 @@ object Installer {
     fun cancel() { Engine.installCancelled = true }
 }
 
+data class EngineHealth(
+    val version: String,
+    val uptimeSeconds: Long = 0,
+    val activeRuns: Int = 0,
+    val logPath: String = "/root/.fire-agent/agent.log",
+)
+
+/** Heartbeat state shown in Chat and Pengaturan. Updated by the
+ *  foreground service monitor, never guessed by the UI. */
+object HeartbeatState {
+    var status by mutableStateOf("belum diperiksa")
+    var healthy by mutableStateOf(false)
+    var version by mutableStateOf("")
+    var uptimeSeconds by mutableStateOf(0L)
+    var activeRuns by mutableStateOf(0)
+    var restarts by mutableStateOf(0)
+    var lastCheckAt by mutableStateOf(0L)
+
+    fun checked(health: EngineHealth?) {
+        lastCheckAt = System.currentTimeMillis()
+        healthy = health?.version == Engine.ENGINE_VERSION
+        version = health?.version ?: ""
+        uptimeSeconds = health?.uptimeSeconds ?: 0
+        activeRuns = health?.activeRuns ?: 0
+        status = when {
+            healthy -> "jalan"
+            health != null -> "versi lama ${health.version}, direstart"
+            else -> "tidak menjawab, direstart otomatis"
+        }
+    }
+}
+
 /** Bridge client to the single Fire Engine process on localhost. */
 object Runtime {
     const val ENGINE_PORT = 20129
     @Volatile var engineProcess: Process? = null
 
-    /** Version the answering engine reports, or null when none answers. */
-    fun engineVersion(): String? = runCatching {
+    /** Full heartbeat answer, or null when no engine answers. */
+    fun engineHealth(): EngineHealth? = runCatching {
         val conn = URL("http://127.0.0.1:$ENGINE_PORT/health")
             .openConnection() as HttpURLConnection
         conn.connectTimeout = 1200; conn.readTimeout = 1200
         if (conn.responseCode != 200) return null
-        JSONObject(conn.inputStream.bufferedReader().readText())
-            .optString("version").ifBlank { null }
+        val o = JSONObject(conn.inputStream.bufferedReader().readText())
+        val version = o.optString("version")
+        if (version.isBlank()) return null
+        EngineHealth(version, o.optLong("uptimeSeconds"),
+            o.optInt("activeRuns"),
+            o.optString("logPath", "/root/.fire-agent/agent.log"))
     }.getOrNull()
+
+    fun engineVersion(): String? = engineHealth()?.version
 
     fun engineUp(): Boolean = engineVersion() != null
 
+    // Synchronized: heartbeat, chat, installer, and settings can all ask
+    // for the engine at once; only one start/restart may run at a time.
+    @Synchronized
     fun startEngine(c: Context, onLine: (String) -> Unit): Boolean {
         val answering = engineVersion()
         if (answering == Engine.ENGINE_VERSION) return true
@@ -399,6 +443,9 @@ class AgentService : Service() {
             Intent(this, AgentService::class.java).setAction("stop"),
             PendingIntent.FLAG_IMMUTABLE)
         if (intent?.action == "stop") {
+            desiredRunning = false
+            HeartbeatState.healthy = false
+            HeartbeatState.status = "dihentikan pengguna"
             Thread {
                 Runtime.stopEngineProcess(this)
                 LegacyGatewayCleanup.run(this)
@@ -406,22 +453,84 @@ class AgentService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
             return START_NOT_STICKY
         }
-        val notif: Notification = NotificationCompat.Builder(this, "agent")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Fire Agent")
-            .setContentText("Mesin agent jalan di latar belakang")
-            .setContentIntent(open).setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "Berhenti", stop).build()
+        desiredRunning = true
+        val notif = foregroundNotification(open, stop)
         if (Build.VERSION.SDK_INT >= 34)
             startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, notif)
-        Thread {
-            LegacyGatewayCleanup.run(this)
-            if (Engine.engineReady(this)) Runtime.startEngine(this) {}
-        }.start()
+        startHeartbeat(open, stop)
         return START_STICKY
     }
+    private fun foregroundNotification(open: PendingIntent,
+                                       stop: PendingIntent): Notification =
+        NotificationCompat.Builder(this, "agent")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Fire Agent")
+            .setContentText(when {
+                HeartbeatState.healthy -> "Mesin agent jalan di latar belakang"
+                HeartbeatState.status == "belum terpasang" ->
+                    "Menyiapkan mesin agent"
+                else -> "Mesin agent: ${HeartbeatState.status}"
+            })
+            .setContentIntent(open).setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "Berhenti", stop).build()
+
+    /**
+     * Heartbeat: check the engine every 10 seconds and restart it when
+     * it stops answering or an old version is still running after an
+     * update. Restart failures back off (10s, 20s, 40s, then 60s) so a
+     * broken install cannot spin the phone. An explicit user stop turns
+     * desiredRunning off first, so the monitor never fights the user.
+     */
+    private fun startHeartbeat(open: PendingIntent, stop: PendingIntent) {
+        if (monitorThread?.isAlive == true) return
+        monitorThread = Thread {
+            LegacyGatewayCleanup.run(this)
+            var failures = 0
+            var everHealthy = false
+            var lastStatus = ""
+            while (desiredRunning) {
+                if (!Engine.engineReady(this)) {
+                    HeartbeatState.healthy = false
+                    HeartbeatState.status = "belum terpasang"
+                    failures = 0
+                } else {
+                    val health = Runtime.engineHealth()
+                    HeartbeatState.checked(health)
+                    if (HeartbeatState.healthy) {
+                        failures = 0
+                        everHealthy = true
+                    } else {
+                        // The first start after install/opening is not
+                        // a crash restart; count only real recoveries.
+                        if (everHealthy || health != null) HeartbeatState.restarts++
+                        val restarted = Runtime.startEngine(this) {}
+                        HeartbeatState.checked(Runtime.engineHealth())
+                        failures = if (restarted && HeartbeatState.healthy) 0
+                            else failures + 1
+                    }
+                }
+                if (HeartbeatState.status != lastStatus) {
+                    lastStatus = HeartbeatState.status
+                    runCatching {
+                        getSystemService(NotificationManager::class.java)
+                            .notify(1, foregroundNotification(open, stop))
+                    }
+                }
+                val waitSeconds = if (failures == 0) 10L
+                    else minOf(60L, 10L shl minOf(failures, 3))
+                var waited = 0L
+                while (desiredRunning && waited < waitSeconds * 1000) {
+                    Thread.sleep(500); waited += 500
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
     companion object {
+        @Volatile private var desiredRunning = false
+        @Volatile private var monitorThread: Thread? = null
+
         fun start(c: Context) {
             val i = Intent(c, AgentService::class.java)
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
