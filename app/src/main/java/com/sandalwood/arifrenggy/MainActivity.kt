@@ -15,6 +15,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -311,22 +312,12 @@ fun App() {
                 }
             }
         }) {
-        Scaffold(
-            containerColor = Bg,
-            bottomBar = {
-                NavigationBar(containerColor = Bg, tonalElevation = 0.dp) {
-                    Page.entries.forEach { p ->
-                        NavigationBarItem(selected = page == p,
-                            onClick = { page = p },
-                            icon = { Text(p.glyph, fontSize = 18.sp) },
-                            label = { Text(p.label) },
-                            colors = NavigationBarItemDefaults.colors(
-                                indicatorColor = Bubble,
-                                selectedIconColor = Ink, selectedTextColor = Ink,
-                                unselectedIconColor = Dim, unselectedTextColor = Dim))
-                    }
-                }
-            }) { pad ->
+        BackHandler(enabled = page != Page.Chat) {
+            if (page == Page.Settings && settingsPage != SettingsPage.Home)
+                settingsPage = SettingsPage.Home
+            else page = Page.Chat
+        }
+        Scaffold(containerColor = Bg) { pad ->
             Column(Modifier.fillMaxSize().padding(pad)) {
                 when (page) {
                     Page.Chat -> ChatScreen(store, sessions, currentId, engineReady,
@@ -335,6 +326,8 @@ fun App() {
                         onOpenSettings = { page = Page.Settings; settingsPage = SettingsPage.ProviderModel },
                         onSessionsChanged = { sessions = store.loadSessions() },
                         onOpenTerminal = { page = Page.Terminal },
+                        onOpenSettingsHome = { page = Page.Settings;
+                            settingsPage = SettingsPage.Home },
                         onOpenAgentConfig = { page = Page.Settings
                             settingsPage = SettingsPage.AgentConfig },
                         onRenameSession = { id, title ->
@@ -353,7 +346,8 @@ fun App() {
                             currentId = sessions.first().id
                             store.saveSessions(sessions) })
                     Page.Terminal -> {
-                        AppTopBar("Terminal") { scope.launch { drawer.open() } }
+                        AppTopBar("Terminal", { scope.launch { drawer.open() } },
+                            onBack = { page = Page.Chat })
                         if (Engine.installed(ctx)) TerminalScreen()
                         else EmptyState("Ubuntu belum terpasang.",
                             "Mesin dipasang otomatis dari popup saat aplikasi dibuka.")
@@ -361,6 +355,7 @@ fun App() {
                     Page.Settings -> SettingsScreen(store, settingsPage, engineReady,
                         onNavigate = { settingsPage = it },
                         onMenu = { scope.launch { drawer.open() } },
+                        onBackToChat = { page = Page.Chat },
                         onReinstall = { showInstall = true; Installer.start(ctx) })
                 }
             }
@@ -393,10 +388,12 @@ fun DrawerRow(glyph: String, label: String, selected: Boolean,
 }
 
 @Composable
-fun AppTopBar(title: String, onMenu: () -> Unit) {
+fun AppTopBar(title: String, onMenu: () -> Unit,
+              onBack: (() -> Unit)? = null) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        CircleButton("☰", "Menu", onMenu)
+        if (onBack != null) CircleButton("‹", "Kembali", onBack)
+        else CircleButton("☰", "Menu", onMenu)
         Spacer(Modifier.weight(1f))
         Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.weight(1f))
@@ -631,7 +628,8 @@ fun LiveToolCallCard(call: Runtime.ToolCall) = CollapsibleToolCallCard(call)
 fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
                engineReady: Boolean, onMenu: () -> Unit, onNewChat: () -> Unit,
                onOpenSettings: () -> Unit, onSessionsChanged: () -> Unit,
-               onOpenTerminal: () -> Unit = {}, onOpenAgentConfig: () -> Unit = {},
+               onOpenTerminal: () -> Unit = {}, onOpenSettingsHome: () -> Unit = {},
+               onOpenAgentConfig: () -> Unit = {},
                onRenameSession: (String, String) -> Unit = { _, _ -> },
                onDeleteSession: (String) -> Unit = {}) {
     val ctx = LocalContext.current
@@ -770,6 +768,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     onClick = { menuOpen = false; sessionSettingsOpen = true })
                 DropdownMenuItem(text = { Text("Terminal") },
                     onClick = { menuOpen = false; onOpenTerminal() })
+                DropdownMenuItem(text = { Text("Pengaturan") },
+                    onClick = { menuOpen = false; onOpenSettingsHome() })
                 DropdownMenuItem(text = { Text("Obrolan baru") },
                     onClick = { menuOpen = false; onNewChat() })
                 DropdownMenuItem(text = { Text("Ekspor obrolan") },
@@ -1023,13 +1023,14 @@ fun SettingsRow(glyph: String, label: String, value: String = "", onClick: (() -
 }
 
 @Composable
-fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
+fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
                    onNavigate: (SettingsPage) -> Unit, onMenu: () -> Unit,
+                   onBackToChat: () -> Unit = {},
                    onReinstall: () -> Unit) {
     val ctx = LocalContext.current
     if (page == SettingsPage.Home) {
-        AppTopBar("Pengaturan", onMenu)
-        Column(Modifier.verticalScroll(rememberScrollState())) {
+        AppTopBar("Pengaturan", onMenu, onBack = onBackToChat)
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             Column(Modifier.fillMaxWidth().padding(vertical = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 FireLogo(76.dp)
@@ -1117,15 +1118,22 @@ fun SettingsScreen(store: Store, page: SettingsPage, engineReady: Boolean,
         Text(page.label, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.weight(1f)); Spacer(Modifier.width(48.dp))
     }
-    if (page == SettingsPage.Files) { WorkspaceExplorer(); return }
-    if (page == SettingsPage.AgentLog) { AgentLogScreen(); return }
+    if (page == SettingsPage.Files) {
+        Box(Modifier.weight(1f)) { WorkspaceExplorer() }; return
+    }
+    if (page == SettingsPage.AgentLog) {
+        Box(Modifier.weight(1f)) { AgentLogScreen() }; return
+    }
     if (page == SettingsPage.ApprovalLog) {
-        AgentLogScreen("approvals.log", "Log persetujuan",
-            "Setiap kartu persetujuan dicatat di sini: diminta, " +
-                "disetujui, ditolak, atau waktu habis. Secret disembunyikan.")
+        Box(Modifier.weight(1f)) {
+            AgentLogScreen("approvals.log", "Log persetujuan",
+                "Setiap kartu persetujuan dicatat di sini: diminta, " +
+                    "disetujui, ditolak, atau waktu habis. Secret disembunyikan.")
+        }
         return
     }
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())
+        .padding(bottom = 24.dp)) {
         when (page) {
             SettingsPage.ProviderModel -> ProviderModelSettings(store)
             SettingsPage.AgentConfig -> AgentConfigSettings(store)

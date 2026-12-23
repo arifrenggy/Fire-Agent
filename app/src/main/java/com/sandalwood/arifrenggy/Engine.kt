@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.4.4"
+    const val ENGINE_VERSION = "0.4.5"
     @Volatile var installCancelled = false
 
     /** fire_engine package modules installed next to engine.py (0.4.3
@@ -350,6 +350,12 @@ object Engine {
 
         ## v$ENGINE_VERSION
 
+        - Tab bawah dihapus 0.4.5: Chat tampil penuh tanpa tab
+          Chat/Terminal/Pengaturan di bawah. Terminal dan
+          Pengaturan pindah ke menu samping (☰) dan menu titik tiga
+          (⋯) di Chat; tombol kembali di Terminal/Pengaturan dan
+          tombol back HP kembali ke Chat (subhalaman Pengaturan
+          kembali ke Pengaturan dulu).
         - Kartu command bisa dilipat 0.4.4: setiap tool call di chat
           (live maupun tersimpan di sesi) tampil sebagai baris
           tertutup berisi status, nama tool, dan ringkasan satu
