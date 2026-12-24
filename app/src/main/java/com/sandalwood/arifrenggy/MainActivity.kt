@@ -2755,9 +2755,37 @@ fun TerminalScreen() {
             Spacer(Modifier.width(8.dp))
             Text("ubuntu · /root", color = Color(0xFFD6CDBF),
                 fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            Spacer(Modifier.weight(1f))
+            // Sesi terminal: ketuk nomor untuk beralih, ＋ sesi baru.
+            repeat(TerminalHost.sessionCount) { index ->
+                val active = index == TerminalHost.activeIndex
+                Box(Modifier.padding(horizontal = 2.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (active) Accent
+                        else Color(0xFF2A2A2A))
+                    .clickable { TerminalHost.switchTo(index) }
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                    .semantics { contentDescription =
+                        "Sesi terminal ${index + 1}" }) {
+                    Text("${index + 1}", color = Color(0xFFE8DFD0),
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace)
+                }
+            }
+            Box(Modifier.padding(horizontal = 2.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF2A2A2A))
+                .clickable { TerminalHost.newSession(ctx) }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+                .semantics { contentDescription =
+                    "Sesi terminal baru" }) {
+                Text("＋", color = Color(0xFFE8DFD0), fontSize = 12.sp)
+            }
         }
-        AndroidView(factory = { TerminalHost.attach(ctx) },
-            modifier = Modifier.weight(1f).fillMaxWidth())
+        key(TerminalHost.activeIndex) {
+            AndroidView(factory = { TerminalHost.attach(ctx) },
+                modifier = Modifier.weight(1f).fillMaxWidth())
+        }
         TerminalShortcutBar()
     }
 }
@@ -2828,8 +2856,18 @@ fun TerminalShortcutBar() {
 class TerminalHost private constructor(private val ctx: Context) :
         TerminalViewClient, TerminalSessionClient {
     companion object {
-        @Volatile private var instance: TerminalHost? = null
-        @Volatile private var sessionDead = false
+        private val hosts = mutableListOf<TerminalHost>()
+        var activeIndex by mutableStateOf(0)
+        val sessionCount: Int get() = maxOf(hosts.size, 1)
+        private val instance: TerminalHost?
+            get() = hosts.getOrNull(activeIndex)
+        fun newSession(context: Context) {
+            hosts += TerminalHost(context.applicationContext)
+            activeIndex = hosts.lastIndex
+        }
+        fun switchTo(index: Int) {
+            if (index in hosts.indices) activeIndex = index
+        }
         @Volatile var ctrlSticky = false
         @Volatile var altSticky = false
         fun send(text: String) { instance?.session?.write(text) }
@@ -2843,10 +2881,8 @@ class TerminalHost private constructor(private val ctx: Context) :
         }
         fun attach(context: Context): TerminalView {
             val app = context.applicationContext
-            var host = instance
-            if (host == null || sessionDead) {
-                host = TerminalHost(app); instance = host; sessionDead = false
-            }
+            if (hosts.isEmpty()) hosts += TerminalHost(app)
+            val host = hosts[activeIndex.coerceIn(hosts.indices)]
             val view = TerminalView(app, null)
             view.setTerminalViewClient(host)
             view.setTextSize(textSize)
@@ -2934,8 +2970,7 @@ class TerminalHost private constructor(private val ctx: Context) :
     override fun onTextChanged(changedSession: TerminalSession?) { view?.onScreenUpdated() }
     override fun onTitleChanged(changedSession: TerminalSession?) {}
     override fun onSessionFinished(finishedSession: TerminalSession?) {
-        // The Ubuntu shell died; the next visit starts a fresh session.
-        sessionDead = true
+        // Shell sesi ini mati; sesi lain tetap jalan.
     }
     override fun onCopyTextToClipboard(session: TerminalSession?, text: String?) {
         (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
