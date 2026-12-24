@@ -39,11 +39,11 @@ object Tts {
                         if (!ready) return
                         val me = speaker ?: return
                         val result = me.setLanguage(Locale("ind", "ID"))
-                        if (result == TextToSpeech.LANGUAGE_NOT_AVAILABLE ||
-                            result == TextToSpeech.LANGUAGE_NOT_SUPPORTED) {
+                        // 1 = LANGUAGE_NOT_AVAILABLE, 2 = NOT_SUPPORTED.
+                        if (result == 1 || result == 2) {
                             me.language = Locale.getDefault()
                         }
-                        me.speechRate = 1.0f
+                        me.setSpeechRate(1.0f)
                     }
                 }
             })
