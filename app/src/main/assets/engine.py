@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.10"
+VERSION = "0.5.11"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2350,7 +2350,7 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
             return transport(route, messages, tracking_emit)
         except GatewayError as e:
             last = e
-            retryable = e.status in (0, 408, 413, 429) or e.status >= 500
+            retryable = e.status in (0, 400, 408, 413, 429) or e.status >= 500
             if e.status == 413 and not emitted:
                 # Request too large for the model limit: retry once
                 # on the same route with compressed messages and
@@ -3199,15 +3199,18 @@ def auto_vision_context(routes, messages, emit):
             % (vision_route["model"], text.strip()))
 
 
-def expand_auto_routes(routes, emit):
+def expand_auto_routes(routes, emit, auto_model=False):
     """Auto mode contract for UI (Anggota 2): picker entry Otomatis
     sends route {provider: <connected>, model: "auto", key}.
     Engine expands to capable models free-first; limit/failure
     falls through to the next, switches announced, work continues
     in the same step loop without restarting."""
     expanded = []
-    for route in routes:
-        if route.get("model") != "auto":
+    for index, route in enumerate(routes):
+        # The app sends autoModel in settings and keeps the chosen
+        # model in the route; honour both that and model "auto".
+        if route.get("model") != "auto" and not (
+                auto_model and index == 0):
             expanded.append(route)
             continue
         try:
@@ -3251,7 +3254,9 @@ def agent_loop(request, run, emit):
     # they exist even if the app-side sync failed before this chat.
     sync_config_mirror(run.settings, config)
     write_heartbeat(len(RUNS))
-    routes = expand_auto_routes(request.get("routes") or [], emit)
+    routes = expand_auto_routes(
+        request.get("routes") or [], emit,
+        auto_model=run.settings.get("autoModel") is True)
     if not routes:
         raise GatewayError("Belum ada provider dan model. Atur di Pengaturan dulu.")
     run.routes = routes

@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.10")
+        self.assertEqual(engine.VERSION, "0.5.11")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -837,3 +837,24 @@ class ChatVsCommandTest(unittest.TestCase):
                     "hapus folder lama", "baca file README.md"):
             self.assertTrue(request_needs_tools(
                 [{"role": "user", "content": cmd}]), cmd)
+
+
+class AutoSettingsTest(unittest.TestCase):
+    def test_auto_model_setting_expands(self):
+        import engine as eng
+        from fire_engine import providers
+        original = eng.list_model_options
+        eng.list_model_options = lambda p, k: [
+            providers._option("m1-vl", True, provider=p),
+            providers._option("m2-vl", True, provider=p)]
+        try:
+            routes = eng.expand_auto_routes(
+                [{"provider": "groq", "model": "m1-vl", "key": "k"}],
+                lambda e: None, auto_model=True)
+        finally:
+            eng.list_model_options = original
+        self.assertEqual([r["model"] for r in routes], ["m1-vl", "m2-vl"])
+
+    def test_usage_unknown_provider_honest(self):
+        from fire_engine import providers
+        self.assertIsNone(providers.fetch_provider_usage("gemini", "k"))

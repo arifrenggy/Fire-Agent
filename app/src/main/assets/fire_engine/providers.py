@@ -109,6 +109,38 @@ def record_model_usage(provider, model, headers=None, limited=False):
     return entry
 
 
+def fetch_provider_usage(provider, key):
+    """Official per-provider usage/limit lookup.
+
+    OpenRouter: GET /api/v1/key returns per-key credit limit/limit_remaining (USD) per official docs.
+    Groq: no usage endpoint; limits arrive as x-ratelimit headers
+    on chat responses, recorded by record_model_usage.
+    Gemini, GLM, Cohere, NVIDIA, OpenCode: no documented per-key
+    usage endpoint for these keys, so state stays unknown honestly.
+    """
+    if provider == "openrouter" and key:
+        try:
+            with http_json("https://openrouter.ai/api/v1/key",
+                           key, timeout=15) as r:
+                data = json.loads(r.read().decode()).get("data") or {}
+            limit = data.get("limit")
+            remaining = data.get("limit_remaining")
+            if not isinstance(remaining, (int, float)):
+                remaining = None
+            # limit/limit_remaining are USD credits, not requests.
+            return {"state": "limited" if remaining == 0 else "ok",
+                    "remainingRequests": None,
+                    "limitRequests": None,
+                    "remainingCredits": remaining,
+                    "limitCredits": limit if isinstance(limit,(int,float)) else None,
+                    "remainingTokens": None, "limitTokens": None,
+                    "resetAt": data.get("limit_reset"),
+                    "updatedAt": None, "source": "openrouter/key"}
+        except Exception:
+            pass
+    return None
+
+
 def model_usage(provider, model):
     return MODEL_USAGE.get((provider, model)) or {
         "state": "unknown", "remainingRequests": None,
@@ -291,11 +323,17 @@ def list_model_options(provider, key):
 
     models = _fetch_models(info, key)
     if provider == "openrouter":
-        return _sorted_options(_dedupe([
+        options = _sorted_options(_dedupe([
             _option(m["id"], _openrouter_free(m),
                     provider=provider, metadata=m)
             for m in models
         ]))
+        key_usage = fetch_provider_usage(provider, key)
+        if key_usage:
+            for option in options:
+                if option["usage"]["state"] == "unknown":
+                    option["usage"] = key_usage
+        return options
     if provider == "gemini":
         options = []
         for m in models:
