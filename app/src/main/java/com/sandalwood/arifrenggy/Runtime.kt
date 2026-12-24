@@ -888,9 +888,18 @@ object Scheduler {
             else schedule.optInt("intervalMinutes")
         val daily = if (schedule.isNull("dailyTime")) null
             else schedule.optString("dailyTime")
+        val cron = schedule.optString("cron", "")
+        val oneShot = schedule.has("runAt") && schedule.optLong("runAt") > 0
         schedule.put("lastRunAt", now)
-        schedule.put("nextRunAt",
-            ScheduleLogic.nextAfter(interval, daily, now))
+        if (oneShot) {
+            // Claim and disable first: if the app dies mid-run the
+            // one-shot cannot fire twice later.
+            schedule.put("enabled", false)
+            schedule.put("nextRunAt", 0)
+        } else {
+            schedule.put("nextRunAt",
+                ScheduleLogic.nextAfter(interval, daily, now, cron))
+        }
         runCatching { file.writeText(schedules.toString(2) + "\n") }
             .onFailure { return }
         val title = schedule.optString("title", "Jadwal")
@@ -998,6 +1007,26 @@ object Scheduler {
                     answer.isNotBlank() -> answer.toString()
                     else -> "Jadwal selesai tanpa jawaban tertulis."
                 }
+                if (failed) {
+                    val retries = schedule.optInt("retries", 0)
+                    if (retries > 0) {
+                        schedule.put("retries", retries - 1)
+                        schedule.put("enabled", true)
+                        schedule.put("nextRunAt",
+                            now + schedule.optInt("retryDelaySeconds", 300))
+                    } else if (oneShot) {
+                        schedule.put("enabled", false)
+                        schedule.put("nextRunAt", 0)
+                    } else {
+                        schedule.put("nextRunAt", now + 3600)
+                    }
+                } else if (oneShot) {
+                    schedule.put("enabled", false)
+                    schedule.put("nextRunAt", 0)
+                } else {
+                    schedule.put("retries", 0)
+                }
+                runCatching { file.writeText(schedules.toString(2) + "\n") }
                 val wroteText = persistSegments()
                 if (RunOutcome.shouldAppendFinal(wroteText, failed))
                     store.appendMessage(sessionId,

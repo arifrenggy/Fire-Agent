@@ -565,6 +565,19 @@ class CoreTest {
         assertEquals(0, cal.get(java.util.Calendar.MINUTE))
     }
 
+    @Test fun scheduleCronNext() {
+        val soon = ScheduleLogic.nextAfter(null, null, 1_000_000, "* * * * *")
+        assertTrue(soon > 1_000_000)
+        assertTrue(soon <= 1_000_000 + 120)
+        val midnight = ScheduleLogic.nextAfter(null, null, 1_000_000,
+            "0 0 * * *")
+        assertTrue(midnight > 1_000_000)
+        assertTrue(midnight <= 1_000_000 + 86_400)
+        // Invalid cron is not silently treated as a daily schedule.
+        assertEquals(1_000_000L + 3600L,
+            ScheduleLogic.nextAfter(null, null, 1_000_000, "bad"))
+    }
+
     @Test fun logTailAndSizeFormatting() {
         val file = Files.createTempFile("fire-agent", ".log").toFile()
         try {

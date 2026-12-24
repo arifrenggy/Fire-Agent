@@ -49,7 +49,8 @@ from fire_engine.plugin_catalog import (  # noqa: E402
 from fire_engine.providers import PROVIDERS, GatewayError, list_models  # noqa: E402
 from fire_engine.providers import http_json as _http_json_impl  # noqa: E402
 from fire_engine.redaction import _SECRET_PATTERNS, redact_log  # noqa: E402
-from fire_engine.scheduling import schedule_next_run  # noqa: E402
+from fire_engine.scheduling import (_parse_run_at, cron_next,
+                                       schedule_next_run)  # noqa: E402
 from fire_engine.stream_parser import _merge_tool_call  # noqa: E402
 from fire_engine.tool_calls import (  # noqa: E402
     TOOL_NAME_ALIASES, TOOL_REQUIRED, _ACTION_RE, _CLAIM_RE,
@@ -69,7 +70,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -1011,29 +1012,51 @@ def run_schedule(args, run, emit):
             return "Jadwal perlu title dan prompt."
         daily = str(args.get("dailyTime", "") or "").strip()
         interval = args.get("intervalMinutes")
+        cron = str(args.get("cron", "") or "").strip()
+        run_at_raw = args.get("runAt")
+        run_at = (_parse_run_at(run_at_raw)
+                  if run_at_raw not in (None, "") else None)
         if daily and not re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", daily):
             return "dailyTime harus format HH:MM, contoh 08:00."
-        if not daily:
-            try:
-                interval = int(interval)
-            except Exception:
-                return ("Jadwal perlu intervalMinutes (5-10080) atau "
-                        "dailyTime HH:MM.")
-            if not 5 <= interval <= 10080:
-                return "intervalMinutes harus 5-10080."
+        if cron and (daily or interval not in (None, "")):
+            return "Pakai cron saja, atau interval/dailyTime saja."
+        if cron and cron_next(cron, time.time()) is None:
+            return "cron tidak valid: 5 field, contoh '0 9 * * 1-5'."
         if len(schedules) >= 20:
             return "Maksimal 20 jadwal; hapus yang tidak dipakai dulu."
-        when = ("tiap hari %s" % daily) if daily else (
-            "tiap %d menit" % interval)
+        if run_at is not None and run_at <= time.time():
+            return ("runAt harus di masa depan "
+                    "(ISO 8601 atau YYYY-MM-DD HH:MM).")
+        if not cron and run_at is None:
+            if not daily:
+                try:
+                    interval = int(interval)
+                except Exception:
+                    return ("Jadwal perlu intervalMinutes (5-10080), "
+                            "dailyTime HH:MM, cron, atau runAt.")
+                if not 5 <= interval <= 10080:
+                    return "intervalMinutes harus 5-10080."
+        retries = _clamp_int(args.get("retries"), 0, 0, 3)
+        retry_delay = _clamp_int(args.get("retryDelaySeconds"), 300, 30, 3600)
+        if cron:
+            when = "cron " + cron
+        elif run_at is not None:
+            when = "satu kali " + time.strftime("%Y-%m-%d %H:%M",
+                                               time.localtime(run_at))
+        else:
+            when = ("tiap hari %s" % daily) if daily else (
+                "tiap %d menit" % interval)
         refusal = ask_approval(
-            run, emit, "Buat jadwal berulang %s: %s — %s"
+            run, emit, "Buat jadwal %s: %s — %s"
             % (when, title, prompt[:200]))
         if refusal:
             return refusal
         schedule = {
             "id": uuid.uuid4().hex[:12], "title": title, "prompt": prompt,
-            "intervalMinutes": None if daily else interval,
-            "dailyTime": daily or None, "enabled": True,
+            "intervalMinutes": None if (daily or cron or run_at) else interval,
+            "dailyTime": daily or None, "cron": cron or None,
+            "runAt": run_at, "retries": retries,
+            "retryDelaySeconds": retry_delay, "enabled": True,
             "createdAt": int(time.time()), "lastRunAt": None}
         schedule["nextRunAt"] = schedule_next_run(schedule)
         schedules.append(schedule)

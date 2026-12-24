@@ -14,7 +14,7 @@ The app installs the whole package next to `engine.py` in
 stale modules cannot linger. It replaces the v0.1.0 pair of separate
 Hermes and 9Router processes and the 9Router web dashboard.
 
-Tests: `python3 -m unittest discover -s engine` (128 tests: engine
+Tests: `python3 -m unittest discover -s engine` (129 tests: engine
 behavior, per-module units, and HTTP end-to-end journeys with a scripted
 provider and real tools/approvals).
 
@@ -65,6 +65,15 @@ cannot add or change servers, only the user in Pengaturan.
 transcript), a tool subset, its own step limit (1-12), and the parent's
 stop flag and approval cards. It cannot delegate again. Results are the
 subagent's final text, logged under `delegate` in agent.log.
+
+## Schedules (0.5.3)
+
+The schedule tool accepts a 5-field cron, a one-shot `runAt` (ISO 8601 or
+YYYY-MM-DD HH:MM), and retries 0-3 with `retryDelaySeconds`. The Android
+scheduler claims a run by advancing nextRunAt first; a one-shot is
+disabled at claim and retried or left disabled after the result. Kotlin
+mirrors cron next-run in ScheduleLogic, so a cron schedule keeps its
+cadence without an engine call.
 
 ## Hermes TUI pathway to Android button
 

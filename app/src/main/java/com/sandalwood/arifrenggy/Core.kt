@@ -816,9 +816,14 @@ object ScheduleLogic {
               nowSeconds: Long): Boolean =
         enabled && nextRunAtSeconds in 1..nowSeconds
 
-    /** Next run epoch seconds after [nowSeconds] (local time daily). */
-    fun nextAfter(intervalMinutes: Int?, dailyTime: String?,
-                  nowSeconds: Long): Long {
+    /** Next run epoch seconds after [nowSeconds] (local time daily/cron). */
+    fun nextAfter(intervalMinutes: Int?, dailyTime: String?, nowSeconds: Long,
+                  cron: String? = null): Long {
+        val expression = cron?.trim().orEmpty()
+        if (expression.isNotEmpty()) {
+            cronNext(expression, nowSeconds)?.let { return it }
+            return nowSeconds + 3600
+        }
         val daily = dailyTime?.trim().orEmpty()
         val match = Regex("""^([01]\d|2[0-3]):([0-5]\d)$""")
             .matchEntire(daily)
@@ -837,6 +842,87 @@ object ScheduleLogic {
         }
         val interval = (intervalMinutes ?: 60).coerceIn(5, 10080)
         return nowSeconds + interval * 60L
+    }
+
+    private fun cronField(spec: String, min: Int, max: Int): Set<Int>? {
+        val values = mutableSetOf<Int>()
+        for (raw in spec.split(",")) {
+            val part = raw.trim()
+            if (part.isEmpty()) return null
+            val pieces = part.split("/")
+            if (pieces.size > 2) return null
+            val step = if (pieces.size == 2)
+                pieces[1].toIntOrNull()?.coerceIn(1, 60) ?: return null else 1
+            val range = pieces[0]
+            val from: Int
+            val to: Int
+            when {
+                range == "*" -> {
+                    from = min
+                    to = max
+                }
+                range.contains('-') -> {
+                    val bits = range.split('-')
+                    val a = bits.getOrNull(0)?.toIntOrNull() ?: return null
+                    val b = bits.getOrNull(1)?.toIntOrNull() ?: return null
+                    from = a
+                    to = b
+                }
+                else -> {
+                    val a = range.toIntOrNull() ?: return null
+                    from = a
+                    to = max
+                }
+            }
+            if (from < min || to < min || from > max || to > max) return null
+            var value = from.coerceIn(min, max)
+            val end = to.coerceIn(min, max)
+            while (value <= end) {
+                values += value
+                value += step
+            }
+        }
+        return values
+    }
+
+    /** Next epoch for a 5-field cron (Sunday=0, 7 also Sunday), or null. */
+    fun cronNext(expression: String, nowSeconds: Long): Long? {
+        val parts = expression.trim().split(Regex("\\s+"))
+        if (parts.size != 5) return null
+        val minutes = cronField(parts[0], 0, 59) ?: return null
+        val hours = cronField(parts[1], 0, 23) ?: return null
+        val days = cronField(parts[2], 1, 31) ?: return null
+        val months = cronField(parts[3], 1, 12) ?: return null
+        val weekdaysRaw = cronField(parts[4], 0, 7) ?: return null
+        val weekdays = weekdaysRaw.map { if (it == 7) 0 else it }.toSet()
+        val domRestricted = parts[2] != "*"
+        val dowRestricted = parts[4] != "*"
+        val cal = java.util.Calendar.getInstance().apply {
+            timeInMillis = nowSeconds * 1000
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        cal.add(java.util.Calendar.MINUTE, 1)
+        repeat(60 * 24 * 400) {
+            val dom = cal.get(java.util.Calendar.DAY_OF_MONTH)
+            val dow = (cal.get(java.util.Calendar.DAY_OF_WEEK) + 6) % 7
+            val dayOk = days.contains(dom)
+            val weekdayOk = weekdays.contains(dow)
+            val dayMatch = when {
+                domRestricted && dowRestricted -> dayOk || weekdayOk
+                domRestricted -> dayOk
+                dowRestricted -> weekdayOk
+                else -> true
+            }
+            if (minutes.contains(cal.get(java.util.Calendar.MINUTE)) &&
+                hours.contains(cal.get(java.util.Calendar.HOUR_OF_DAY)) &&
+                months.contains(cal.get(java.util.Calendar.MONTH) + 1) &&
+                dayMatch) {
+                return cal.timeInMillis / 1000
+            }
+            cal.add(java.util.Calendar.MINUTE, 1)
+        }
+        return null
     }
 }
 

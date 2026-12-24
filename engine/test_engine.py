@@ -6,6 +6,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1814,6 +1815,45 @@ class McpToolsTest(unittest.TestCase):
     def test_bad_spec_yields_no_tools(self):
         self.assertEqual(engine.mcp_tool_schemas({"mcpServers": "[1,2]"}), [])
         self.assertEqual(engine.mcp_tool_schemas({"mcpServers": "[]"}), [])
+
+
+class ScheduleCronTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.original = engine.SCHEDULES_PATH
+        engine.SCHEDULES_PATH = os.path.join(tmp.name, "schedules.json")
+        self.addCleanup(setattr, engine, "SCHEDULES_PATH", self.original)
+
+    def test_cron_and_one_shot(self):
+        run = engine.Run()
+
+        def emit(event):
+            if event["type"] == "approval":
+                run.decide(event["id"], True)
+
+        created = json.loads(engine.run_tool(
+            "schedule",
+            {"action": "create", "title": "Cron uji", "prompt": "Cek RAM.",
+             "cron": "*/15 * * * *", "retries": 2}, run, emit))["schedule"]
+        self.assertEqual(created["cron"], "*/15 * * * *")
+        self.assertEqual(created["retries"], 2)
+        self.assertIsNone(created["intervalMinutes"])
+        self.assertGreater(created["nextRunAt"], created["createdAt"])
+        soon = json.loads(engine.run_tool(
+            "schedule",
+            {"action": "create", "title": "Satu kali", "prompt": "Cek disk.",
+             "runAt": time.strftime(
+                 "%Y-%m-%dT%H:%M:%S",
+                 time.localtime(time.time() + 120))}, run, emit))["schedule"]
+        self.assertIsNotNone(soon["runAt"])
+        self.assertGreater(soon["nextRunAt"], time.time())
+        self.assertIn("cron tidak valid", engine.run_tool(
+            "schedule", {"action": "create", "title": "X", "prompt": "y",
+                         "cron": "0 9 * *"}, run, lambda e: None))
+        for item in (created, soon):
+            engine.run_schedule({"action": "delete", "id": item["id"]},
+                                run, lambda e: None)
 
 
 class DelegateTest(unittest.TestCase):
