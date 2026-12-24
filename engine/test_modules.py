@@ -1045,3 +1045,13 @@ class SystemLeakTest(unittest.TestCase):
         out = eng.clean_user_answer(
             "Sesuai konfigurasi sistem yang kamu berikan, ini.")
         self.assertNotIn("konfigurasi sistem", out.lower())
+
+
+class VerifyFirstTest(unittest.TestCase):
+    def test_prompt_verify_before_modify(self):
+        import pathlib
+        text = pathlib.Path(
+            "app/src/main/java/com/sandalwood/arifrenggy/"
+            "SystemPrompt.kt").read_text()
+        self.assertIn("verify current state first", text)
+        self.assertIn("already installed", text)
