@@ -1151,6 +1151,13 @@ class Store(c: Context) {
     var autoModel: Boolean
         get() = prefs.getBoolean("autoModel", false)
         set(v) = prefs.edit().putBoolean("autoModel", v).apply()
+    /** Model Mode Otomatis yang sedang terkunci sementara.
+     *  Persisten walau pindah chat atau restart APK; hanya
+     *  berganti saat engine mengumumkan kunci baru (limit habis
+     *  atau model teks saja padahal perintah butuh tool). */
+    var lockedAutoModel: String
+        get() = prefs.getString("lockedAutoModel", "") ?: ""
+        set(v) = prefs.edit().putString("lockedAutoModel", v).apply()
     // Mode latar selalu aktif otomatis (keputusan Arif): tidak ada
     // toggle di Pengaturan dan tidak bisa dimatikan dari mana pun.
     var backgroundMode: Boolean
@@ -1295,6 +1302,7 @@ class Store(c: Context) {
             .put("fallbackProvider", fallbackProvider)
             .put("fallbackModel", fallbackModel)
             .put("autoModel", autoModel)
+            .put("lockedAutoModel", lockedAutoModel)
             .put("providers", providers)
             .put("backgroundMode", backgroundMode)
             .put("mode", if (backgroundMode) "background" else "chat")

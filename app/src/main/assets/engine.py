@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.15"
+VERSION = "0.5.16"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2375,11 +2375,18 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
             import inspect
             arity = len(inspect.signature(transport).parameters)
             if arity >= 5:
-                return transport(route, messages, tracking_emit, tools,
-                                 tool_choice)
-            if arity == 4:
-                return transport(route, messages, tracking_emit, tools)
-            return transport(route, messages, tracking_emit)
+                result = transport(route, messages, tracking_emit,
+                                   tools, tool_choice)
+            elif arity == 4:
+                result = transport(route, messages, tracking_emit,
+                                   tools)
+            else:
+                result = transport(route, messages, tracking_emit)
+            if route.get("auto"):
+                _save_auto_lock(route["provider"], route["model"])
+                emit({"type": "note", "text":
+                      "Model terkunci: %s" % route["model"]})
+            return result
         except GatewayError as e:
             last = e
             retryable = e.status in (0, 400, 401, 402, 403, 404, 408, 413, 429) or e.status >= 500
@@ -2391,9 +2398,15 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
                 try:
                     import inspect as _ins
                     if len(_ins.signature(transport).parameters) >= 5:
-                        return transport(route, smaller, tracking_emit,
-                                         tools, None)
-                    return transport(route, smaller, tracking_emit)
+                        result = transport(route, smaller, tracking_emit,
+                                           tools, None)
+                    else:
+                        result = transport(route, smaller, tracking_emit)
+                    if route.get("auto"):
+                        _save_auto_lock(route["provider"], route["model"])
+                        emit({"type": "note", "text":
+                              "Model terkunci: %s" % route["model"]})
+                    return result
                 except GatewayError as e2:
                     if e2.status == 413:
                         raise GatewayError(
@@ -3233,7 +3246,30 @@ def auto_vision_context(routes, messages, emit):
             % (vision_route["model"], text.strip()))
 
 
-def expand_auto_routes(routes, emit, auto_model=False):
+AUTO_LOCK_PATH = os.path.join(FIRE_HOME, "auto-model-lock.json")
+
+
+def _auto_lock():
+    try:
+        with open(AUTO_LOCK_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_auto_lock(provider, model):
+    try:
+        os.makedirs(FIRE_HOME, exist_ok=True)
+        tmp = AUTO_LOCK_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"provider": provider, "model": model}, f)
+        os.replace(tmp, AUTO_LOCK_PATH)
+    except Exception:
+        pass
+
+
+def expand_auto_routes(routes, emit, auto_model=False,
+                       needs_tools=True):
     """Auto mode contract for UI (Anggota 2): picker entry Otomatis
     sends route {provider: <connected>, model: "auto", key}.
     Engine expands to capable models free-first; limit/failure
@@ -3253,8 +3289,12 @@ def expand_auto_routes(routes, emit, auto_model=False):
         except Exception:
             options = []
         picked = [o for o in options if o["capabilities"]["chat"]
-                  and o["capabilities"]["tools"]
+                  and (o["capabilities"]["tools"] or not needs_tools)
                   and (o.get("usage") or {}).get("state") != "limited"]
+        lock = _auto_lock()
+        picked.sort(key=lambda o: 0 if (
+            lock.get("provider") == route["provider"]
+            and lock.get("model") == o["id"]) else 1)
         if not picked:
             # Model list failed: fall back to the chosen model
             # honestly instead of sending a bare "auto" route.
@@ -3266,7 +3306,7 @@ def expand_auto_routes(routes, emit, auto_model=False):
                 emit({"type": "note", "text":
                       "Model aktif: %s" % chosen})
                 expanded.append({"provider": route["provider"],
-                                 "model": chosen,
+                                 "model": chosen, "auto": True,
                                  "key": route.get("key", "")})
             else:
                 emit({"type": "note", "text":
@@ -3277,8 +3317,14 @@ def expand_auto_routes(routes, emit, auto_model=False):
               "Model aktif: %s" % picked[0]["id"]})
         for option in picked:
             expanded.append({"provider": route["provider"],
-                             "model": option["id"],
+                             "model": option["id"], "auto": True,
                              "key": route.get("key", "")})
+    # Locked model first across all providers, until it fails/limits
+    # or is filtered out because this request needs tools.
+    lock = _auto_lock()
+    expanded.sort(key=lambda r: 0 if (
+        r.get("auto") and lock.get("provider") == r.get("provider")
+        and lock.get("model") == r.get("model")) else 1)
     return expanded
 
 
@@ -3303,7 +3349,8 @@ def agent_loop(request, run, emit):
     write_heartbeat(len(RUNS))
     routes = expand_auto_routes(
         request.get("routes") or [], emit,
-        auto_model=run.settings.get("autoModel") is True)
+        auto_model=run.settings.get("autoModel") is True,
+        needs_tools=request_needs_tools(request.get("messages") or []))
     if not routes:
         raise GatewayError("Belum ada provider dan model. Atur di Pengaturan dulu.")
     run.routes = routes

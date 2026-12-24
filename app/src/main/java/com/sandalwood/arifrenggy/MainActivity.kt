@@ -1375,11 +1375,19 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     "Pengaturan Provider", color = Accent)
             }
         } else {
-            // Engine mengumumkan model aktif lewat catatan
-            // "Model aktif: <id>" saat Mode Otomatis berganti.
-            val activeModel = notes.lastOrNull {
-                it.startsWith("Model aktif:") }
-                ?.removePrefix("Model aktif:")?.trim().orEmpty()
+            // Engine mengumumkan kunci model lewat catatan
+            // "Model terkunci: <id>" (atau "Model aktif: <id>").
+            // Kunci disimpan persisten: pindah chat dan restart
+            // APK tetap menampilkan model terkunci yang sama,
+            // tidak rolling tiap perintah.
+            val announced = notes.lastOrNull {
+                it.startsWith("Model terkunci:") ||
+                    it.startsWith("Model aktif:") }
+                ?.substringAfter(":")?.trim().orEmpty()
+            if (announced.isNotBlank() &&
+                    announced != store.lockedAutoModel)
+                store.lockedAutoModel = announced
+            val activeModel = announced.ifBlank { store.lockedAutoModel }
             val label = Provider.entries
                 .firstOrNull { it.id == chatProvider }?.label ?: chatProvider
             val visionMarker = VisionModels.marker(chatProvider, chatModel)
@@ -1387,7 +1395,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 shape = RoundedCornerShape(20.dp)) {
                 Text("▦ " + (when {
                         store.autoModel && activeModel.isNotBlank() ->
-                            "Otomatis · $activeModel"
+                            "Otomatis · terkunci: $activeModel"
                         store.autoModel -> "Otomatis"
                         chatModel.isBlank() -> "Pilih model"
                         else -> "$chatModel · $label" +

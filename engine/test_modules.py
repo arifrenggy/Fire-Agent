@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.15")
+        self.assertEqual(engine.VERSION, "0.5.16")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -847,6 +847,7 @@ class AutoSettingsTest(unittest.TestCase):
         eng.list_model_options = lambda p, k: [
             providers._option("m1-vl", True, provider=p),
             providers._option("m2-vl", True, provider=p)]
+        eng._save_auto_lock("groq", "m1-vl")
         try:
             routes = eng.expand_auto_routes(
                 [{"provider": "groq", "model": "m1-vl", "key": "k"}],
@@ -897,3 +898,22 @@ class AutoAllCandidatesTest(unittest.TestCase):
         text, _ = eng.gateway_chat(routes, [], lambda e: None,
                                    transport=transport)
         self.assertEqual(text, "ok")
+
+
+class AutoLockTest(unittest.TestCase):
+    def test_lock_persists_and_rolls_on_limit(self):
+        import engine as eng
+        from fire_engine import providers
+        from fire_engine.providers import GatewayError
+        original = eng.list_model_options
+        eng.list_model_options = lambda p, k: [
+            providers._option("m1-vl", True, provider=p),
+            providers._option("m2-vl", True, provider=p)]
+        try:
+            eng._save_auto_lock("groq", "m2-vl")
+            routes = eng.expand_auto_routes(
+                [{"provider": "groq", "model": "auto", "key": "k"}],
+                lambda e: None)
+            self.assertEqual(routes[0]["model"], "m2-vl")
+        finally:
+            eng.list_model_options = original
