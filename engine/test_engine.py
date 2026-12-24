@@ -1629,14 +1629,25 @@ class EngineTest(unittest.TestCase):
 
 
     def test_stage2_exit_code_and_stdin(self):
-        run = engine.Run()
+        import copy as _copy
+        import tempfile as _tf
+        # Deterministic on CI: own temp workspace (the default
+        # /root/workspace may not exist/be writable on a runner,
+        # which made Popen fail and the exit code None), explicit
+        # generous timeout, and run_subprocess_result itself waits
+        # for process completion via communicate().
+        config = _copy.deepcopy(engine.CONFIG)
+        config["timeouts"]["tool_seconds"] = 60
+        run = engine.Run(config=config)
+        run.workspace = _tf.mkdtemp()
         out, code = engine.run_subprocess_result(
-            ["/bin/sh", "-lc", "echo halo; exit 3"], run)
-        self.assertEqual(code, 3)
+            ["/bin/sh", "-c", "echo halo; exit 3"], run)
+        self.assertEqual(code, 3, out)
         self.assertIn("[kode keluar: 3]", out)
         out, code = engine.run_subprocess_result(
-            ["/bin/sh", "-lc", "cat; echo selesai"], run)
-        self.assertEqual(code, 0)
+            ["/bin/sh", "-c", "cat; echo selesai"], run)
+        self.assertEqual(code, 0, out)
+        self.assertIn("selesai", out)
 
     def test_stage2_cache_state_and_long(self):
         config = {"cache": {"enabled": True, "ttl_seconds": 300,
