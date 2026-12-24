@@ -60,8 +60,9 @@ class CoreTest {
     @Test fun modelPickerOnlyListsConnectedChatProviders() {
         val connected = connectedChatProviders {
             it == "groq" || it == "gemini" || it == "antigravity" }
-        assertEquals(listOf("gemini", "groq"), connected.map { it.id })
-        assertTrue(connectedChatProviders { false }.isEmpty())
+        assertEquals(listOf("gemini", "groq", "opencode"), connected.map { it.id })
+        assertEquals(listOf("opencode"),
+            connectedChatProviders { false }.map { it.id })
     }
     @Test fun uploadNamesAreSafeUniqueAndBounded() {
         assertEquals("laporan_akhir.pdf", Uploads.safeName("../../laporan akhir.pdf"))
