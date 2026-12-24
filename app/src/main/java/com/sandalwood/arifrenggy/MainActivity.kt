@@ -67,15 +67,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// Light, calm palette following the reference screenshots.
-val Bg = Color(0xFFF7F7F5)
-val CardWhite = Color(0xFFFFFFFF)
-val Bubble = Color(0xFFECECEA)
-val Ink = Color(0xFF171717)
-val Dim = Color(0xFF555550) // kontras >=4,5:1 di Bubble/Bg/CardWhite
-val Line = Color(0xFFE3E3DF)
-val Accent = Color(0xFF8A5A2B)
-val DangerBg = Color(0xFFFFF3E2)
+// Identitas Fire Agent: kertas hangat, bara oranye, tinta cokelat
+// hitam. Bukan kartu putih + aksen biru generik. Kontras Dim dan
+// Accent >=4,5:1 di Bg/Bubble/CardWhite (dihitung WCAG).
+val Bg = Color(0xFFFAF6F0)
+val CardWhite = Color(0xFFFFFCF7)
+val Bubble = Color(0xFFF0E7DA)
+val Ink = Color(0xFF1C1917)
+val Dim = Color(0xFF555550)
+val Line = Color(0xFFE4D8C8)
+val Accent = Color(0xFFB34718)
+val DangerBg = Color(0xFFFFF0E0)
 
 class MainActivity : ComponentActivity() {
     private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -233,7 +235,7 @@ fun App() {
                 Column(Modifier.fillMaxSize().padding(20.dp)) {
                     Text("Fire Agent", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(24.dp))
-                    Text("HALAMAN", color = Dim, fontSize = 12.sp)
+                    Text("Halaman", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(8.dp))
                     // Terminal lives only in the chat three-dot menu
                     // (Arif, 2026-12-23), not in the drawer.
@@ -245,7 +247,7 @@ fun App() {
                         }
                     Spacer(Modifier.height(20.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("OBROLAN TERSIMPAN", color = Dim, fontSize = 12.sp,
+                        Text("Obrolan tersimpan", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f))
                         TextButton(onClick = {
                             newChat(); scope.launch { drawer.close() }
@@ -387,7 +389,10 @@ fun ApprovalPopup(approvalId: String, command: String,
         colors = CardDefaults.cardColors(containerColor = DangerBg),
         elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)) {
         Column(Modifier.padding(14.dp)) {
-            Text("Persetujuan diperlukan", fontWeight = FontWeight.SemiBold,
+            Box(Modifier.fillMaxWidth().height(3.dp)
+                .clip(RoundedCornerShape(2.dp)).background(Accent))
+            Spacer(Modifier.height(10.dp))
+            Text("Agent minta izin", fontWeight = FontWeight.SemiBold,
                 fontSize = 15.sp)
             Spacer(Modifier.height(4.dp))
             Text(approvalSummary(command), color = Ink, fontSize = 13.sp,
@@ -634,7 +639,7 @@ fun CollapsibleToolCallCard(call: Runtime.ToolCall) {
             .setPrimaryClip(ClipData.newPlainText(label, value))
     }
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .background(CardWhite).padding(horizontal = 14.dp, vertical = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -653,8 +658,9 @@ fun CollapsibleToolCallCard(call: Runtime.ToolCall) {
                         else Color(0xFFB3261E))
             }
             Spacer(Modifier.width(8.dp))
-            Text("⚙ ${call.name}", fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold)
+            Text(call.name, fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace, color = Accent)
             if (call.summary.isNotBlank()) {
                 Spacer(Modifier.width(8.dp))
                 Text(call.summary, fontSize = 12.sp, color = Dim,
@@ -1143,8 +1149,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             FireLogo(40.dp)
             Text("Fire Agent", fontSize = 13.sp, color = Dim)
             Text((if (HeartbeatState.healthy) "● " else "○ ") +
-                "Mesin ${HeartbeatState.status}",
-                fontSize = 11.sp,
+                "ubuntu · ${HeartbeatState.status.lowercase()}",
+                fontSize = 11.sp, fontFamily = FontFamily.Monospace,
                 color = if (HeartbeatState.healthy) Color(0xFF2E7D32) else Dim)
         }
         Spacer(Modifier.weight(1f))
@@ -1199,6 +1205,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     if (current == null) {
         Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            FireLogo(56.dp)
             Text("Belum ada obrolan", fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold)
             Text(if (engineReady)
@@ -1473,7 +1480,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             if (input.isNotBlank() || attachments.isNotEmpty()) {
                 Spacer(Modifier.width(8.dp))
                 Box(Modifier.size(52.dp).clip(CircleShape)
-                    .background(Ink)
+                    .background(Accent)
                     .clickable(enabled = current != null &&
                         !copyingAttachments) { send() }
                     .semantics { contentDescription = "Antrekan pesan" },
@@ -1483,7 +1490,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             }
         } else {
             Box(Modifier.size(52.dp).clip(CircleShape)
-                .background(if (input.isBlank() && attachments.isEmpty()) Bubble else Ink)
+                .background(if (input.isBlank() && attachments.isEmpty()) Bubble else Accent)
                 .clickable(enabled = (input.isNotBlank() || attachments.isNotEmpty()) && current != null && !copyingAttachments) { send() }
                 .semantics { contentDescription = "Kirim" },
                 contentAlignment = Alignment.Center) {
@@ -2721,7 +2728,17 @@ fun ProviderSettings(store: Store) {
 @Composable
 fun TerminalScreen() {
     val ctx = LocalContext.current
-    AndroidView(factory = { TerminalHost.attach(ctx) }, modifier = Modifier.fillMaxSize())
+    Column(Modifier.fillMaxSize().background(Color(0xFF141414))) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("●", color = Accent, fontSize = 12.sp)
+            Spacer(Modifier.width(8.dp))
+            Text("ubuntu · /root", color = Color(0xFFD6CDBF),
+                fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+        }
+        AndroidView(factory = { TerminalHost.attach(ctx) },
+            modifier = Modifier.weight(1f).fillMaxWidth())
+    }
 }
 /** One shared PTY session for the whole app. Reopening the Terminal page
  *  attaches a fresh view to the same Ubuntu session instead of leaking a
