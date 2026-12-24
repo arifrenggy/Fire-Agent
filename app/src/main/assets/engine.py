@@ -3246,12 +3246,14 @@ def auto_vision_context(routes, messages, emit):
             % (vision_route["model"], text.strip()))
 
 
-AUTO_LOCK_PATH = os.path.join(FIRE_HOME, "auto-model-lock.json")
+def _auto_lock_path():
+    home = os.environ.get("FIRE_AGENT_HOME", FIRE_HOME)
+    return os.path.join(home, "auto-model-lock.json")
 
 
 def _auto_lock():
     try:
-        with open(AUTO_LOCK_PATH, encoding="utf-8") as f:
+        with open(_auto_lock_path(), encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return {}
@@ -3259,11 +3261,12 @@ def _auto_lock():
 
 def _save_auto_lock(provider, model):
     try:
-        os.makedirs(FIRE_HOME, exist_ok=True)
-        tmp = AUTO_LOCK_PATH + ".tmp"
+        path = _auto_lock_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"provider": provider, "model": model}, f)
-        os.replace(tmp, AUTO_LOCK_PATH)
+        os.replace(tmp, path)
     except Exception:
         pass
 

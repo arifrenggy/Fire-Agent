@@ -902,6 +902,8 @@ class AutoAllCandidatesTest(unittest.TestCase):
 
 class AutoLockTest(unittest.TestCase):
     def test_lock_persists_and_rolls_on_limit(self):
+        import os, tempfile
+        os.environ["FIRE_AGENT_HOME"] = tempfile.mkdtemp()
         import engine as eng
         from fire_engine import providers
         from fire_engine.providers import GatewayError
