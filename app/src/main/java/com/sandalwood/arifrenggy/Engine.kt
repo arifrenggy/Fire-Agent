@@ -19,8 +19,8 @@ object Engine {
     const val UBUNTU_URL =
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
-    const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.5.14"
+    const val BASE_PACKAGES = "nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
+    const val ENGINE_VERSION = "0.5.15"
     @Volatile var installCancelled = false
 
     /** fire_engine package modules installed next to engine.py (0.4.3
@@ -51,7 +51,7 @@ object Engine {
     fun basePackagesReady(c: Context): Boolean {
         if (!installed(c)) return false
         val root = rootfs(c)
-        return listOf("usr/bin/fish", "usr/bin/curl", "usr/bin/nano", "usr/bin/git",
+        return listOf("usr/bin/curl", "usr/bin/nano", "usr/bin/git",
             "usr/bin/wget", "usr/bin/unzip", "usr/bin/zip", "usr/bin/ps", "usr/sbin/ip", "usr/bin/gpg", "usr/bin/python3")
             .all { File(root, it).exists() }
     }
@@ -134,7 +134,7 @@ object Engine {
         check(staging.renameTo(rootfs(c))) { "Ubuntu gagal dipindahkan ke tempatnya" }
         prepareRootfs(c)
         archive.delete()
-        onProgress("Memasang paket dasar (fish, curl, nano, git…)…")
+        onProgress("Memasang paket dasar (curl, nano, git…)…")
         check(ensureBasePackages(c, onProgress)) {
             "Ubuntu terunduh, tetapi paket dasar gagal dipasang. Periksa koneksi lalu coba lagi; Ubuntu tidak diunduh ulang."
         }
@@ -708,6 +708,9 @@ object Engine {
     }
 
     fun prepareRootfs(c: Context) {
+        // Fish is uninstalled: remove its binary from older Ubuntu
+        // installs without touching user data or re-downloading.
+        runCatching { File(rootfs(c), "usr/bin/fish").delete() }
         val root = rootfs(c)
         if (!File(root, "etc/os-release").exists()) return
         listOf("tmp", "var/tmp", "root", "etc", "root/workspace", "root/.fire-agent",
@@ -793,21 +796,6 @@ object Engine {
                 profile.writeText(profileText.trimEnd() +
                     if (profileText.isBlank()) "[ -f ~/.bashrc ] && . ~/.bashrc\n"
                     else "\n[ -f ~/.bashrc ] && . ~/.bashrc\n")
-            val fishDir = File(root, "root/.config/fish"); fishDir.mkdirs()
-            File(fishDir, "config.fish").writeText("""
-                # Managed by Fire Agent. User additions belong in
-                # ~/.config/fish/conf.d/ so updates keep them.
-                set -g fish_greeting
-                set -gx TERM xterm-256color
-                set -gx COLORTERM truecolor
-                function fish_prompt
-                    set_color --bold green; printf 'root@sandalwood'; set_color normal
-                    printf ':'; set_color --bold blue; printf '%s' (pwd); set_color normal
-                    printf '# '
-                end
-                alias ll='ls -alF --color=auto'
-                alias la='ls -A --color=auto'
-            """.trimIndent() + "\n")
         }
     }
 

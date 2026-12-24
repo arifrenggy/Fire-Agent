@@ -2848,7 +2848,7 @@ class TerminalHost private constructor(private val ctx: Context) :
         Engine.prepareRootfs(ctx)
         val proot = File(Engine.nativeDir(ctx), "libproot.so").absolutePath
         val root = Engine.rootfs(ctx).absolutePath
-        val shell = if (File(root, "usr/bin/fish").exists()) "/usr/bin/fish" else "/bin/bash"
+        val shell = "/bin/bash"
         val binds = mutableListOf("-b", "/dev", "-b", "/proc", "-b", "/sys",
             "-b", "${File(ctx.filesDir, "tmp").absolutePath}:/tmp")
         val phone = Environment.getExternalStorageDirectory()
