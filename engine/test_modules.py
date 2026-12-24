@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.12")
+        self.assertEqual(engine.VERSION, "0.5.13")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -881,3 +881,19 @@ class AutoFailoverTest(unittest.TestCase):
             self.assertEqual(calls, ["m1", "m2"])
             self.assertTrue(any(
                 n.get("text") == "Model aktif: m2" for n in notes))
+
+
+class AutoAllCandidatesTest(unittest.TestCase):
+    def test_failover_past_old_limit(self):
+        import engine as eng
+        from fire_engine.providers import GatewayError
+        routes = [{"provider": "groq", "model": "m%d" % i, "key": "k"}
+                  for i in range(10)]
+        def transport(route, messages, emit, tools=None,
+                      tool_choice=None):
+            if route["model"] != "m9":
+                raise GatewayError("limit", 429)
+            return "ok", []
+        text, _ = eng.gateway_chat(routes, [], lambda e: None,
+                                   transport=transport)
+        self.assertEqual(text, "ok")

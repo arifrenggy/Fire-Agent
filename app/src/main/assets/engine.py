@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.12"
+VERSION = "0.5.13"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -3222,7 +3222,7 @@ def expand_auto_routes(routes, emit, auto_model=False):
             options = []
         picked = [o for o in options if o["capabilities"]["chat"]
                   and o["capabilities"]["tools"]
-                  and (o.get("usage") or {}).get("state") != "limited"][:6]
+                  and (o.get("usage") or {}).get("state") != "limited"]
         if not picked:
             # Model list failed: fall back to the chosen model
             # honestly instead of sending a bare "auto" route.
