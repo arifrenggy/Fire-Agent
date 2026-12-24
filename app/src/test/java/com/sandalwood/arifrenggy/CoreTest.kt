@@ -797,4 +797,26 @@ class CoreTest {
             approvalPending = false, toolRunning = false,
             copyingAttachments = false))
     }
+
+    @Test fun autoRoutesCoverEveryConnectedProvider() {
+        val routes = RouteBuilder.build(
+            autoModel = true, provider = "groq", model = "llama-x",
+            fallbackProvider = "", fallbackModel = "",
+            connectedProviders = listOf("openrouter", "groq", "gemini"))
+        assertEquals(listOf("groq", "openrouter", "gemini"),
+            routes.map { it.provider })
+        assertEquals(listOf("auto", "auto", "auto"),
+            routes.map { it.model })
+        assertEquals("llama-x", routes.first().chosenModel)
+        assertEquals("", routes[1].chosenModel)
+    }
+
+    @Test fun manualAndFallbackRoutesUnchanged() {
+        val routes = RouteBuilder.build(
+            autoModel = false, provider = "groq", model = "llama-x",
+            fallbackProvider = "gemini", fallbackModel = "flash",
+            connectedProviders = listOf("groq", "gemini", "cohere"))
+        assertEquals(listOf("groq" to "llama-x", "gemini" to "flash"),
+            routes.map { it.provider to it.model })
+    }
 }

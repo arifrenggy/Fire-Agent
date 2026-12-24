@@ -117,7 +117,7 @@ enum class Provider(val id: String, val label: String, val needsKey: Boolean, va
         "Trial key Cohere hanya untuk non-komersial, bukan produksi."),
     Nvidia("nvidia", "NVIDIA NIM", true,
         "API key dari build.nvidia.com, perlu verifikasi nomor HP."),
-    OpenCode("opencode", "OpenCode", true, "API key OpenCode Zen dari opencode.ai/auth. Semua model ditampilkan."),
+    OpenCode("opencode", "OpenCode", false, "Model free tanpa login/API key. Model berbayar Console butuh API key opsional."),
     Antigravity("antigravity", "Antigravity", false,
         "Login akun Google lewat Terminal dengan perintah agy. Gateway belum bisa memakai tokennya, jadi model chat memakai provider lain dulu."),
 }
@@ -126,7 +126,7 @@ enum class Provider(val id: String, val label: String, val needsKey: Boolean, va
  *  Terminal login cannot serve chat models yet, so it never appears
  *  in the chat model picker. */
 fun connectedChatProviders(hasKey: (String) -> Boolean): List<Provider> =
-    Provider.entries.filter { it.needsKey && hasKey(it.id) }
+    Provider.entries.filter { it.id == "opencode" || (it.needsKey && hasKey(it.id)) }
 
 /** Chat file uploads: bounded, copied into the Ubuntu workspace, and
  *  referenced by path in the sent message so the agent can read them
@@ -1335,17 +1335,18 @@ class Store(c: Context) {
     /** Routes sent to the engine per chat; keys live in memory only there. */
     fun routes(): JSONArray {
         val arr = JSONArray()
-        if (autoModel)
-            arr.put(JSONObject().put("provider", provider)
-                .put("model", "auto").put("key", apiKey(provider))
-                .put("chosenModel", model))
-        else if (model.isNotBlank())
-            arr.put(JSONObject().put("provider", provider).put("model", model)
-                .put("key", apiKey(provider)))
-        if (fallbackProvider.isNotBlank() && fallbackModel.isNotBlank() &&
-            !(fallbackProvider == provider && fallbackModel == model))
-            arr.put(JSONObject().put("provider", fallbackProvider)
-                .put("model", fallbackModel).put("key", apiKey(fallbackProvider)))
+        val connected = connectedChatProviders { hasKey(it) }
+            .map { it.id }
+        RouteBuilder.build(autoModel, provider, model,
+            fallbackProvider, fallbackModel, connected)
+            .forEach { route ->
+                val o = JSONObject().put("provider", route.provider)
+                    .put("model", route.model)
+                    .put("key", apiKey(route.provider))
+                if (route.chosenModel.isNotBlank())
+                    o.put("chosenModel", route.chosenModel)
+                arr.put(o)
+            }
         return arr
     }
 
