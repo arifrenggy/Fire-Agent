@@ -14,7 +14,7 @@ The app installs the whole package next to `engine.py` in
 stale modules cannot linger. It replaces the v0.1.0 pair of separate
 Hermes and 9Router processes and the 9Router web dashboard.
 
-Tests: `python3 -m unittest discover -s engine` (127 tests: engine
+Tests: `python3 -m unittest discover -s engine` (128 tests: engine
 behavior, per-module units, and HTTP end-to-end journeys with a scripted
 provider and real tools/approvals).
 
@@ -58,6 +58,13 @@ as JSON; their tools are exposed as `mcp__<server>__<tool>` and run through
 the normal tool loop. Servers are cached per settings and stay alive for
 the engine process. No auth headers, resources, or prompts; the agent
 cannot add or change servers, only the user in Pengaturan.
+
+## Delegation (0.5.2)
+
+`delegate_task` runs an isolated subagent: fresh context (no parent
+transcript), a tool subset, its own step limit (1-12), and the parent's
+stop flag and approval cards. It cannot delegate again. Results are the
+subagent's final text, logged under `delegate` in agent.log.
 
 ## Hermes TUI pathway to Android button
 

@@ -1816,5 +1816,45 @@ class McpToolsTest(unittest.TestCase):
         self.assertEqual(engine.mcp_tool_schemas({"mcpServers": "[]"}), [])
 
 
+class DelegateTest(unittest.TestCase):
+    def test_delegate_runs_tools_in_isolation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "catatan.txt")
+            with open(path, "w") as f:
+                f.write("nilai-42")
+            calls = {"n": 0, "seen": [], "tools": []}
+
+            def fake_gateway(routes, messages, emit, tools=None,
+                             tool_choice=None):
+                calls["n"] += 1
+                calls["seen"].append([m["role"] for m in messages])
+                calls["tools"] = [t["function"]["name"] for t in (tools or [])]
+                if calls["n"] == 1:
+                    return "", [{"id": "1", "name": "read_file",
+                                 "arguments": json.dumps({"path": path})}]
+                return "Isi catatan: " + str(messages[-1].get("content")), []
+
+            original = engine.gateway_chat
+            engine.gateway_chat = fake_gateway
+            try:
+                run = engine.Run(config=engine.CONFIG, settings={},
+                                request_id="uji-delegate")
+                run.workspace = folder
+                run.routes = []
+                result = engine.run_delegate(
+                    {"prompt": "baca catatan dan ringkas", "maxSteps": 4},
+                    run, lambda e: None)
+            finally:
+                engine.gateway_chat = original
+            self.assertIn("Subagent selesai dalam 2 langkah", result)
+            self.assertIn("nilai-42", result)
+            self.assertEqual(calls["n"], 2)
+            # Fresh context: only system + task, no parent transcript.
+            self.assertEqual(calls["seen"][0], ["system", "user"])
+            # The subagent tool subset excludes delegation itself.
+            self.assertIn("read_file", calls["tools"])
+            self.assertNotIn("delegate_task", calls["tools"])
+
+
 if __name__ == "__main__":
     unittest.main()

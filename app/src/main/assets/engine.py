@@ -69,7 +69,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -1903,6 +1903,7 @@ class Run:
         self.approvals = {}  # approval id -> [Event, decision]
         self.android_ui = {}  # request id -> [Event, result]
         self.process = None  # tool subprocess currently running, if any
+        self.routes = []  # provider routes for a delegated subagent
         # Verification ledger (Hermes verification_stop pattern): edits
         # recorded here must gain fresh evidence before a final answer.
         self.edited_targets = {}
@@ -2436,6 +2437,10 @@ def _run_tool_inner(name, args, run, emit):
     if name.startswith("mcp__"):
         emit({"type": "tool", "text": "MCP " + name[:160]})
         return mcp_call(name, args, run.settings)
+    if name == "delegate_task":
+        emit({"type": "tool",
+              "text": "Subagent: " + str(args.get("prompt", ""))[:120]})
+        return run_delegate(args, run, emit)
     if name == "web_search":
         emit({"type": "tool",
               "text": "Cari: " + str(args.get("query", ""))[:120]})
@@ -2889,6 +2894,7 @@ def agent_loop(request, run, emit):
     routes = request.get("routes") or []
     if not routes:
         raise GatewayError("Belum ada provider dan model. Atur di Pengaturan dulu.")
+    run.routes = routes
     log_event("chat", "mulai mode=%s: %s" % (config["mode"], ", ".join(
         "%s/%s" % (r.get("provider", "?"), r.get("model", "?")) for r in routes)))
     history = request.get("messages") or []
@@ -3094,6 +3100,93 @@ def agent_loop(request, run, emit):
     schedule_memory_review(routes, messages, final_text,
                            run.used_tools, config, run.settings)
     return final_text
+
+SUBAGENT_SYSTEM = ("Kamu subagent Fire Agent. Kerjakan tugas ini dengan tool "
+ "yang tersedia, jangan bertanya dalam teks, dan laporkan hasil serta "
+ "bukti singkat. Kamu tidak melihat percakapan induk dan tidak boleh "
+ "memanggil delegate_task.")
+SUBAGENT_TOOL_NAMES = frozenset({
+    "read_file", "write_file", "edit_file", "list_files", "search_files",
+    "delete_file", "web_search", "web_extract", "terminal", "todo",
+})
+
+
+def run_delegate(args, run, emit):
+    """Run an isolated subagent (Hermes delegate_task pattern): fresh
+    context, a tool subset, its own step limit, and the parent's stop
+    flag and approval cards. Returns the subagent's final text."""
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        return "Prompt delegasi kosong."
+    try:
+        max_steps = max(1, min(12, int(args.get("maxSteps") or 8)))
+    except (TypeError, ValueError):
+        max_steps = 8
+    wanted = args.get("tools")
+    if isinstance(wanted, str):
+        wanted = [part.strip() for part in wanted.split(",") if part.strip()]
+    allowed = SUBAGENT_TOOL_NAMES
+    if isinstance(wanted, list) and wanted:
+        allowed = allowed.intersection(str(name) for name in wanted)
+    available = {t["function"]["name"]: t
+                 for t in build_tools(run.config, run.settings)}
+    tools = [available[name] for name in sorted(allowed)
+             if name in available]
+    if not tools:
+        return "Subagent tidak punya tool yang boleh dipakai."
+    child = Run(config=run.config, settings=run.settings,
+                session_id="", request_id=run.request_id + "-sub")
+    child.workspace = run.workspace
+    child.stopped = run.stopped
+    child.routes = run.routes
+
+    def child_emit(event):
+        kind = event.get("type")
+        if kind == "approval":
+            emit(event)
+        elif kind == "note":
+            emit({"type": "note",
+                  "text": "[subagent] " + str(event.get("text", ""))[:300]})
+
+    messages = [{"role": "system", "content": SUBAGENT_SYSTEM},
+                {"role": "user", "content": prompt}]
+    final_text = ""
+    steps = 0
+    for steps in range(1, max_steps + 1):
+        if run.stopped.is_set():
+            return "Delegasi dihentikan oleh pengguna."
+        try:
+            text, calls = gateway_chat(run.routes, messages, child_emit,
+                                       tools=tools)
+        except GatewayError as exc:
+            return ("Subagent gagal: %s" % exc)
+        if not calls:
+            final_text = text or ""
+            break
+        messages.append({"role": "assistant", "content": text or None,
+                         "tool_calls": [
+                             {"id": c["id"] or uuid.uuid4().hex,
+                              "type": "function",
+                              "function": {"name": c["name"],
+                                          "arguments": c["arguments"]}}
+                             for c in calls]})
+        for call in calls:
+            try:
+                tool_args = json.loads(call["arguments"] or "{}")
+            except ValueError:
+                tool_args = {}
+            result = run_tool(call["name"], tool_args, child, child_emit)
+            messages.append({"role": "tool",
+                             "tool_call_id": call["id"] or "",
+                             "content": str(result)})
+    else:
+        return ("Subagent mencapai batas %d langkah tanpa jawaban final. "
+                % max_steps)
+    if not final_text.strip():
+        final_text = "(subagent tidak memberi jawaban)"
+    log_event("delegate", "%s langkah, %d karakter" % (steps, len(final_text)))
+    return "Subagent selesai dalam %d langkah.\n\n%s" % (steps, final_text)
+
 
 def run_tool_test(workspace=None):
     """Deterministic file/terminal proof without the model, for the

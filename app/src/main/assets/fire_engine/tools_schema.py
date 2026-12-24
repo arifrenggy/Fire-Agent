@@ -143,6 +143,25 @@ TOOLS = [
                       "description": "New value for action=set"}},
             "required": ["action"]}}},
     {"type": "function", "function": {
+        "name": "delegate_task",
+        "description": ("Run an isolated subagent on a task with its own "
+                        "context and a subset of tools; it does not see "
+                        "the parent conversation. prompt is the task; "
+                        "optional tools limits the subset (default the "
+                        "safe read/web/terminal set); maxSteps 1-12 "
+                        "default 8. The result is the subagent's final "
+                        "text. Never use it for a simple one-step answer."),
+        "parameters": {"type": "object",
+                       "properties": {
+                           "prompt": {"type": "string",
+                                      "description": "Task for the subagent"},
+                           "tools": {"type": "array",
+                                     "items": {"type": "string"},
+                                     "description": "Optional tool name subset"},
+                           "maxSteps": {"type": "integer",
+                                        "description": "1-12, default 8"}},
+                       "required": ["prompt"]}}},
+    {"type": "function", "function": {
         "name": "memory",
         "description": ("Working memory across sessions: current task, "
                         "step reached, and notes. action=get reads it, "
