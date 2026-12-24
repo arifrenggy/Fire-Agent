@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.9")
+        self.assertEqual(engine.VERSION, "0.5.10")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -823,3 +823,17 @@ class GreetingNoToolTest(unittest.TestCase):
             [{"role": "user", "content": "lagi ngapain? cerita dong"}]))
         self.assertTrue(request_needs_tools(
             [{"role": "user", "content": "baca file README.md"}]))
+
+
+class ChatVsCommandTest(unittest.TestCase):
+    def test_chat_no_tool_command_tool(self):
+        from fire_engine.tool_calls import request_needs_tools
+        for chat in ("hallo", "aku suka baca novel",
+                     "jelaskan cara kerja DNS",
+                     "menurutmu kopi atau teh?"):
+            self.assertFalse(request_needs_tools(
+                [{"role": "user", "content": chat}]), chat)
+        for cmd in ("buatkan file catatan.txt", "cek status server",
+                    "hapus folder lama", "baca file README.md"):
+            self.assertTrue(request_needs_tools(
+                [{"role": "user", "content": cmd}]), cmd)

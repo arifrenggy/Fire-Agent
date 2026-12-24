@@ -10,8 +10,8 @@ android {
         applicationId = "com.sandalwood.arifrenggy"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "0.5.9"
+        versionCode = 42
+        versionName = "0.5.10"
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs {

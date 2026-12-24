@@ -127,9 +127,27 @@ _CLAIM_RE = re.compile(
     r"file[^.]*sudah\s+(ada|jadi|tertulis))", re.IGNORECASE)
 
 
+_TARGET_RE = re.compile(
+    r"(\.[a-z0-9]{1,5}\b|/|\\|\b(file|folder|direktori|server|"
+    r"aplikasi|app|apk|sistem|terminal|workspace|repo|git|"
+    r"database|proses|port|jaringan|internet|web|url|http)\b)",
+    re.IGNORECASE)
+_CHAT_RE = re.compile(
+    r"^\s*(hallo|halo|hai|hello|hi|hei|pagi|siang|sore|malam|"
+    r"jelaskan|apa itu|kenapa|bagaimana cara|gimana cara|"
+    r"menurutmu|aku suka|saya suka|cerita|ngobrol)\b",
+    re.IGNORECASE)
+
+
 def request_needs_tools(messages):
-    """True when the last user turn asks for an action on the phone,
-    as opposed to a pure question the model can answer from text."""
+    """True only for a real command with a file/system target.
+
+    Ordinary chat that merely contains an action word ("aku suka
+    baca novel", "jelaskan cara Y") is answered as text. A real
+    command ("buatkan file catatan.txt", "cek status server",
+    "hapus folder") keeps the tool guard, and done-claims without
+    tools are still held by answer_claims_done.
+    """
     for message in reversed(messages or []):
         if message.get("role") != "user":
             continue
@@ -137,7 +155,12 @@ def request_needs_tools(messages):
         if content.startswith("[Verifikasi wajib") or \
                 content.startswith("[Mesin:"):
             continue
-        return bool(_ACTION_RE.search(content))
+        if not _ACTION_RE.search(content):
+            return False
+        if _CHAT_RE.search(content) and not _TARGET_RE.search(content):
+            return False
+        return bool(_TARGET_RE.search(content)
+                    or len(content.split()) <= 6)
     return False
 
 
