@@ -3221,7 +3221,8 @@ def expand_auto_routes(routes, emit, auto_model=False):
         except Exception:
             options = []
         picked = [o for o in options if o["capabilities"]["chat"]
-                  and o["capabilities"]["tools"]][:6]
+                  and o["capabilities"]["tools"]
+                  and (o.get("usage") or {}).get("state") != "limited"][:6]
         if not picked:
             # Model list failed: fall back to the chosen model
             # honestly instead of sending a bare "auto" route.

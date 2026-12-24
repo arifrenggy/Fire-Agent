@@ -527,13 +527,25 @@ object Runtime {
                         vision = cap("vision")
                             ?: cap("supports_vision"),
                         chat = cap("chat") ?: cap("supports_chat"),
-                        limited = if (o.has("limited"))
-                            o.optBoolean("limited")
-                        else if (o.has("rate_limited"))
-                            o.optBoolean("rate_limited") else null,
-                        limitInfo = o.optString("limitInfo")
+                        limited = o.optJSONObject("usage")
+                            ?.optString("state")?.let { it == "limited" }
+                            ?: if (o.has("limited"))
+                                o.optBoolean("limited")
+                            else if (o.has("rate_limited"))
+                                o.optBoolean("rate_limited") else null,
+                        limitInfo = o.optJSONObject("usage")?.let { u ->
+                            val state = u.optString("state", "unknown")
+                            val rem = u.opt("remainingRequests")
+                            when {
+                                state == "limited" -> "limit"
+                                rem != null && rem != JSONObject.NULL ->
+                                    "sisa $rem"
+                                state == "ok" -> "tersedia"
+                                else -> "belum ada data"
+                            }
+                        } ?: o.optString("limitInfo")
                             .ifBlank { o.optString("limit_info") }
-                            .ifBlank { o.optString("usage") })
+                            .ifBlank { "belum ada data" })
                 } else {
                     // Older engine builds return plain ids.
                     ModelOption(item.toString(), false)

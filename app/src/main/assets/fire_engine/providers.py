@@ -94,9 +94,13 @@ def record_model_usage(provider, model, headers=None, limited=False):
     entry = {
         "state": "limited" if limited else "ok",
         "remainingRequests": num("x-ratelimit-remaining-requests",
-                                 "x-ratelimit-remaining"),
+                                 "x-ratelimit-remaining",
+                                 "x-trial-endpoint-call-limit-remaining",
+                                 "x-trial-api-call-limit-remaining"),
         "limitRequests": num("x-ratelimit-limit-requests",
-                             "x-ratelimit-limit"),
+                             "x-ratelimit-limit",
+                             "x-trial-endpoint-call-limit",
+                             "x-trial-api-call-limit"),
         "remainingTokens": num("x-ratelimit-remaining-tokens"),
         "limitTokens": num("x-ratelimit-limit-tokens"),
         "resetAt": h.get("x-ratelimit-reset-requests")
