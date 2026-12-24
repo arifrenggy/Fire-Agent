@@ -22,7 +22,16 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 data class InstallStep(val label: String, var state: String = "menunggu")
-data class ModelOption(val id: String, val free: Boolean)
+/** Kemampuan model dari engine anggota 1 bila tersedia:
+ *  tools/vision null = engine belum mengirim, UI memakai tebakan
+ *  nama VisionModels untuk vision. free hanya untuk urutan,
+ *  tidak pernah ditampilkan sebagai tulisan. */
+data class ModelOption(val id: String, val free: Boolean,
+                       val tools: Boolean? = null,
+                       val vision: Boolean? = null,
+                       val chat: Boolean? = null,
+                       val limited: Boolean? = null,
+                       val limitInfo: String = "")
 data class InstallState(
     val running: Boolean = false,
     val steps: List<InstallStep> = defaultSteps(),
@@ -503,10 +512,30 @@ object Runtime {
                 val item = arr.get(i)
                 if (item is JSONObject) {
                     val o = item as JSONObject
-                    ModelOption(o.getString("id"), o.optBoolean("free", false))
+                    val caps = o.optJSONArray("capabilities")
+                    fun cap(name: String): Boolean? {
+                        if (o.has(name)) return o.optBoolean(name)
+                        if (caps == null) return null
+                        for (j in 0 until caps.length())
+                            if (caps.optString(j) == name) return true
+                        return false
+                    }
+                    ModelOption(o.getString("id"),
+                        o.optBoolean("free", false),
+                        tools = cap("tools") ?: cap("tool")
+                            ?: cap("supports_tools"),
+                        vision = cap("vision")
+                            ?: cap("supports_vision"),
+                        chat = cap("chat") ?: cap("supports_chat"),
+                        limited = if (o.has("limited"))
+                            o.optBoolean("limited")
+                        else if (o.has("rate_limited"))
+                            o.optBoolean("rate_limited") else null,
+                        limitInfo = o.optString("limitInfo")
+                            .ifBlank { o.optString("limit_info") }
+                            .ifBlank { o.optString("usage") })
                 } else {
-                    // Older engine builds return plain ids; show them as
-                    // paid/unknown until the app and engine versions match.
+                    // Older engine builds return plain ids.
                     ModelOption(item.toString(), false)
                 }
             }

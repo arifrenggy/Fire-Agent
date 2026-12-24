@@ -774,4 +774,27 @@ class CoreTest {
         assertTrue(ApprovalDecision.ONCE.approved)
         assertFalse(ApprovalDecision.REJECT.approved)
     }
+
+    @Test fun agentStatusDerivesHonestly() {
+        assertEquals(AgentStatus.APPROVAL, AgentStatusLogic.derive(
+            working = true, backgroundWorking = false,
+            approvalPending = true, toolRunning = true,
+            copyingAttachments = true))
+        assertEquals(AgentStatus.TOOL, AgentStatusLogic.derive(
+            working = true, backgroundWorking = false,
+            approvalPending = false, toolRunning = true,
+            copyingAttachments = true))
+        assertEquals(AgentStatus.COPYING, AgentStatusLogic.derive(
+            working = true, backgroundWorking = false,
+            approvalPending = false, toolRunning = false,
+            copyingAttachments = true))
+        assertEquals(AgentStatus.THINKING, AgentStatusLogic.derive(
+            working = false, backgroundWorking = true,
+            approvalPending = false, toolRunning = false,
+            copyingAttachments = false))
+        assertEquals(AgentStatus.IDLE, AgentStatusLogic.derive(
+            working = false, backgroundWorking = false,
+            approvalPending = false, toolRunning = false,
+            copyingAttachments = false))
+    }
 }

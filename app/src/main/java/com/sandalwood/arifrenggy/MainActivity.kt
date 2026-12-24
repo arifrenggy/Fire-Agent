@@ -23,8 +23,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -620,6 +628,8 @@ object ChatRunState {
     var sessionId by mutableStateOf<String?>(null)
     var backgroundWorking by mutableStateOf(false)
     var backgroundSessionId by mutableStateOf<String?>(null)
+    // Selesai/gagal sesaat sesudah run berakhir, lalu hilang.
+    var lastStatus by mutableStateOf(AgentStatus.IDLE)
 }
 
 /** One chronological segment of a run: agent text or a tool call. */
@@ -869,6 +879,32 @@ fun copyAttachmentsToUbuntu(ctx: Context, sessionId: String,
     }
 }
 
+/** Indikator status agent: logo api berputar saat bekerja dan
+ *  teks status jujur; hilang saat selesai (selesai/gagal tampil
+ *  sesaat lalu bersih). */
+@Composable
+fun AgentStatusRow(status: AgentStatus) {
+    if (status == AgentStatus.IDLE) return
+    val rotation = if (status.active) {
+        val transition = rememberInfiniteTransition(label = "agent-status")
+        transition.animateFloat(
+            initialValue = 0f, targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                tween(1400, easing = LinearEasing), RepeatMode.Restart),
+            label = "agent-logo").value
+    } else 0f
+    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp)
+        .semantics { contentDescription = "Status agent: ${status.label}" },
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.rotate(rotation)) { FireLogo(22.dp) }
+        Spacer(Modifier.width(8.dp))
+        Text(status.label, fontSize = 13.sp,
+            color = if (status == AgentStatus.FAILED)
+                Color(0xFFB3261E) else Dim,
+            fontFamily = FontFamily.Monospace)
+    }
+}
+
 @Composable
 fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId: String?,
                engineReady: Boolean, onMenu: () -> Unit, onNewChat: () -> Unit,
@@ -1063,6 +1099,8 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                             ?.let { persistSegment(it) }
                     })
                 val failed = result.isFailure
+                ChatRunState.lastStatus =
+                    if (failed) AgentStatus.FAILED else AgentStatus.DONE
                 val finalText = when {
                     failed -> RunOutcome.failureMessage(
                         result.exceptionOrNull()?.message)
@@ -1085,6 +1123,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                         answer.toString() + "\n" + finalText
                     else finalText)
             } catch (e: Exception) {
+                ChatRunState.lastStatus = AgentStatus.FAILED
                 runCatching {
                     persistSegments()
                     store.appendMessage(session.id, ChatMessage("agent",
@@ -1156,6 +1195,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         Spacer(Modifier.weight(1f))
         var menuOpen by remember { mutableStateOf(false) }
         var sessionSettingsOpen by remember { mutableStateOf(false) }
+        var confirmDeleteOpen by remember { mutableStateOf(false) }
         Box {
             CircleButton("⋯", "Menu obrolan") { menuOpen = true }
             DropdownMenu(expanded = menuOpen,
@@ -1187,10 +1227,30 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     text = { Text("Hapus obrolan", color = Color(0xFFB3261E)) },
                     enabled = current != null && !working,
                     onClick = {
+                        // Hapus obrolan wajib konfirmasi persetujuan
+                        // dulu, tidak langsung terhapus (Arif).
                         menuOpen = false
-                        current?.let { onDeleteSession(it.id) }
+                        confirmDeleteOpen = true
                     })
             }
+        }
+        if (confirmDeleteOpen && current != null) {
+            AlertDialog(
+                onDismissRequest = { confirmDeleteOpen = false },
+                title = { Text("Hapus obrolan ini?") },
+                text = { Text("\"${current.title}\" dan semua " +
+                    "pesannya akan dihapus permanen. Tindakan ini " +
+                    "tidak bisa dibatalkan.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmDeleteOpen = false
+                        onDeleteSession(current.id)
+                    }) { Text("Hapus", color = Color(0xFFB3261E)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDeleteOpen = false }) {
+                        Text("Batal") }
+                })
         }
         if (sessionSettingsOpen && current != null) {
             SessionSettingsSheet(store, current,
@@ -1315,15 +1375,25 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                     "Pengaturan Provider", color = Accent)
             }
         } else {
+            // Engine mengumumkan model aktif lewat catatan
+            // "Model aktif: <id>" saat Mode Otomatis berganti.
+            val activeModel = notes.lastOrNull {
+                it.startsWith("Model aktif:") }
+                ?.removePrefix("Model aktif:")?.trim().orEmpty()
             val label = Provider.entries
                 .firstOrNull { it.id == chatProvider }?.label ?: chatProvider
             val visionMarker = VisionModels.marker(chatProvider, chatModel)
             OutlinedButton(onClick = { pickerOpen = true },
                 shape = RoundedCornerShape(20.dp)) {
-                Text("▦ " + (if (chatModel.isBlank())
-                        "Pilih model" else "$chatModel · $label" +
+                Text("▦ " + (when {
+                        store.autoModel && activeModel.isNotBlank() ->
+                            "Otomatis · $activeModel"
+                        store.autoModel -> "Otomatis"
+                        chatModel.isBlank() -> "Pilih model"
+                        else -> "$chatModel · $label" +
                             if (visionMarker.isBlank()) ""
-                            else " · $visionMarker") + "  ▾",
+                            else " · $visionMarker"
+                    }) + "  ▾",
                     fontSize = 13.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis)
             }
@@ -1410,14 +1480,21 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     if (attachmentError.isNotBlank())
         Text(attachmentError, color = Color(0xFFB3261E), fontSize = 13.sp,
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp))
-    if (copyingAttachments)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            CircularProgressIndicator(Modifier.size(14.dp), color = Dim,
-                strokeWidth = 2.dp)
-            Spacer(Modifier.width(8.dp))
-            Text("Menyalin lampiran ke Ubuntu…", color = Dim, fontSize = 12.sp)
+    AgentStatusRow(
+        status = AgentStatusLogic.derive(
+            working = working,
+            backgroundWorking = ChatRunState.backgroundWorking,
+            approvalPending = approval != null,
+            toolRunning = toolCalls.any { it.running },
+            copyingAttachments = copyingAttachments)
+            .takeIf { it != AgentStatus.IDLE }
+            ?: ChatRunState.lastStatus)
+    LaunchedEffect(ChatRunState.lastStatus, working) {
+        if (!working && ChatRunState.lastStatus != AgentStatus.IDLE) {
+            kotlinx.coroutines.delay(3000)
+            if (!working) ChatRunState.lastStatus = AgentStatus.IDLE
         }
+    }
     if (ChatRunState.backgroundWorking) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -1504,14 +1581,57 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
 /** Model picker above the chat composer. Only connected providers are
  *  listed, then their models; the saved choice is used by the next
  *  message. Fallback is a separate section in the same picker. */
-private fun modelLabel(option: ModelOption): String =
-    if (option.free) "${option.id} · free"
-    else "${option.id} · bisa berbayar, tidak terverifikasi"
+/** Label dukungan model: Tool, Vision, atau Chat saja. Data
+ *  kemampuan engine dipakai bila ada; vision jatuh ke tebakan nama
+ *  VisionModels. Tidak ada tulisan harga di picker. */
+private fun modelCapabilityLabel(providerId: String,
+                                 option: ModelOption): String {
+    val vision = option.vision ?: when (
+        VisionModels.support(providerId, option.id)) {
+        VisionSupport.VISION -> true
+        VisionSupport.TEXT_ONLY -> false
+        VisionSupport.UNKNOWN -> false
+    }
+    val tools = option.tools ?: true
+    return when {
+        tools && vision -> "Tool · Vision"
+        tools -> "Tool"
+        vision -> "Vision"
+        else -> "Chat saja"
+    }
+}
+
+/** Picker hanya model chat/vision/tool (keputusan Arif): model
+ *  audio, embedding, dan non-chat lain disembunyikan penuh. Data
+ *  chat dari engine dipakai bila ada; sisanya pola nama. */
+private fun isChatModel(option: ModelOption): Boolean {
+    option.chat?.let { return it }
+    val name = option.id.lowercase()
+    val nonChat = listOf("embedding", "embed-", "tts", "whisper",
+        "transcribe", "speech", "audio", "rerank", "moderation",
+        "image-gen", "dall-e", "stable-diffusion", "sora", "veo",
+        "music", "voice-clone")
+    return nonChat.none { it in name }
+}
+
+/** Info limit dari engine anggota 1; tanpa data ditampilkan
+ *  jujur, tidak mengarang angka. */
+private fun modelLimitLabel(option: ModelOption): String = when {
+    option.limitInfo.isNotBlank() -> option.limitInfo
+    option.limited == true -> "sedang limit"
+    option.limited == false -> "belum limit"
+    else -> "limit belum ada data"
+}
+
+private fun modelLabel(providerId: String, option: ModelOption): String =
+    "${option.id} · ${modelCapabilityLabel(providerId, option)}" +
+        " · ${modelLimitLabel(option)}"
 
 @Composable
-private fun ModelOptionRow(option: ModelOption, selected: Boolean,
-                          onClick: () -> Unit) {
-    SettingsRow(if (selected) "●" else "○", modelLabel(option)) { onClick() }
+private fun ModelOptionRow(providerId: String, option: ModelOption,
+                          selected: Boolean, onClick: () -> Unit) {
+    SettingsRow(if (selected) "●" else "○",
+        modelLabel(providerId, option)) { onClick() }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1553,6 +1673,7 @@ fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
         } else {
             store.provider = provider.id
             store.model = chosen
+            store.autoModel = false
         }
         onChanged(); onDismiss()
     }
@@ -1578,6 +1699,19 @@ fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
                  else "Hanya provider terhubung yang tampil. Pilihan " +
                         "tersimpan dan dipakai pesan berikutnya.",
                 color = Dim, fontSize = 13.sp)
+            if (!fallbackMode) {
+                SettingsCard {
+                    SettingsRow(
+                        if (store.autoModel) "●" else "○",
+                        "Mode Otomatis",
+                        "Model diatur otomatis di belakang; bila " +
+                            "satu model limit, ganti ke model lain " +
+                            "yang belum limit dan pekerjaan berlanjut.") {
+                        store.autoModel = true
+                        onChanged(); onDismiss()
+                    }
+                }
+            }
             if (connected.isEmpty()) {
                 Text("Belum ada provider terhubung.",
                     fontWeight = FontWeight.SemiBold)
@@ -1631,10 +1765,11 @@ fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
                             }
                             val models = (modelsByProvider[provider.id]
                                 .orEmpty())
+                                .filter { isChatModel(it) }
                                 .filter { model ->
                                     query.isBlank() ||
                                         model.id.contains(query, true) ||
-                                        modelLabel(model).contains(query, true)
+                                        modelLabel(provider.id, model).contains(query, true)
                                 }
                                 .sortedWith(compareBy(
                                     { if (it.free) 0 else 1 },
@@ -1646,57 +1781,22 @@ fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
                                     color = Dim,
                                     modifier = Modifier.padding(
                                         horizontal = 20.dp, vertical = 8.dp))
-                            val freeModels = models.filter { it.free }
-                            val paidModels = models.filter { !it.free }
-                            if (freeModels.isNotEmpty()) {
-                                Text("Gratis", fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Dim,
-                                    modifier = Modifier.padding(
-                                        start = 58.dp, top = 6.dp, bottom = 2.dp))
-                                freeModels.forEach { model ->
-                                    HorizontalDivider(color = Line,
-                                        modifier = Modifier.padding(
-                                            start = 58.dp))
-                                    ModelOptionRow(
-                                        option = model,
-                                        selected = isCurrent &&
-                                            model.id == currentModel) {
-                                        choose(provider, model.id)
-                                    }
-                                }
-                            }
-                            if (paidModels.isNotEmpty()) {
+                            models.forEach { model ->
                                 HorizontalDivider(color = Line,
-                                    modifier = Modifier.padding(start = 58.dp))
-                                Text("Bisa berbayar", fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Dim,
                                     modifier = Modifier.padding(
-                                        start = 58.dp, top = 6.dp, bottom = 2.dp))
-                                paidModels.forEach { model ->
-                                    HorizontalDivider(color = Line,
-                                        modifier = Modifier.padding(
-                                            start = 58.dp))
-                                    ModelOptionRow(
-                                        option = model,
-                                        selected = isCurrent &&
-                                            model.id == currentModel) {
-                                        choose(provider, model.id)
-                                    }
+                                        start = 58.dp))
+                                ModelOptionRow(
+                                    providerId = provider.id,
+                                    option = model,
+                                    selected = isCurrent &&
+                                        model.id == currentModel) {
+                                    choose(provider, model.id)
                                 }
                             }
-                            Text("Semua model ditampilkan; gratis di atas, " +
-                                "berbayar di bawah, alfabet dalam tiap " +
-                                "kelompok.", color = Dim, fontSize = 12.sp,
-                                modifier = Modifier.padding(
-                                    start = 20.dp, top = 6.dp,
-                                    bottom = 4.dp))
                             Column(Modifier.padding(horizontal = 16.dp,
                                 vertical = 8.dp)) {
-                                Text("Model manual tetap bisa dipakai; " +
-                                    "labelnya bisa berbayar, tidak " +
-                                    "terverifikasi.", color = Dim,
+                                Text("Model manual tetap bisa dipakai.",
+                                    color = Dim,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(
                                         horizontal = 16.dp, vertical = 4.dp))
@@ -2145,16 +2245,6 @@ fun AgentConfigSettings(store: Store) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Mode latar belakang", fontSize = 16.sp)
-                Text("Tugas jalan di latar belakang; kamu bisa pindah " +
-                    "halaman dan dikabari saat selesai. Mati = mode chat.",
-                    color = Dim, fontSize = 13.sp)
-            }
-            Switch(background, { background = it })
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
                 Text("Cache jawaban model", fontSize = 16.sp)
                 Text("Pertanyaan dan model yang sama dijawab dari cache " +
                     "lokal, hemat data. Jawaban dengan tool tidak di-cache.",
@@ -2338,20 +2428,10 @@ fun AgentConfigSettings(store: Store) {
     }
     SettingsCard {
         Spacer(Modifier.height(10.dp))
-        Text("Mode latar & cache", fontWeight = FontWeight.SemiBold,
+        Text("Cache jawaban", fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp))
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                val next = !background
-                background = next
-                store.backgroundMode = next
-                status = if (next)
-                    "Mode latar belakang nyala untuk tes. Kirim tugas " +
-                        "di Chat, lalu pindah halaman."
-                else "Mode latar belakang mati; kembali ke mode chat."
-                thread { Runtime.reloadConfig(ctx) }
-            }) { Text(if (background) "Matikan mode latar" else "Tes mode latar") }
             OutlinedButton(onClick = {
                 scope.launch {
                     val result = kotlinx.coroutines.withContext(
@@ -2728,7 +2808,10 @@ fun ProviderSettings(store: Store) {
 @Composable
 fun TerminalScreen() {
     val ctx = LocalContext.current
-    Column(Modifier.fillMaxSize().background(Color(0xFF141414))) {
+    // Keyboard terbuka: terminal menyusut mengikuti IME supaya
+    // baris command dan shortcut tidak tertutup keyboard.
+    Column(Modifier.fillMaxSize().background(Color(0xFF141414))
+        .imePadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("●", color = Accent, fontSize = 12.sp)
@@ -2738,6 +2821,64 @@ fun TerminalScreen() {
         }
         AndroidView(factory = { TerminalHost.attach(ctx) },
             modifier = Modifier.weight(1f).fillMaxWidth())
+        TerminalShortcutBar()
+    }
+}
+
+/** Baris shortcut terminal seperti Termux: tombol benar-benar
+ *  mengirim urutan tombol ke sesi PTY. CTRL/ALT lengket untuk
+ *  tombol berikutnya lewat readControlKey/readAltKey host. */
+@Composable
+fun TerminalShortcutBar() {
+    var ctrl by remember { mutableStateOf(false) }
+    var alt by remember { mutableStateOf(false) }
+    fun send(text: String) { TerminalHost.send(text) }
+    @Composable
+    fun Key(label: String, active: Boolean = false,
+            onClick: () -> Unit) {
+        Box(Modifier.padding(horizontal = 2.dp, vertical = 3.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (active) Accent else Color(0xFF2A2A2A))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .semantics { contentDescription = "Tombol terminal $label" }) {
+            Text(label, color = Color(0xFFE8DFD0), fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace)
+        }
+    }
+    Column(Modifier.fillMaxWidth().background(Color(0xFF1C1C1C))) {
+        Row(Modifier.fillMaxWidth()
+            .horizontalScroll(rememberScrollState())) {
+            Key("ESC") { send("\u001B") }
+            Key("TAB") { send("\t") }
+            Key("CTRL", ctrl) {
+                ctrl = !ctrl; TerminalHost.ctrlSticky = ctrl }
+            Key("ALT", alt) {
+                alt = !alt; TerminalHost.altSticky = alt }
+            Key("←") { send("\u001B[D") }
+            Key("↑") { send("\u001B[A") }
+            Key("↓") { send("\u001B[B") }
+            Key("→") { send("\u001B[C") }
+            Key("HOME") { send("\u001B[H") }
+            Key("END") { send("\u001B[F") }
+            Key("PGUP") { send("\u001B[5~") }
+            Key("PGDN") { send("\u001B[6~") }
+        }
+        Row(Modifier.fillMaxWidth()
+            .horizontalScroll(rememberScrollState())) {
+            Key("DEL") { send("\u001B[3~") }
+            Key("^C") { send("\u0003") }
+            Key("^D") { send("\u0004") }
+            Key("^Z") { send("\u001A") }
+            Key("^L") { send("\u000C") }
+            Key("|") { send("|") }
+            Key("~") { send("~") }
+            Key("/") { send("/") }
+            Key("-") { send("-") }
+            Key("_") { send("_") }
+            Key(":") { send(":") }
+            Key(";") { send(";") }
+        }
     }
 }
 /** One shared PTY session for the whole app. Reopening the Terminal page
@@ -2748,6 +2889,9 @@ class TerminalHost private constructor(private val ctx: Context) :
     companion object {
         @Volatile private var instance: TerminalHost? = null
         @Volatile private var sessionDead = false
+        @Volatile var ctrlSticky = false
+        @Volatile var altSticky = false
+        fun send(text: String) { instance?.session?.write(text) }
         fun attach(context: Context): TerminalView {
             val app = context.applicationContext
             var host = instance
@@ -2820,11 +2964,15 @@ class TerminalHost private constructor(private val ctx: Context) :
     override fun onKeyDown(keyCode: Int, e: KeyEvent?, session: TerminalSession?) = false
     override fun onKeyUp(keyCode: Int, e: KeyEvent?) = false
     override fun onLongPress(event: MotionEvent?) = false
-    override fun readControlKey() = false
-    override fun readAltKey() = false
+    override fun readControlKey() = ctrlSticky
+    override fun readAltKey() = altSticky
     override fun readShiftKey() = false
     override fun readFnKey() = false
-    override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession?) = false
+    override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession?): Boolean {
+        // CTRL/ALT lengket hanya untuk satu tombol berikutnya.
+        ctrlSticky = false; altSticky = false
+        return false
+    }
     override fun onEmulatorSet() {}
     override fun onTextChanged(changedSession: TerminalSession?) { view?.onScreenUpdated() }
     override fun onTitleChanged(changedSession: TerminalSession?) {}

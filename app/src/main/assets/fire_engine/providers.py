@@ -72,6 +72,50 @@ PROVIDERS = {
     "antigravity": {"label": "Antigravity", "base": None},
 }
 
+# Per-model usage/limit info for the picker UI. Filled only from
+# real provider rate-limit headers and limit errors; never invented.
+# Contract: option["usage"] = {state: "unknown"|"ok"|"limited",
+# remainingRequests, limitRequests, remainingTokens, limitTokens,
+# resetAt, updatedAt} with nulls where the provider gave no data.
+MODEL_USAGE = {}
+
+
+def record_model_usage(provider, model, headers=None, limited=False):
+    import time as _time
+    h = {str(k).lower(): v for k, v in (headers or {}).items()}
+    def num(*names):
+        for name in names:
+            if h.get(name) is not None:
+                try:
+                    return int(float(str(h[name]).replace(",", "")))
+                except ValueError:
+                    return None
+        return None
+    entry = {
+        "state": "limited" if limited else "ok",
+        "remainingRequests": num("x-ratelimit-remaining-requests",
+                                 "x-ratelimit-remaining"),
+        "limitRequests": num("x-ratelimit-limit-requests",
+                             "x-ratelimit-limit"),
+        "remainingTokens": num("x-ratelimit-remaining-tokens"),
+        "limitTokens": num("x-ratelimit-limit-tokens"),
+        "resetAt": h.get("x-ratelimit-reset-requests")
+                   or h.get("x-ratelimit-reset") or h.get("retry-after"),
+        "updatedAt": int(_time.time()),
+    }
+    if limited:
+        entry["remainingRequests"] = 0
+    MODEL_USAGE[(provider, model)] = entry
+    return entry
+
+
+def model_usage(provider, model):
+    return MODEL_USAGE.get((provider, model)) or {
+        "state": "unknown", "remainingRequests": None,
+        "limitRequests": None, "remainingTokens": None,
+        "limitTokens": None, "resetAt": None, "updatedAt": None}
+
+
 class GatewayError(Exception):
     def __init__(self, message, status=0):
         super().__init__(message)
@@ -139,9 +183,57 @@ def _fetch_models(info, key):
     return [m for m in data.get("data", []) if m.get("id")]
 
 
-def _option(model_id, free, chat=True):
+# Models that must never receive tool definitions. Evidence from the
+# phone: Groq qwen3.8-27b answers HTTP 400 "tool calling not
+# supported". Non-chat families (speech, embedding, guard) likewise.
+_NO_TOOL_MARKERS = ("qwen3.8", "whisper", "tts", "embedding",
+                    "guard", "moderation", "rerank")
+
+
+def model_capabilities(provider, model_id, metadata=None):
+    """Capability contract for the picker UI and the engine.
+
+    {tools: bool, vision: bool, chat: bool, contextTokens: int|None}
+    Provider metadata wins when present (OpenRouter
+    supported_parameters / architecture.input_modalities /
+    context_length); otherwise name-based tables. Unknown chat
+    models default tools=True except known no-tool families.
+    "free" stays an internal sort key only; the UI must not label
+    free/paid, free models simply sort first.
+    """
+    name = (model_id or "").lower()
+    meta = metadata or {}
+    params = meta.get("supported_parameters") or []
+    modalities = ((meta.get("architecture") or {})
+                  .get("input_modalities") or [])
+    tools = not any(m in name for m in _NO_TOOL_MARKERS)
+    if params:
+        tools = "tools" in params or "tool_choice" in params
+    vision = "image" in modalities
+    if not modalities:
+        from fire_engine.vision import is_vision_model
+        vision = is_vision_model(provider, model_id)
+    # Non-chat families never reach the picker: audio/transcription
+    # (whisper-large-v3 answered 400 does not support chat
+    # completions on the phone), embedding, image generation, TTS.
+    chat = not any(m in name for m in
+                   ("whisper", "tts", "embedding", "transcribe",
+                    "speech", "audio", "image", "imagen", "veo",
+                    "moderation", "rerank", "guard"))
+    if modalities and "text" not in modalities:
+        chat = False
+    context = meta.get("context_length") or meta.get("context_window")
+    return {"tools": bool(tools), "vision": bool(vision),
+            "chat": bool(chat),
+            "contextTokens": int(context) if context else None}
+
+
+def _option(model_id, free, chat=True, provider="", metadata=None):
     return {"id": model_id, "name": model_id,
-            "free": bool(free), "chat": bool(chat)}
+            "free": bool(free), "chat": bool(chat),
+            "capabilities": model_capabilities(provider, model_id,
+                                               metadata),
+            "usage": model_usage(provider, model_id)}
 
 
 def _dedupe(options):
@@ -156,6 +248,13 @@ def _dedupe(options):
 
 
 def _sorted_options(options):
+    # Arif's rule: the picker shows chat models with tool support;
+    # vision support is shown per model. Audio/transcription,
+    # embedding, image, and other non-chat models, plus models
+    # without tool support, are hidden entirely, not labelled.
+    options = [o for o in options
+               if o["capabilities"]["chat"]
+               and o["capabilities"]["tools"]]
     # Free group first, then paid/unknown; alphabetical inside each group.
     return sorted(options, key=lambda o: (0 if o["free"] else 1,
                                          o["id"].lower()))
@@ -183,15 +282,19 @@ def list_model_options(provider, key):
             fetched = []
         known = list(static or []) + list(allow or [])
         known_set = set(known)
-        options = [_option(model_id, True) for model_id in known]
-        options += [_option(m["id"], False) for m in fetched
+        options = [_option(model_id, True, provider=provider)
+                   for model_id in known]
+        options += [_option(m["id"], False, provider=provider,
+                            metadata=m) for m in fetched
                     if m["id"] not in known_set]
         return _sorted_options(_dedupe(options))
 
     models = _fetch_models(info, key)
     if provider == "openrouter":
         return _sorted_options(_dedupe([
-            _option(m["id"], _openrouter_free(m)) for m in models
+            _option(m["id"], _openrouter_free(m),
+                    provider=provider, metadata=m)
+            for m in models
         ]))
     if provider == "gemini":
         options = []
@@ -199,7 +302,9 @@ def list_model_options(provider, key):
             model_id = m["id"].removeprefix("models/")
             if not _gemini_chat(model_id):
                 continue
-            options.append(_option(model_id, _gemini_free(model_id)))
+            options.append(_option(model_id,
+                                   _gemini_free(model_id),
+                                   provider=provider, metadata=m))
         return _sorted_options(_dedupe(options))
 
     if provider == "groq":
@@ -211,7 +316,8 @@ def list_model_options(provider, key):
     return _sorted_options(_dedupe([
         _option(m["id"], (m["id"].endswith(":free")
                          or _free_from_pricing(m)
-                         or m["id"] in known))
+                         or m["id"] in known),
+                provider=provider, metadata=m)
         for m in models
     ]))
 

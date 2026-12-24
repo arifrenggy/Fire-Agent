@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.8")
+        self.assertEqual(engine.VERSION, "0.5.9")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -762,3 +762,64 @@ class ProviderUserAgentTest(unittest.TestCase):
         zen = {k.lower(): v for k, v in
                seen["https://opencode.ai/zen/v1/models"].items()}
         self.assertEqual(zen.get("user-agent"), "opencode/1.17.0")
+
+
+class ModelCapabilityTest(unittest.TestCase):
+    def test_capabilities_contract(self):
+        from fire_engine import providers
+        groq = providers.model_capabilities("groq", "qwen3.8-27b")
+        self.assertFalse(groq["tools"])
+        self.assertTrue(groq["chat"])
+        meta = {"supported_parameters": ["tools"],
+                "architecture": {"input_modalities": ["text", "image"]},
+                "context_length": 128000}
+        opt = providers._option("x/vl-model", True,
+                                provider="openrouter", metadata=meta)
+        self.assertTrue(opt["capabilities"]["tools"])
+        self.assertTrue(opt["capabilities"]["vision"])
+        self.assertEqual(opt["capabilities"]["contextTokens"], 128000)
+
+
+class AutoModeTest(unittest.TestCase):
+    def test_auto_expands_free_first(self):
+        import engine as eng
+        from fire_engine import providers
+        original = eng.list_model_options
+        eng.list_model_options = lambda p, k: [
+            providers._option("free-vl", True, provider=p),
+            providers._option("paid-vl", False, provider=p)]
+        try:
+            notes = []
+            routes = eng.expand_auto_routes(
+                [{"provider": "groq", "model": "auto", "key": "k"}],
+                notes.append)
+        finally:
+            eng.list_model_options = original
+        self.assertEqual([r["model"] for r in routes],
+                         ["free-vl", "paid-vl"])
+        self.assertIn("free-vl", notes[0]["text"])
+
+
+class ModelUsageTest(unittest.TestCase):
+    def test_usage_unknown_then_limited(self):
+        from fire_engine import providers
+        self.assertEqual(
+            providers.model_usage("groq", "x")["state"], "unknown")
+        entry = providers.record_model_usage(
+            "groq", "x", {"x-ratelimit-remaining-requests": "12",
+                          "x-ratelimit-limit-requests": "100"})
+        self.assertEqual(entry["remainingRequests"], 12)
+        providers.record_model_usage("groq", "x", limited=True)
+        self.assertEqual(
+            providers.model_usage("groq", "x")["state"], "limited")
+
+
+class GreetingNoToolTest(unittest.TestCase):
+    def test_greeting_needs_no_tools(self):
+        from fire_engine.tool_calls import request_needs_tools
+        self.assertFalse(request_needs_tools(
+            [{"role": "user", "content": "hallo"}]))
+        self.assertFalse(request_needs_tools(
+            [{"role": "user", "content": "lagi ngapain? cerita dong"}]))
+        self.assertTrue(request_needs_tools(
+            [{"role": "user", "content": "baca file README.md"}]))

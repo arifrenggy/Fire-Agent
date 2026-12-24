@@ -49,6 +49,8 @@ from fire_engine.permissions import (  # noqa: E402
     network_domain_allowed, normalize_setting, sanitize_settings)
 from fire_engine.plugin_catalog import (  # noqa: E402
     PLUGIN_CATALOG, _catalog_source, catalog_entry)
+from fire_engine.providers import (model_capabilities,
+                                    record_model_usage)  # noqa: E402
 from fire_engine.providers import (  # noqa: E402
     PROVIDERS, GatewayError, list_model_options, list_models)
 from fire_engine.providers import http_json as _http_json_impl  # noqa: E402
@@ -62,7 +64,7 @@ from fire_engine.tool_calls import (  # noqa: E402
     request_needs_tools)
 from fire_engine.tools_schema import TOOLS  # noqa: E402
 from fire_engine.vision import (  # noqa: E402
-    image_attachment_paths, prepare_messages)
+    image_attachment_paths, is_vision_model, prepare_messages)
 from fire_engine.mcp import mcp_call, mcp_tool_schemas  # noqa: E402
 from fire_engine.web import web_extract, web_search  # noqa: E402
 from fire_engine.ui_validation import (  # noqa: E402
@@ -74,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.8"
+VERSION = "0.5.9"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2183,6 +2185,32 @@ def pending_approvals():
 # Fragment merging: fire_engine.stream_parser.
 
 
+def _compact_tools(tools, messages):
+    """Shrink tool schemas when the request is large.
+
+    Phone evidence: Groq 413, request 11527 tokens over a 7000 TPM
+    limit. Tool descriptions dominate; trimming them to the first
+    sentence keeps names/parameters intact for small-limit models.
+    """
+    import copy as _copy
+    size = len(json.dumps(messages, ensure_ascii=False, default=str))
+    size += len(json.dumps(tools, ensure_ascii=False, default=str))
+    if size <= 24000:
+        return tools
+    compact = _copy.deepcopy(tools)
+    for tool in compact:
+        fn = tool.get("function") or {}
+        desc = fn.get("description") or ""
+        if len(desc) > 120:
+            fn["description"] = desc[:120].rsplit(" ", 1)[0]
+        for prop in ((fn.get("parameters") or {}).get("properties")
+                     or {}).values():
+            if isinstance(prop, dict) and len(
+                    prop.get("description") or "") > 60:
+                prop["description"] = prop["description"][:60]
+    return compact
+
+
 def stream_completion(route, messages, emit, tools=None, tool_choice=None):
     """One provider call, streaming. Returns (text, tool_calls)."""
     provider, model, key = route["provider"], route["model"], route.get("key", "")
@@ -2191,16 +2219,38 @@ def stream_completion(route, messages, emit, tools=None, tool_choice=None):
         raise GatewayError(
             "Antigravity memakai login akun Google lewat Terminal (agy); "
             "gateway belum bisa memakai tokennya. Pilih Groq, OpenRouter, atau OpenCode.")
-    payload = {"model": model,
-               "messages": prepare_messages(messages, provider, model),
-               "tools": tools if tools is not None else TOOLS, "stream": True}
-    if tool_choice:
+    caps = model_capabilities(provider, model)
+    send_tools = tools if tools is not None else TOOLS
+    prepared = prepare_messages(messages, provider, model)
+    if not caps["tools"]:
+        # Chat-only model: never send tool definitions (Groq
+        # qwen3.8-27b answered 400 tool calling not supported).
+        # Chat keeps working and the limit is stated honestly.
+        send_tools = []
+        prepared = prepared + [{"role": "system", "content":
+            "Model ini tidak mendukung tool. Jawab sebagai obrolan "
+            "saja, jujur bahwa kamu tidak bisa menjalankan perintah "
+            "atau mengubah file dengan model ini, dan sarankan model "
+            "berdukungan tool untuk tugas itu."}]
+    payload = {"model": model, "messages": prepared, "stream": True}
+    if send_tools:
+        payload["tools"] = _compact_tools(send_tools, prepared)
+    if tool_choice and send_tools:
         payload["tool_choice"] = tool_choice
     text_parts = []
     tool_calls = {}
     finish_reason = ""
     plain_body = []
-    with http_json(info["base"] + "/chat/completions", key, payload) as r:
+    try:
+        response = http_json(info["base"] + "/chat/completions",
+                             key, payload)
+    except GatewayError as e:
+        if e.status in (413, 429):
+            record_model_usage(provider, model, limited=True)
+        raise
+    with response as r:
+        record_model_usage(provider, model,
+                           getattr(r, "headers", None))
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line:
@@ -2300,7 +2350,26 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
             return transport(route, messages, tracking_emit)
         except GatewayError as e:
             last = e
-            retryable = e.status in (0, 408, 429) or e.status >= 500
+            retryable = e.status in (0, 408, 413, 429) or e.status >= 500
+            if e.status == 413 and not emitted:
+                # Request too large for the model limit: retry once
+                # on the same route with compressed messages and
+                # compact tool schemas; then a clear message.
+                smaller = compress_messages(messages, max_chars=16000)
+                try:
+                    import inspect as _ins
+                    if len(_ins.signature(transport).parameters) >= 5:
+                        return transport(route, smaller, tracking_emit,
+                                         tools, None)
+                    return transport(route, smaller, tracking_emit)
+                except GatewayError as e2:
+                    if e2.status == 413:
+                        raise GatewayError(
+                            "Permintaan masih melebihi batas token "
+                            "model ini sesudah diringkas. Pilih model "
+                            "berbatas lebih besar atau mulai obrolan "
+                            "baru yang lebih pendek.", 413)
+                    raise
             if emitted:
                 raise GatewayError(
                     "Provider gagal di tengah jawaban (%s). Jawaban sebagian "
@@ -3077,6 +3146,92 @@ def schedule_memory_review(routes, messages, final_text, used_tools,
 
 
 
+def auto_vision_context(routes, messages, emit):
+    """Describe uploaded images with a vision model when the main
+    model is text-only. Free-first list order, model announced."""
+    if not routes or is_vision_model(routes[0]["provider"],
+                                     routes[0]["model"]):
+        return ""
+    vision_route = None
+    for route in routes:
+        if is_vision_model(route["provider"], route["model"]):
+            vision_route = route
+            break
+    if vision_route is None:
+        for route in routes:
+            try:
+                options = list_model_options(route["provider"],
+                                             route.get("key", ""))
+            except Exception:
+                continue
+            for option in options:
+                if option["capabilities"]["vision"]:
+                    vision_route = {"provider": route["provider"],
+                                    "model": option["id"],
+                                    "key": route.get("key", "")}
+                    break
+            if vision_route:
+                break
+    if vision_route is None:
+        emit({"type": "note", "text":
+              "Model utama teks saja dan tidak ada model vision "
+              "dari provider terhubung, jadi gambar tidak bisa "
+              "dilihat. Hubungkan provider dengan model vision "
+              "atau pilih model vision."})
+        return ""
+    users = [m for m in messages if m.get("role") == "user"]
+    ask = [{"role": "user", "content":
+            "Deskripsikan gambar terlampir secara rinci dan faktual "
+            "dalam bahasa Indonesia.\n"
+            + str(users[-1].get("content", ""))}] if users else []
+    try:
+        text, _ = stream_completion(vision_route, ask,
+                                    lambda event: None, tools=[])
+    except Exception as e:
+        emit({"type": "note", "text":
+              "Vision otomatis gagal (%s); gambar belum terlihat." % e})
+        return ""
+    emit({"type": "note", "text":
+          "Gambar dideskripsikan otomatis oleh %s · %s untuk model "
+          "utama." % (PROVIDERS[vision_route["provider"]]["label"],
+                      vision_route["model"])})
+    return ("[Deskripsi gambar dari model vision %s]\n%s"
+            % (vision_route["model"], text.strip()))
+
+
+def expand_auto_routes(routes, emit):
+    """Auto mode contract for UI (Anggota 2): picker entry Otomatis
+    sends route {provider: <connected>, model: "auto", key}.
+    Engine expands to capable models free-first; limit/failure
+    falls through to the next, switches announced, work continues
+    in the same step loop without restarting."""
+    expanded = []
+    for route in routes:
+        if route.get("model") != "auto":
+            expanded.append(route)
+            continue
+        try:
+            options = list_model_options(route["provider"],
+                                         route.get("key", ""))
+        except Exception:
+            options = []
+        picked = [o for o in options if o["capabilities"]["chat"]
+                  and o["capabilities"]["tools"]][:6]
+        if not picked:
+            expanded.append(route)
+            continue
+        emit({"type": "note", "text":
+              "Mode Otomatis: mulai dengan %s · %s, ganti otomatis "
+              "bila limit atau gagal." % (
+                  PROVIDERS[route["provider"]]["label"],
+                  picked[0]["id"])})
+        for option in picked:
+            expanded.append({"provider": route["provider"],
+                             "model": option["id"],
+                             "key": route.get("key", "")})
+    return expanded
+
+
 def agent_loop(request, run, emit):
     """One chat/background run. Returns the final answer text."""
     ensure_agent_files()
@@ -3096,7 +3251,7 @@ def agent_loop(request, run, emit):
     # they exist even if the app-side sync failed before this chat.
     sync_config_mirror(run.settings, config)
     write_heartbeat(len(RUNS))
-    routes = request.get("routes") or []
+    routes = expand_auto_routes(request.get("routes") or [], emit)
     if not routes:
         raise GatewayError("Belum ada provider dan model. Atur di Pengaturan dulu.")
     run.routes = routes
@@ -3131,7 +3286,21 @@ def agent_loop(request, run, emit):
         emit({"type": "delta", "text": cached})
         save_session(run, request, "selesai-cache", cached)
         return cached
+    if has_image:
+        vision_context = auto_vision_context(routes, messages, emit)
+        if vision_context:
+            messages.append({"role": "user",
+                             "content": vision_context})
     tools = build_tools(config, run.settings)
+    if not needs_tools and not has_image:
+        # Greetings and ordinary chat with no file/system relation
+        # are answered directly: no terminal, no tool definitions
+        # sent at all, so the model cannot open one out of habit.
+        tools = []
+        messages.append({"role": "system", "content":
+            "Pesan terakhir adalah sapaan atau obrolan biasa tanpa "
+            "hubungan file/sistem. Jawab langsung dan singkat, "
+            "jangan membuka terminal atau memakai tool."})
     tool_names = {t["function"]["name"] for t in tools}
     action_attempts = 0
     tool_choice_next = None

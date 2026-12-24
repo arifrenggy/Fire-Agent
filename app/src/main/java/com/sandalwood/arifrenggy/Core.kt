@@ -107,17 +107,17 @@ object Sessions {
 }
 
 enum class Provider(val id: String, val label: String, val needsKey: Boolean, val hint: String) {
-    OpenRouter("openrouter", "OpenRouter", true, "API key dari openrouter.ai/keys. Semua model ditampilkan; gratis di atas, berbayar di bawah."),
+    OpenRouter("openrouter", "OpenRouter", true, "API key dari openrouter.ai/keys. Semua model ditampilkan."),
     Glm("glm", "GLM (Z AI)", true,
-        "API key dari z.ai. Model Flash gratis di atas; model lain di bawah."),
+        "API key dari z.ai."),
     Gemini("gemini", "Gemini", true,
-        "API key dari Google AI Studio, tanpa billing untuk tingkat gratis. Semua model chat; Flash/Gemma gratis di atas, Pro/bayar di bawah."),
-    Groq("groq", "Groq", true, "API key dari console.groq.com. Semua model ditampilkan; gratis yang diketahui di atas."),
+        "API key dari Google AI Studio. Semua model chat ditampilkan."),
+    Groq("groq", "Groq", true, "API key dari console.groq.com. Semua model ditampilkan."),
     Cohere("cohere", "Cohere", true,
-        "Trial key Cohere: gratis terbatas dan hanya untuk non-komersial, bukan produksi. Model trial gratis di atas; model lain di bawah."),
+        "Trial key Cohere hanya untuk non-komersial, bukan produksi."),
     Nvidia("nvidia", "NVIDIA NIM", true,
-        "API key dari build.nvidia.com, perlu verifikasi nomor HP. Free Endpoint di atas; model lain di bawah."),
-    OpenCode("opencode", "OpenCode", true, "API key OpenCode Zen dari opencode.ai/auth. Semua model ditampilkan; gratis yang diketahui di atas."),
+        "API key dari build.nvidia.com, perlu verifikasi nomor HP."),
+    OpenCode("opencode", "OpenCode", true, "API key OpenCode Zen dari opencode.ai/auth. Semua model ditampilkan."),
     Antigravity("antigravity", "Antigravity", false,
         "Login akun Google lewat Terminal dengan perintah agy. Gateway belum bisa memakai tokennya, jadi model chat memakai provider lain dulu."),
 }
@@ -409,6 +409,31 @@ object MessageQueue {
             queue.filterIndexed { i, _ -> i != index } else queue
     fun <T> next(queue: List<T>): Pair<T, List<T>>? =
         queue.firstOrNull()?.let { it to queue.drop(1) }
+}
+
+/** Status agent jujur dari state yang sudah ada, bukan status
+ *  palsu: persetujuan > tool jalan > menyalin > berpikir. */
+enum class AgentStatus(val label: String) {
+    THINKING("Sedang berpikir…"),
+    TOOL("Menjalankan tool…"),
+    APPROVAL("Menunggu persetujuanmu"),
+    COPYING("Menyalin lampiran ke Ubuntu…"),
+    DONE("Selesai"),
+    FAILED("Gagal"),
+    IDLE("");
+    val active: Boolean get() = this != IDLE && this != DONE && this != FAILED
+}
+
+object AgentStatusLogic {
+    fun derive(working: Boolean, backgroundWorking: Boolean,
+               approvalPending: Boolean, toolRunning: Boolean,
+               copyingAttachments: Boolean): AgentStatus = when {
+        approvalPending -> AgentStatus.APPROVAL
+        toolRunning -> AgentStatus.TOOL
+        copyingAttachments -> AgentStatus.COPYING
+        working || backgroundWorking -> AgentStatus.THINKING
+        else -> AgentStatus.IDLE
+    }
 }
 
 enum class ApiKeyStatus { MISSING, OK, UNREADABLE }
@@ -1094,9 +1119,16 @@ class Store(c: Context) {
     var fallbackModel: String
         get() = prefs.getString("fallbackModel", "") ?: ""
         set(v) = prefs.edit().putString("fallbackModel", v).apply()
+    /** Mode Otomatis: engine memilih dan mengganti model di
+     *  belakang saat satu model limit, pekerjaan berlanjut. */
+    var autoModel: Boolean
+        get() = prefs.getBoolean("autoModel", false)
+        set(v) = prefs.edit().putBoolean("autoModel", v).apply()
+    // Mode latar selalu aktif otomatis (keputusan Arif): tidak ada
+    // toggle di Pengaturan dan tidak bisa dimatikan dari mana pun.
     var backgroundMode: Boolean
-        get() = prefs.getBoolean("backgroundMode", false)
-        set(v) = prefs.edit().putBoolean("backgroundMode", v).apply()
+        get() = true
+        set(v) { prefs.edit().putBoolean("backgroundMode", true).apply() }
     var workingDirectory: String
         get() = prefs.getString("workingDirectory", "/root/workspace")
             ?: "/root/workspace"
@@ -1235,6 +1267,7 @@ class Store(c: Context) {
             .put("provider", provider).put("model", model)
             .put("fallbackProvider", fallbackProvider)
             .put("fallbackModel", fallbackModel)
+            .put("autoModel", autoModel)
             .put("providers", providers)
             .put("backgroundMode", backgroundMode)
             .put("mode", if (backgroundMode) "background" else "chat")
