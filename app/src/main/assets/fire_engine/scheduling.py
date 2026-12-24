@@ -51,7 +51,7 @@ def _cron_fields(expression):
 def _cron_matches(fields, moment):
     if (moment.tm_min not in fields["minute"]
             or moment.tm_hour not in fields["hour"]
-            or (moment.tm_mon + 1) not in fields["month"]):
+            or moment.tm_mon not in fields["month"]):
         return False
     day_ok = (moment.tm_mday in fields["day"])
     # Python strftime weekday: Monday=0..Sunday=6; cron: Sunday=0..Saturday=6

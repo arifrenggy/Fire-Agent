@@ -452,14 +452,18 @@ def plugin_catalog_list():
     for name in sorted(PLUGIN_CATALOG):
         entry = catalog_entry(name)
         current = installed.get(entry["file"])
+        matches = bool(
+            current and current["sha256"] == entry["sha256"])
         out.append({
             "name": name, "file": entry["file"],
             "description": entry["description"],
             "sha256": entry["sha256"],
             "kind": "skill",
-            "installed": True,
-            "installedMatchesCatalog": bool(
-                current and current["sha256"] == entry["sha256"]),
+            "installed": current is not None,
+            "installedMatchesCatalog": matches,
+            "status": ("terpasang" if matches else
+                       "file-berbeda" if current is not None else
+                       "belum-terpasang"),
             "tool": "plugin_" + name,
         })
     return out

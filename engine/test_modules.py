@@ -633,6 +633,20 @@ class SchedulingTest(unittest.TestCase):
             scheduling.schedule_next_run({"intervalMinutes": 1}, after=1000),
             1000 + 5 * 60)
 
+    def test_cron_month_is_calendar_month(self):
+        import time
+        after = int(time.mktime((2026, 11, 30, 12, 0, 0, 0, 0, -1)))
+        nxt = scheduling.cron_next("0 8 1 12 *", after=after)
+        self.assertEqual(
+            time.localtime(nxt)[:5], (2026, 12, 1, 8, 0))
+
+    def test_cron_january_after_december(self):
+        import time
+        after = int(time.mktime((2026, 12, 31, 12, 0, 0, 0, 0, -1)))
+        nxt = scheduling.cron_next("0 8 1 1 *", after=after)
+        self.assertEqual(
+            time.localtime(nxt)[:5], (2027, 1, 1, 8, 0))
+
     def test_daily_next_run_is_future(self):
         import time
         after = int(time.time())
@@ -1029,10 +1043,26 @@ class IdentityLocationTest(unittest.TestCase):
         self.assertIn("/root/.fire-agent/AGENTS.md", text)
 
 
-class PluginRemovedTest(unittest.TestCase):
-    def test_no_plugin_catalog(self):
+class PluginCatalogStatusTest(unittest.TestCase):
+    def test_catalog_kind_is_skill(self):
         import engine as eng
-        self.assertTrue(all(c["kind"] == "skill" for c in eng.plugin_catalog_list()))
+        self.assertTrue(
+            all(c["kind"] == "skill" for c in eng.plugin_catalog_list()))
+
+    def test_catalog_status_when_not_installed(self):
+        import engine as eng, tempfile
+        old_dir = eng.PLUGINS_DIR
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                eng.PLUGINS_DIR = tmp
+                entries = eng.plugin_catalog_list()
+        finally:
+            eng.PLUGINS_DIR = old_dir
+        self.assertTrue(entries)
+        for entry in entries:
+            self.assertFalse(entry["installed"])
+            self.assertFalse(entry["installedMatchesCatalog"])
+            self.assertEqual(entry["status"], "belum-terpasang")
 
 
 class SystemLeakTest(unittest.TestCase):
@@ -1067,3 +1097,11 @@ class McpWebGuardTest(unittest.TestCase):
         finally:
             if saved is not None:
                 os.environ["FIRE_AGENT_ALLOW_PRIVATE_WEB"] = saved
+
+
+class PemUnlinkGuardTest(unittest.TestCase):
+    def test_dangerous(self):
+        from fire_engine.permissions import is_dangerous
+        self.assertTrue(is_dangerous("python3 -c open('/tmp/a.pem')"))
+        self.assertTrue(is_dangerous("unlink /tmp/x"))
+        self.assertTrue(is_dangerous("rmdir /tmp/x"))

@@ -22,6 +22,8 @@ DANGEROUS = [
     # Scripted deletion / process control that skips the rm spelling.
     r"\b(python3?|node|perl|ruby)\b.*\b(rmtree|os\.remove|os\.unlink|fs\.rm|unlinkSync|killpg|os\.kill)\b",
     r"/proc/\d+/(environ|mem|fd)\b",
+    r"\b(python3?|node|perl|ruby)\b.*\.(pem|key)\b",
+    r"\b(unlink|rmdir)\b",
     r"\b(base64|xxd)\b[^|;&]*\|\s*(ba)?sh\b",
 ]
 DANGEROUS_RE = [re.compile(p) for p in DANGEROUS]

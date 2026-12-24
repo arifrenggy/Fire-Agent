@@ -911,7 +911,9 @@ class EngineTest(unittest.TestCase):
             [c["name"] for c in catalog],
             ["file_ringkas", "halo", "hitung", "json_rapi", "teks",
              "waktu"])
-        self.assertTrue(all(c["installed"] and c["kind"] == "skill" for c in catalog))
+        self.assertTrue(all(
+            not c["installed"] and c["kind"] == "skill"
+            and c["status"] == "belum-terpasang" for c in catalog))
         # Agent install needs the approval card; rejection writes nothing.
         run = engine.Run()
         events = []
