@@ -1027,3 +1027,9 @@ class IdentityLocationTest(unittest.TestCase):
             "app/src/main/java/com/sandalwood/arifrenggy/"
             "SystemPrompt.kt").read_text()
         self.assertIn("/root/.fire-agent/AGENTS.md", text)
+
+
+class PluginRemovedTest(unittest.TestCase):
+    def test_no_plugin_catalog(self):
+        import engine as eng
+        self.assertTrue(all(c["kind"] == "skill" for c in eng.plugin_catalog_list()))
