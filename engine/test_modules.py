@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.5")
+        self.assertEqual(engine.VERSION, "0.5.8")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -728,3 +728,37 @@ class Stage2ToolCallTest(unittest.TestCase):
             "edit_file", {"path": "a", "old_text": "x",
                           "new_text": "y", "replace_all": "false"})
         self.assertFalse(args["replace_all"])
+
+
+class ProviderUserAgentTest(unittest.TestCase):
+    def test_app_user_agent_all_providers(self):
+        import urllib.request
+        from fire_engine import providers
+        seen = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b"{}"
+
+        original = urllib.request.urlopen
+        urllib.request.urlopen = lambda req, timeout=0: (
+            seen.setdefault(req.full_url, dict(req.header_items())),
+            FakeResp())[1]
+        try:
+            providers.http_json(
+                "https://api.groq.com/openai/v1/models", "k")
+            providers.http_json(
+                "https://opencode.ai/zen/v1/models", "k")
+        finally:
+            urllib.request.urlopen = original
+        groq = {k.lower(): v for k, v in
+                seen["https://api.groq.com/openai/v1/models"].items()}
+        self.assertEqual(groq.get("user-agent"),
+                         "Fire-Agent/0.5 (Android)")
+        zen = {k.lower(): v for k, v in
+               seen["https://opencode.ai/zen/v1/models"].items()}
+        self.assertEqual(zen.get("user-agent"), "opencode/1.17.0")

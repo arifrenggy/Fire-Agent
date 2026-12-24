@@ -82,11 +82,18 @@ def http_json(url, key, payload=None, timeout=120):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
     req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
     if key:
         req.add_header("Authorization", "Bearer " + key)
     if "opencode.ai" in url:
         # OpenCode Zen free models are gated on the client user agent.
         req.add_header("User-Agent", "opencode/1.17.0")
+    else:
+        # Every provider gets an app User-Agent. The urllib default
+        # (Python-urllib/x.y) is rejected by Cloudflare in front of
+        # Groq with HTTP 403 error 1010, which broke the model
+        # picker list on the phone while the key itself was fine.
+        req.add_header("User-Agent", "Fire-Agent/0.5 (Android)")
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
