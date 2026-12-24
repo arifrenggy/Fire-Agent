@@ -361,37 +361,6 @@ object Runtime {
         }
     }
 
-    /** Deterministic approval-dialog proof without the model: asks
-     *  the engine to create a real pending approval; the heartbeat
-     *  poll then shows the global dialog within about 2 seconds. */
-    fun testApproval(c: Context): Result<String> = runCatching {
-        if (!startEngine(c) {}) error("Mesin belum jalan")
-        val r = post(c, "/approval-test", JSONObject())
-        if (!r.optBoolean("ok")) error("Mesin menolak uji persetujuan")
-        r.optString("requestId")
-    }
-
-    /** Deterministic file/terminal proof without the model: the
-     *  engine writes, reads, edits, lists, searches, runs a terminal
-     *  echo, and deletes a scratch file in the workspace. Separates
-     *  "engine tools broken" from "model never called a tool". */
-    fun testTools(c: Context): Result<String> = runCatching {
-        if (!startEngine(c) {}) error("Mesin belum jalan")
-        val r = post(c, "/tool-test", JSONObject()
-            .put("workingDirectory", Store(c).workingDirectory))
-        val steps = r.optJSONArray("steps") ?: JSONArray()
-        val lines = List(steps.length()) { i ->
-            val step = steps.getJSONObject(i)
-            (if (step.optBoolean("ok")) "✓ " else "✗ ") +
-                step.optString("name") + ": " + step.optString("detail")
-        }
-        (if (r.optBoolean("ok"))
-            "Uji tool file & terminal LULUS di mesin " +
-                r.optString("version") + ":\n"
-         else "Uji tool file & terminal GAGAL:\n") +
-            lines.joinToString("\n")
-    }
-
     data class CatalogPlugin(
         val name: String, val file: String, val description: String,
         val installed: Boolean, val matchesCatalog: Boolean)

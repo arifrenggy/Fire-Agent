@@ -1,7 +1,7 @@
 """End-to-end tests: real HTTP server + real tools, fake provider.
 
 These cover the journeys the phone actually makes (health, chat SSE
-with tool calls, signed approval, plugin catalog, tool test,
+with tool calls, signed approval, plugin catalog,
 background mode) instead of only unit-testing the pieces. The model
 is replaced by a scripted gateway; everything else -- Handler,
 agent_loop, run_tool, path policy, verification ledger, session
@@ -188,16 +188,29 @@ class E2ETest(unittest.TestCase):
         self.assertIn("nyata", deltas)
         self.assertTrue(pathlib.Path(target).exists())
 
-    def test_approval_test_signed_decision_round_trip(self):
+
+    def start_approval(self, request_id):
+        """Pending approval harness without a test endpoint."""
+        run = engine.Run(request_id=request_id)
+        engine.RUNS[request_id] = run
+        self.addCleanup(engine.RUNS.pop, request_id, None)
+        def work():
+            try:
+                engine.ask_approval(
+                    run, lambda e: None, "Uji kartu persetujuan")
+            finally:
+                engine.RUNS.pop(request_id, None)
+        threading.Thread(target=work, daemon=True).start()
+        return request_id
+
+    def test_signed_approval_decision_round_trip(self):
         private_scalar = 0x1234567890ABCDEF1234567890ABCDEF12345678
         public = engine._ec_mul(private_scalar, engine._G)
         original_pubkey = engine.APPROVAL_PUBKEY
         engine.APPROVAL_PUBKEY = b64url(
             public[0].to_bytes(32, "big") + public[1].to_bytes(32, "big"))
         self.addCleanup(setattr, engine, "APPROVAL_PUBKEY", original_pubkey)
-        status, started = self.post_json("/approval-test", {})
-        self.assertEqual(status, 200)
-        request_id = started["requestId"]
+        request_id = self.start_approval("e2e-approval")
         pending = []
         for _ in range(50):
             _, body = self.post_json("/approvals", {})
@@ -238,9 +251,7 @@ class E2ETest(unittest.TestCase):
         engine.APPROVAL_PUBKEY = b64url(
             public[0].to_bytes(32, "big") + public[1].to_bytes(32, "big"))
         self.addCleanup(setattr, engine, "APPROVAL_PUBKEY", original_pubkey)
-        status, started = self.post_json("/approval-test", {})
-        self.assertEqual(status, 200)
-        request_id = started["requestId"]
+        request_id = self.start_approval("e2e-approval-tell")
         pending = []
         for _ in range(50):
             _, body = self.post_json("/approvals", {})
@@ -281,7 +292,7 @@ class E2ETest(unittest.TestCase):
         self.assertEqual(run._last_approval_reason,
                          "jangan hapus file itu")
 
-    def test_plugin_catalog_and_tool_test_endpoints(self):
+    def test_plugin_catalog_endpoint(self):
         status, body = self.post_json(
             "/plugin-catalog", {"action": "list"})
         self.assertEqual(status, 200)
@@ -297,11 +308,6 @@ class E2ETest(unittest.TestCase):
             "/plugin-catalog", {"action": "remove", "name": "hitung"})
         self.assertTrue(body["ok"])
         self.assertFalse(installed.exists())
-        status, body = self.post_json("/tool-test", {
-            "workingDirectory": self.folder + "/workspace"})
-        self.assertEqual(status, 200)
-        self.assertTrue(body["ok"], body)
-        self.assertEqual(body["version"], engine.VERSION)
 
     def test_background_run_completes_and_reports(self):
         self.script_gateway([("Tugas latar selesai.", [])])

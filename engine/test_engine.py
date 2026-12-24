@@ -746,7 +746,7 @@ class EngineTest(unittest.TestCase):
 
 
 
-    def test_approval_test_endpoint_waits_for_signed_decision(self):
+    def test_pending_approval_waits_for_decision(self):
         # Deterministic approval proof without the model: the app's
         # "Uji kartu persetujuan" button must create a pending
         # approval the poll can see, and deciding it must clear it.
@@ -765,12 +765,19 @@ class EngineTest(unittest.TestCase):
                 payload = json.loads(response.read())
                 conn.close()
                 return response.status, payload
-            status, _ = post("/approval-test", token="salah")
+            status, _ = post("/approvals", token="salah")
             self.assertEqual(status, 401)
-            status, body = post("/approval-test")
-            self.assertEqual(status, 200)
-            self.assertTrue(body["ok"])
-            request_id = body["requestId"]
+            request_id = "uji-approval-langsung"
+            run = engine.Run(request_id=request_id)
+            engine.RUNS[request_id] = run
+            def work():
+                try:
+                    engine.ask_approval(
+                        run, lambda e: None,
+                        "Uji kartu persetujuan: langsung")
+                finally:
+                    engine.RUNS.pop(request_id, None)
+            threading.Thread(target=work, daemon=True).start()
             pending = []
             for _ in range(50):
                 pending = [x for x in engine.pending_approvals()
@@ -780,7 +787,6 @@ class EngineTest(unittest.TestCase):
                 threading.Event().wait(0.1)
             self.assertEqual(len(pending), 1)
             self.assertIn("Uji kartu persetujuan", pending[0]["command"])
-            run = engine.RUNS[request_id]
             self.assertTrue(run.decide(pending[0]["id"], True))
             for _ in range(50):
                 if request_id not in engine.RUNS:
@@ -1441,17 +1447,33 @@ class EngineTest(unittest.TestCase):
                 "belum memanggil tool" in str(m.get("content"))
                 for m in seen[1][0]))
 
-    def test_tool_test_endpoint_cycle(self):
+    def test_tool_cycle_write_read_edit_delete(self):
         with tempfile.TemporaryDirectory() as folder:
             self._temp_engine_paths(folder)
-            result = engine.run_tool_test(folder + "/workspace")
-            self.assertTrue(result["ok"], result)
-            names = [s["name"] for s in result["steps"]]
-            for name in ("write_file", "read_file", "edit_file",
-                         "list_files", "search_files", "terminal",
-                         "delete_file"):
-                self.assertIn(name, names)
-            self.assertTrue(all(s["ok"] for s in result["steps"]))
+            workspace = folder + "/workspace"
+            run = engine.Run(request_id="uji-tool")
+            run.workspace = workspace
+            def emit(event):
+                if event.get("type") == "approval":
+                    run.decide(event["id"], True)
+            target = workspace + "/.fire-agent-tool-test.txt"
+            self.assertIn("Tertulis", str(engine.run_tool(
+                "write_file", {"path": target,
+                               "content": "marker\nbaris uji\n"},
+                run, emit)))
+            self.assertIn("marker", str(engine.run_tool(
+                "read_file", {"path": target}, run, emit)))
+            self.assertIn("Teredit", str(engine.run_tool(
+                "edit_file", {"path": target, "old_text": "baris uji",
+                              "new_text": "baris teredit"}, run, emit)))
+            self.assertIn(".fire-agent-tool-test.txt", str(engine.run_tool(
+                "list_files", {"path": workspace}, run, emit)))
+            self.assertIn("marker", str(engine.run_tool(
+                "terminal", {"command": "echo marker"}, run, emit)))
+            self.assertIn("Terhapus", str(engine.run_tool(
+                "delete_file", {"path": target}, run, emit)))
+            self.assertFalse(os.path.exists(target))
+
 
 
     def test_automatic_memory_review_hermes_style(self):
@@ -1892,6 +1914,17 @@ class McpToolsTest(unittest.TestCase):
         self.assertTrue(any(e.get("type") == "tool_call"
                             and e.get("name") == "mcp__test__echo"
                             for e in events))
+
+    def test_broken_server_skipped_healthy_still_works(self):
+        settings = {"mcpServers": json.dumps([
+            {"name": "rusak", "command": "/tidak/ada/mcp-rusak",
+             "timeout": 5},
+            {"name": "test", "command": sys.executable,
+             "args": [os.path.join(self.tmp.name, "mcp_server.py")],
+             "timeout": 10}])}
+        names = [t["function"]["name"]
+                 for t in engine.mcp_tool_schemas(settings)]
+        self.assertIn("mcp__test__echo", names)
 
     def test_bad_spec_yields_no_tools(self):
         self.assertEqual(engine.mcp_tool_schemas({"mcpServers": "[1,2]"}), [])

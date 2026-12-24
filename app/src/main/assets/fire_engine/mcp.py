@@ -14,6 +14,7 @@ no resource/prompt exposure, and no tool execution beyond tools/call.
 import json
 import queue
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -217,8 +218,11 @@ def _managers(settings):
                 try:
                     managers[spec["name"]] = MCPServer(spec)
                 except Exception as exc:
-                    raise MCPError("tidak bisa membuka server %s: %s"
-                                   % (spec["name"], exc))
+                    # Satu server rusak tidak mematikan server
+                    # sehat lain; catat nama+penyebabnya, lalu lewati.
+                    print("MCP server %s dilewati: %s"
+                          % (spec["name"], exc), file=sys.stderr)
+                    continue
             _MANAGERS[key] = managers
         return managers
 
@@ -233,7 +237,9 @@ def mcp_tool_schemas(settings):
     for server_name, server in managers.items():
         try:
             tools = server.initialize()
-        except Exception:
+        except Exception as exc:
+            print("MCP server %s gagal initialize: %s"
+                  % (server_name, exc), file=sys.stderr)
             continue
         for tool in tools:
             name = str(tool.get("name") or "")

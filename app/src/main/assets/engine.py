@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.22"
+VERSION = "0.5.23"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -3730,54 +3730,6 @@ def run_delegate(args, run, emit):
     return "Subagent selesai dalam %d langkah.\n\n%s" % (steps, final_text)
 
 
-def run_tool_test(workspace=None):
-    """Deterministic file/terminal proof without the model, for the
-    Settings test button: write, read, edit, list, search, terminal,
-    delete on a scratch file in the workspace. This separates
-    "engine tools broken" from "model never called a tool", which
-    chat claims alone cannot distinguish. Delete approval is decided
-    here because the user pressing the test button is the consent;
-    the scratch file is ours and a checkpoint snapshot is kept."""
-    workspace = workspace or WORKSPACE
-    os.makedirs(workspace, exist_ok=True)
-    run = Run(request_id="uji-tool")
-    run.workspace = workspace
-    target = os.path.join(workspace, ".fire-agent-tool-test.txt")
-    marker = "uji-tool-" + uuid.uuid4().hex[:8]
-    steps = []
-
-    def emit(event):
-        if event.get("type") == "approval":
-            run.decide(event["id"], True)
-
-    def step(name, args, expect):
-        result = str(run_tool(name, args, run, emit))
-        ok = expect in result
-        steps.append({"name": name, "ok": ok,
-                      "detail": redact_log(result)[:300]})
-        return result
-
-    step("write_file", {"path": target,
-                        "content": marker + "\nbaris uji\n"}, "Tertulis")
-    step("read_file", {"path": target}, marker)
-    step("edit_file", {"path": target, "old_text": "baris uji",
-                       "new_text": "baris teredit"}, "Teredit")
-    step("list_files", {"path": workspace}, ".fire-agent-tool-test.txt")
-    step("search_files", {"query": marker, "path": workspace},
-         ".fire-agent-tool-test.txt")
-    step("terminal", {"command": "echo " + marker}, marker)
-    step("delete_file", {"path": target}, "Terhapus")
-    if os.path.exists(target):
-        steps.append({"name": "delete_check", "ok": False,
-                      "detail": "file uji masih ada sesudah delete"})
-    log_event("uji-tool", " ".join(
-        "%s=%s" % (s["name"], "ok" if s["ok"] else "GAGAL")
-        for s in steps))
-    return {"ok": all(s["ok"] for s in steps), "steps": steps,
-            "workspace": workspace, "version": VERSION}
-
-
-
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3918,38 +3870,6 @@ class Handler(BaseHTTPRequestHandler):
             ok = complete_android_ui(request.get("id", ""),
                                      request.get("result", ""))
             self.send_json({"ok": ok})
-            return
-        if self.path == "/tool-test":
-            self.send_json(run_tool_test(
-                _valid_workdir(request.get("workingDirectory")
-                               or CONFIG["working_directory"])))
-            return
-        if self.path == "/approval-test":
-            # Deterministic approval proof without the model: the
-            # app's test button creates a real pending approval, the
-            # poll shows the global dialog, and only the signed
-            # /approve decision clears it. This separates "dialog
-            # broken" from "model never called the tool", which the
-            # app_settings test alone could not distinguish.
-            request_id = "uji-" + uuid.uuid4().hex
-            run = Run(request_id=request_id)
-            RUNS[request_id] = run
-
-            def work():
-                try:
-                    refusal = ask_approval(
-                        run, lambda e: None,
-                        "Uji kartu persetujuan: tidak ada yang dijalankan, "
-                        "ini hanya membuktikan dialog persetujuan muncul "
-                        "dan keputusanmu sampai ke mesin.")
-                    log_event("persetujuan", "uji kartu selesai: %s"
-                              % ("ditolak/waktu habis" if refusal
-                                 else "disetujui pengguna"))
-                finally:
-                    RUNS.pop(request_id, None)
-
-            threading.Thread(target=work, daemon=True).start()
-            self.send_json({"ok": True, "requestId": request_id})
             return
         if self.path == "/stop":
             run = RUNS.get(request.get("requestId", ""))
