@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.5.16"
+    const val ENGINE_VERSION = "0.5.17"
     @Volatile var installCancelled = false
 
     /** fire_engine package modules installed next to engine.py (0.4.3

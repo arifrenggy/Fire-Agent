@@ -2762,59 +2762,63 @@ fun TerminalScreen() {
     }
 }
 
-/** Baris shortcut terminal seperti Termux: tombol benar-benar
- *  mengirim urutan tombol ke sesi PTY. CTRL/ALT lengket untuk
- *  tombol berikutnya lewat readControlKey/readAltKey host. */
+/** Shortcut terminal dua baris seperti Termux (screenshot Arif):
+ *  atas ESC, menu, TAB, HOME, panah atas, END, PGUP; bawah
+ *  keyboard, CTRL, ALT, panah kiri, bawah, kanan, PGDN. Menu
+ *  membuka baris ekstra ^C/^D/^Z/^L/simbol. CTRL/ALT lengket
+ *  satu tombol. Zoom cubit mengubah ukuran teks terminal. */
 @Composable
 fun TerminalShortcutBar() {
+    val ctx = LocalContext.current
     var ctrl by remember { mutableStateOf(false) }
     var alt by remember { mutableStateOf(false) }
+    var extra by remember { mutableStateOf(false) }
     fun send(text: String) { TerminalHost.send(text) }
     @Composable
-    fun Key(label: String, active: Boolean = false,
-            onClick: () -> Unit) {
-        Box(Modifier.padding(horizontal = 2.dp, vertical = 3.dp)
+    fun RowScope.Key(label: String, active: Boolean = false,
+                     onClick: () -> Unit) {
+        Box(Modifier.weight(1f).padding(horizontal = 2.dp, vertical = 3.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(if (active) Accent else Color(0xFF2A2A2A))
             .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 7.dp)
-            .semantics { contentDescription = "Tombol terminal $label" }) {
+            .padding(vertical = 9.dp)
+            .semantics { contentDescription = "Tombol terminal $label" },
+            contentAlignment = Alignment.Center) {
             Text(label, color = Color(0xFFE8DFD0), fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace)
+                fontFamily = FontFamily.Monospace, maxLines = 1)
         }
     }
     Column(Modifier.fillMaxWidth().background(Color(0xFF1C1C1C))) {
-        Row(Modifier.fillMaxWidth()
-            .horizontalScroll(rememberScrollState())) {
+        Row(Modifier.fillMaxWidth()) {
             Key("ESC") { send("\u001B") }
+            Key("☰", extra) { extra = !extra }
             Key("TAB") { send("\t") }
+            Key("HOME") { send("\u001B[H") }
+            Key("↑") { send("\u001B[A") }
+            Key("END") { send("\u001B[F") }
+            Key("PGUP") { send("\u001B[5~") }
+        }
+        Row(Modifier.fillMaxWidth()) {
+            Key("⌨") { TerminalHost.toggleKeyboard(ctx) }
             Key("CTRL", ctrl) {
                 ctrl = !ctrl; TerminalHost.ctrlSticky = ctrl }
             Key("ALT", alt) {
                 alt = !alt; TerminalHost.altSticky = alt }
             Key("←") { send("\u001B[D") }
-            Key("↑") { send("\u001B[A") }
             Key("↓") { send("\u001B[B") }
             Key("→") { send("\u001B[C") }
-            Key("HOME") { send("\u001B[H") }
-            Key("END") { send("\u001B[F") }
-            Key("PGUP") { send("\u001B[5~") }
             Key("PGDN") { send("\u001B[6~") }
         }
-        Row(Modifier.fillMaxWidth()
-            .horizontalScroll(rememberScrollState())) {
-            Key("DEL") { send("\u001B[3~") }
+        if (extra) Row(Modifier.fillMaxWidth()) {
             Key("^C") { send("\u0003") }
             Key("^D") { send("\u0004") }
             Key("^Z") { send("\u001A") }
             Key("^L") { send("\u000C") }
+            Key("DEL") { send("\u001B[3~") }
             Key("|") { send("|") }
             Key("~") { send("~") }
             Key("/") { send("/") }
             Key("-") { send("-") }
-            Key("_") { send("_") }
-            Key(":") { send(":") }
-            Key(";") { send(";") }
         }
     }
 }
@@ -2829,6 +2833,14 @@ class TerminalHost private constructor(private val ctx: Context) :
         @Volatile var ctrlSticky = false
         @Volatile var altSticky = false
         fun send(text: String) { instance?.session?.write(text) }
+        @Volatile var textSize = 24
+        fun toggleKeyboard(context: Context) {
+            val v = instance?.view ?: return
+            v.requestFocus()
+            (context.getSystemService(Context.INPUT_METHOD_SERVICE)
+                as InputMethodManager)
+                .toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+        }
         fun attach(context: Context): TerminalView {
             val app = context.applicationContext
             var host = instance
@@ -2837,7 +2849,7 @@ class TerminalHost private constructor(private val ctx: Context) :
             }
             val view = TerminalView(app, null)
             view.setTerminalViewClient(host)
-            view.setTextSize(24)
+            view.setTextSize(textSize)
             view.setBackgroundColor(0xFF141414.toInt())
             view.attachSession(host.session)
             view.isFocusable = true; view.isFocusableInTouchMode = true
@@ -2886,7 +2898,15 @@ class TerminalHost private constructor(private val ctx: Context) :
             "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         session = TerminalSession(proot, ctx.filesDir.absolutePath, argv, env, 2000, this)
     }
-    override fun onScale(scale: Float) = scale
+    override fun onScale(scale: Float): Float {
+        // Zoom cubit: ukuran teks terminal 12..48.
+        val next = (textSize * scale).toInt().coerceIn(12, 48)
+        if (next != textSize) {
+            textSize = next
+            view?.setTextSize(next)
+        }
+        return scale
+    }
     override fun onSingleTapUp(e: MotionEvent?) {
         val v = view ?: return
         v.requestFocus()
