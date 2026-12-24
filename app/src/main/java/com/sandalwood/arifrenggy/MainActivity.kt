@@ -1222,7 +1222,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                             val live = timeline.map { item ->
                                 item.tool?.let { call ->
                                     "Tool ${call.name}: " +
-                                        "${call.summary}\n${call.output}"
+                                        "${call.summary}\n${call.result}"
                                 } ?: item.text
                             } + listOf(streaming) + notes
                             val markdown = Sessions.exportMarkdown(
@@ -2337,7 +2337,7 @@ fun AgentConfigSettings(store: Store) {
             singleLine = false, hint = "contoh: ^rm\\s")()
         field("Daftar izin (allow)", allow, { allow = it },
             singleLine = false, hint = "contoh: ^git status$")()
-        field("SHA-256 plugin yang boleh jalan tanpa persetujuan",
+        field("SHA-256 skill sistem yang boleh jalan tanpa persetujuan",
             pluginHashes, { pluginHashes = it }, singleLine = false)()
         Text("Domain jaringan permanen", fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
@@ -2481,10 +2481,8 @@ fun AgentConfigSettings(store: Store) {
         Spacer(Modifier.height(10.dp))
         Text("Uji fitur", fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp))
-        Text("Plugin contoh halo.py dan waktu.sh terpasang sekali dan " +
-            "tetap meminta persetujuanmu sebelum jalan. Mode latar " +
-            "belakang: nyalakan, kirim tugas di Chat, lalu pindah " +
-            "halaman; kabar datang saat selesai. Ubah pengaturan: " +
+        Text("Skill sistem aktif otomatis dan tetap meminta " +
+            "persetujuanmu sebelum jalan. Ubah pengaturan: " +
             "salin perintah uji, tempel di Chat, lalu setujui kartu " +
             "persetujuannya.",
             color = Dim, fontSize = 13.sp,
@@ -2507,40 +2505,11 @@ fun AgentConfigSettings(store: Store) {
                 }
             }) { Text("Uji screenshot") }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                status = "Memuat ulang plugin…"
-                scope.launch {
-                    val result = kotlinx.coroutines.withContext(
-                        kotlinx.coroutines.Dispatchers.IO) {
-                        runCatching {
-                            Engine.syncAgentFiles(ctx)
-                            val failures = Runtime.reloadConfig(ctx)
-                            readPlugins() to failures
-                        }
-                    }
-                    result.onSuccess { (names, failures) ->
-                        plugins = names
-                        status = if (failures.isEmpty())
-                            "Plugin dimuat ulang tanpa restart: " +
-                                if (names.isEmpty()) "belum ada plugin."
-                                else names.joinToString(", ") + "."
-                        else "Plugin terbaca (${names.joinToString(", ")}), " +
-                            "tetapi reload mesin gagal: " +
-                            failures.joinToString("; ")
-                    }.onFailure {
-                        status = "Muat ulang plugin gagal: ${it.message}"
-                    }
-                }
-            }) { Text("Muat ulang plugin") }
-
-        }
         OutlinedButton(onClick = {
             val perintah = "Uji tiga fitur ini satu per satu dan " +
-                "laporkan buktinya: (1) jalankan tool plugin_halo " +
-                "dengan input {\"nama\":\"Arif\"}; (2) jalankan tool " +
-                "plugin_waktu; (3) lewat tool app_settings ubah " +
+                "laporkan buktinya: (1) jalankan skill sistem halo " +
+                "dengan input {\"nama\":\"Arif\"}; (2) jalankan skill " +
+                "sistem waktu; (3) lewat tool app_settings ubah " +
                 "cacheTtlSeconds menjadi 3600, lalu baca lagi " +
                 "pengaturannya untuk membuktikan nilainya."
             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
