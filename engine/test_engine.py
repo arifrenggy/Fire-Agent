@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import threading
 import unittest
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 spec = importlib.util.spec_from_file_location(
     "engine", pathlib.Path(__file__).parent.parent / "app/src/main/assets/engine.py")
@@ -1602,6 +1602,141 @@ class _FakeResponse:
 
     def __exit__(self, *args):
         return False
+
+
+from fire_engine import web
+
+
+def _pdf_bytes(stream=None):
+    if stream is None:
+        stream = (b"BT /F1 24 Tf 72 700 Td "
+                  b"(Hello from Fire Agent PDF) Tj ET")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
+        + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += str(number).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n"
+    out += b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += ("%010d 00000 n \n" % offset).encode()
+    out += (b"trailer\n<< /Size " + str(len(objects) + 1).encode()
+            + b" /Root 1 0 R >>\nstartxref\n" + str(xref).encode()
+            + b"\n%%EOF\n")
+    return bytes(out)
+
+
+class WebToolsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pages = {
+            "/page": (
+                b"<html><head><title>Satu</title><style>.x{}</style>"
+                b"<script>var secret=1;</script></head><body>"
+                b"<h1>Judul Halaman</h1><p>Paragraf pertama dengan "
+                b'<a href="/target">tautan</a>.</p>'
+                b"<ul><li>satu</li><li>dua</li></ul></body></html>",
+                "text/html; charset=utf-8"),
+            "/target": (b"<html><body><p>Target halaman</p></body></html>",
+                        "text/html; charset=utf-8"),
+            "/doc.pdf": (_pdf_bytes(), "application/pdf"),
+            "/hex.pdf": (_pdf_bytes(
+                b"BT /F1 16 Tf 72 700 Td <48656C6C6F20576F726C64> Tj ET"),
+                "application/pdf"),
+            "/image.png": (b"\x89PNG\r\n\x1a\nxxxx", "image/png"),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path not in pages:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body, content_type = pages[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = "http://127.0.0.1:%d" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def test_html_extract_keeps_text_links_and_drops_scripts(self):
+        text = web.web_extract(self.base + "/page")
+        self.assertIn("Judul Halaman", text)
+        self.assertIn("Paragraf pertama", text)
+        self.assertIn(
+            "tautan (http://127.0.0.1:%d/target)" % self.server.server_port,
+            text)
+        self.assertNotIn("secret", text)
+        self.assertIn("- satu", text)
+
+    def test_pdf_extract_reads_text(self):
+        text = web.web_extract(self.base + "/doc.pdf")
+        self.assertIn("Hello from Fire Agent PDF", text)
+
+    def test_pdf_hex_string_extracts_without_cmap(self):
+        text = web.web_extract(self.base + "/hex.pdf")
+        self.assertIn("Hello World", text)
+
+    def test_image_is_rejected_as_non_text(self):
+        text = web.web_extract(self.base + "/image.png")
+        self.assertIn("bukan teks", text)
+
+    def test_bad_url_is_honest(self):
+        self.assertIn("http://", web.web_extract("not-a-url"))
+
+    def test_search_parser_reads_result_blocks(self):
+        fixture = (
+            '<a class="result__a" href="https://example.com/one">'
+            "Hasil Satu</a>"
+            '<a class="result__snippet" href="https://example.com/one">'
+            "Snippet satu</a>"
+            '<a class="result__a" href="https://example.com/two">'
+            "Hasil Dua</a>"
+            '<a class="result__snippet" href="https://example.com/two">'
+            "Snippet dua</a>")
+        results = web._parse_ddg_results(fixture)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["title"], "Hasil Satu")
+        self.assertEqual(results[0]["snippet"], "Snippet satu")
+        self.assertEqual(results[1]["url"], "https://example.com/two")
+
+    def test_tools_are_offered(self):
+        names = [t["function"]["name"] for t in engine.build_tools({})]
+        self.assertIn("web_search", names)
+        self.assertIn("web_extract", names)
+
+    def test_run_tool_dispatches_web_extract(self):
+        run = engine.Run()
+        events = []
+        result = engine.run_tool(
+            "web_extract", {"url": self.base + "/page"}, run, events.append)
+        self.assertIn("Judul Halaman", result)
+        self.assertTrue(any(e.get("type") == "tool_call"
+                            and e.get("name") == "web_extract"
+                            for e in events))
+        self.assertTrue(any(e.get("type") == "tool_result"
+                            and e.get("ok") for e in events))
 
 
 if __name__ == "__main__":

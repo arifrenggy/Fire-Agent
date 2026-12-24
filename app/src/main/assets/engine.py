@@ -58,6 +58,7 @@ from fire_engine.tool_calls import (  # noqa: E402
 from fire_engine.tools_schema import TOOLS  # noqa: E402
 from fire_engine.vision import (  # noqa: E402
     image_attachment_paths, prepare_messages)
+from fire_engine.web import web_extract, web_search  # noqa: E402
 from fire_engine.ui_validation import (  # noqa: E402
     ANDROID_UI_ACTIONS, ANDROID_UI_GLOBALS, _ui_coord,
     validate_android_ui)
@@ -67,7 +68,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.4.9"
+VERSION = "0.5.0"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2430,6 +2431,14 @@ def _run_tool_inner(name, args, run, emit):
         return run_android_ui(args, run, emit)
     if name.startswith("plugin_"):
         return run_plugin(name[len("plugin_"):], args, run, emit)
+    if name == "web_search":
+        emit({"type": "tool",
+              "text": "Cari: " + str(args.get("query", ""))[:120]})
+        return web_search(args.get("query"), args.get("limit") or 8)
+    if name == "web_extract":
+        emit({"type": "tool",
+              "text": "Buka: " + str(args.get("url", ""))[:200]})
+        return web_extract(args.get("url"), args.get("maxChars") or 20000)
     if name == "terminal":
         command = args.get("command", "")
         emit({"type": "tool", "text": "$ " + command})
@@ -2692,8 +2701,8 @@ def _tool_summary(name, args):
     if name.startswith("plugin_"):
         return str(args.get("input", ""))[:200]
     parts = []
-    for key in ("action", "name", "id", "query", "text", "title", "command",
-                "port"):
+    for key in ("action", "name", "id", "query", "url", "text", "title",
+                "command", "port"):
         if args.get(key) not in (None, ""):
             parts.append("%s=%s" % (key, str(args[key])[:160]))
     return redact_log(" ".join(parts))[:300]

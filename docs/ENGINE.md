@@ -7,14 +7,14 @@ bridge token, runs, tool dispatch, HTTP handler) plus the
 (redaction, YAML config, approval crypto, permissions, providers, plugin
 catalog data, UI validation, verification classification, context
 compression, tool schemas, tool-call parsing, memory review, scheduling,
-stream parsing). Modules never read engine globals; `engine.py` re-exports
+stream parsing, web fetch/extract). Modules never read engine globals; `engine.py` re-exports
 their public names, so behavior and the agent-facing API are unchanged.
 The app installs the whole package next to `engine.py` in
 `/root/sandalwood/fire_engine/` and replaces it wholesale on update so
 stale modules cannot linger. It replaces the v0.1.0 pair of separate
 Hermes and 9Router processes and the 9Router web dashboard.
 
-Tests: `python3 -m unittest discover -s engine` (101 tests: engine
+Tests: `python3 -m unittest discover -s engine` (124 tests: engine
 behavior, per-module units, and HTTP end-to-end journeys with a scripted
 provider and real tools/approvals).
 
@@ -38,6 +38,17 @@ written as one small process:
 Antigravity signs in with a Google account through its own CLI (`agy` in
 the Terminal). Its token is not an API key a gateway can reuse, so the
 gateway reports that honestly rather than pretending to route it.
+
+## Web tools (0.5.0)
+
+`web_search` and `web_extract` live in `fire_engine/web.py` and use only
+the standard library. Search tries public SearXNG JSON endpoints and
+DuckDuckGo HTML, returning numbered titles, URLs and snippets. Extraction
+reads HTML (headings, paragraphs, lists, resolved links) and PDFs
+(literal and hex strings, including identity CMap fonts). Both are
+read-only, bounded by a 2 MB/20 s budget, never cached, and need no
+approval because they only fetch public pages. When every search source
+is blocked or challenged, the tool says so instead of inventing results.
 
 ## Hermes TUI pathway to Android button
 

@@ -21,6 +21,38 @@ TOOLS = [
                         "description": "Exact shell command to run"}},
             "required": ["command"]}}},
     {"type": "function", "function": {
+        "name": "web_search",
+        "description": ("REQUIRED to find information on the internet: "
+                        "search a query and get numbered titles, URLs and "
+                        "snippets. Use this instead of guessing or of curl "
+                        "when you only need to find sources. Returns 3-10 "
+                        "results; if it says the search was blocked, say so "
+                        "honestly instead of inventing answers."),
+        "parameters": {"type": "object",
+                       "properties": {
+                           "query": {"type": "string",
+                                     "description": "Search query, in the "
+                                     "language the user wrote it"},
+                           "limit": {"type": "integer",
+                                     "description": "3-10, default 8"}},
+                       "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "web_extract",
+        "description": ("REQUIRED to read a web page or PDF: fetch a URL and "
+                        "return its readable text (headings, paragraphs, "
+                        "lists, links). Use this instead of curl for reading "
+                        "content, with a URL from web_search or from the "
+                        "user. HTML and PDF are supported; images and binaries "
+                        "are not. Returns at most 20000 characters."),
+        "parameters": {"type": "object",
+                       "properties": {
+                           "url": {"type": "string",
+                                   "description": "Full https:// URL"},
+                           "maxChars": {"type": "integer",
+                                        "description": "Optional cap, default "
+                                                       "20000"}},
+                       "required": ["url"]}}},
+    {"type": "function", "function": {
         "name": "read_file",
         "description": ("REQUIRED to see a file: read a text file and "
                         "return its real content. Never claim a file "
