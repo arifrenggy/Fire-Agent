@@ -155,6 +155,18 @@ def request_needs_tools(messages):
         if content.startswith("[Verifikasi wajib") or \
                 content.startswith("[Mesin:"):
             continue
+        lowered = content.lower().strip()
+        if re.search(r"\b(apa yang (kamu|anda) bisa|kemampuanmu|"
+                     r"bisa apa saja)\b", lowered) or re.search(
+                r"^(apakah|bisakah|dapatkah)\b.*\b(bisa|dapat)?\s*"
+                r"(di\s?)?(hapus|hilangkan|buang)\b", lowered):
+            # Capability / "can it be deleted?" questions are not
+            # commands; answer as text, never run tools. Other
+            # questions about files/models still get tools.
+            return False
+        if re.search(r"\b(model|provider)\b.*\b(tersedia|terhubung|"
+                     r"daftar|apa saja)\b", lowered):
+            return True
         if not _ACTION_RE.search(content):
             return False
         if _CHAT_RE.search(content) and not _TARGET_RE.search(content):

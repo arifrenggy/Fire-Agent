@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.19")
+        self.assertEqual(engine.VERSION, "0.5.20")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -950,3 +950,71 @@ class StickyReviewTest(unittest.TestCase):
             self.assertEqual(eng._auto_lock()["model"], "qwen3.8-27b")
         finally:
             eng.list_model_options = original
+
+
+class QuestionGuardTest(unittest.TestCase):
+    def test_questions_no_tools_commands_yes(self):
+        from fire_engine.tool_calls import request_needs_tools
+        self.assertFalse(request_needs_tools(
+            [{"role": "user", "content": "apa yang kamu bisa lakukan"}]))
+        self.assertFalse(request_needs_tools(
+            [{"role": "user", "content": "apakah semua bisa di hapus?"}]))
+        self.assertTrue(request_needs_tools(
+            [{"role": "user", "content": "hapus folder catatan"}]))
+        self.assertTrue(request_needs_tools(
+            [{"role": "user",
+              "content": "model apa saja yang tersedia sekarang"}]))
+
+
+class AgentsFileTest(unittest.TestCase):
+    def test_agents_delete_refused(self):
+        import engine as eng
+        run = type("R", (), {"used_tools": False,
+                             "workspace": "/root/workspace", "events": []})()
+        result = eng._run_tool_inner(
+            "delete_file", {"path": "/root/.fire-agent/AGENTS.md"},
+            run, lambda e: None)
+        self.assertIn("tidak bisa dihapus", str(result))
+
+
+class VisionBehindMainTest(unittest.TestCase):
+    def test_vision_behind_locked_text(self):
+        import engine as eng
+        from fire_engine import providers
+        original_list = eng.list_model_options
+        original_stream = eng.stream_completion
+        eng.list_model_options = lambda p, k: [
+            providers._option("gemini-2.0-flash", True, provider=p)]
+        eng.stream_completion = lambda r, m, e, tools=None: (
+            "gambar kucing", [])
+        try:
+            notes = []
+            ctx = eng.auto_vision_context(
+                [{"provider": "groq", "model": "amazon-ergo",
+                  "key": "k"}],
+                [{"role": "user", "content":
+                  "[Lampiran masuk ke workspace Ubuntu]\n"
+                  "- /root/workspace/uploads/s/foto.jpg"}],
+                notes.append)
+            self.assertIn("gambar kucing", ctx)
+        finally:
+            eng.list_model_options = original_list
+            eng.stream_completion = original_stream
+
+
+class LeakTest(unittest.TestCase):
+    def test_internal_stripped(self):
+        import engine as eng
+        out = eng.clean_user_answer(
+            '[Mesin: catatan] Model: a {"app_settings": {"x": 1}}')
+        self.assertNotIn('app_settings', out)
+        self.assertNotIn('Mesin', out)
+        leak = eng.clean_user_answer(
+            "[Catatan mesin: tool sebelumnya]\n"
+            "\u2713 app_settings\nD| 55\n"
+            'S| {"providers": [{"name": "OpenRouter", '
+            '"needsKey": true, "hasKey": true}], "model": "x"}\n'
+            "Berikut model yang tersedia:")
+        self.assertNotIn("providers", leak)
+        self.assertNotIn("Catatan mesin", leak)
+        self.assertIn("Berikut model", leak)

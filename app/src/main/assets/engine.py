@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.19"
+VERSION = "0.5.20"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2776,6 +2776,10 @@ def _run_tool_inner(name, args, run, emit):
         return web_extract(args.get("url"), args.get("maxChars") or 20000)
     if name == "terminal":
         command = args.get("command", "")
+        if "AGENTS.md" in command and re.search(
+                r"\b(rm|unlink|shred)\b|find\b[^|;&]*-delete", command):
+            return ("AGENTS.md tidak bisa dihapus; hanya "
+                    "baca/tulis/update isinya.")
         emit({"type": "tool", "text": "$ " + command})
         permission = command_permission(command, run.settings)
         strict = classify_command(command, run.workspace)
@@ -2985,6 +2989,9 @@ def _run_tool_inner(name, args, run, emit):
         return ("\n".join(hits) if hits else
                 "Tidak ditemukan %r di %s (%d file teks diperiksa)."
                 % (query, resolved, scanned))
+    if name == "delete_file" and os.path.basename(
+            str(args.get("path") or "")) == "AGENTS.md":
+        return "AGENTS.md tidak bisa dihapus; hanya baca/tulis/update."
     if name == "delete_file":
         path = args.get("path", "")
         emit({"type": "tool", "text": "Hapus " + path})
@@ -3337,6 +3344,51 @@ def expand_auto_routes(routes, emit, auto_model=False,
     return expanded
 
 
+def clean_user_answer(text):
+    """Strip internal machine records a model may echo verbatim:
+    [Mesin:...]/[Catatan mesin:...] markers, D|/S| tool-record
+    lines, and raw settings JSON. Ordinary prose is untouched."""
+    lines = []
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if re.match(r"\[(Mesin:|Catatan mesin:)", stripped):
+            continue
+        if re.match(r"^[DS]\|", stripped):
+            continue
+        if re.match(r"^[\u2713x]\s+app_settings\b", stripped):
+            continue
+        lines.append(line)
+    text = "\n".join(lines)
+    # Remove balanced JSON objects that are clearly settings dumps.
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "{":
+            depth, j, in_str = 0, i, False
+            while j < len(text):
+                ch = text[j]
+                if in_str:
+                    if ch == "\\":
+                        j += 1
+                    elif ch == '"':
+                        in_str = False
+                elif ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            chunk = text[i:j + 1]
+            if depth == 0 and re.search(
+                    r'"(app_settings|providers|needsKey|hasKey)"', chunk):
+                i = j + 1
+                continue
+        out.append(text[i]); i += 1
+    return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
+
+
 def agent_loop(request, run, emit):
     """One chat/background run. Returns the final answer text."""
     ensure_agent_files()
@@ -3391,6 +3443,7 @@ def agent_loop(request, run, emit):
     if cached:
         emit({"type": "note",
               "text": "Jawaban dari cache lokal (pertanyaan dan model sama)."})
+        cached = clean_user_answer(cached)
         emit({"type": "delta", "text": cached})
         save_session(run, request, "selesai-cache", cached)
         return cached
@@ -3400,7 +3453,7 @@ def agent_loop(request, run, emit):
             messages.append({"role": "user",
                              "content": vision_context})
     tools = build_tools(config, run.settings)
-    if not needs_tools and not has_image:
+    if not needs_tools:
         # Greetings and ordinary chat with no file/system relation
         # are answered directly: no terminal, no tool definitions
         # sent at all, so the model cannot open one out of habit.
@@ -3417,7 +3470,7 @@ def agent_loop(request, run, emit):
         if run.stopped.is_set():
             emit({"type": "note", "text": "Dihentikan pengguna."})
             save_session(run, request, "dihentikan", final_text)
-            return final_text
+            return clean_user_answer(final_text)
         # Verify-on-stop (Hermes): while edits lack fresh evidence,
         # buffer this step's deltas. If the model tries to finish,
         # its unverified claim never reaches the user; the engine
@@ -3548,6 +3601,8 @@ def agent_loop(request, run, emit):
                 for event in buffered:
                     emit(event)
             log_event("chat", "selesai")
+            text = clean_user_answer(text)
+            final_text = text
             if not run.used_tools and not needs_tools:
                 cache_store(routes, messages, text, config)
             save_session(run, request, "selesai", text)
@@ -3564,7 +3619,7 @@ def agent_loop(request, run, emit):
             if run.stopped.is_set():
                 emit({"type": "note", "text": "Dihentikan pengguna."})
                 save_session(run, request, "dihentikan", final_text)
-                return final_text
+                return clean_user_answer(final_text)
             try:
                 args = json.loads(c["arguments"] or "{}")
             except ValueError:
@@ -3581,7 +3636,7 @@ def agent_loop(request, run, emit):
     save_session(run, request, "batas-langkah", final_text)
     schedule_memory_review(routes, messages, final_text,
                            run.used_tools, config, run.settings)
-    return final_text
+    return clean_user_answer(final_text)
 
 SUBAGENT_SYSTEM = ("Kamu subagent Fire Agent. Kerjakan tugas ini dengan tool "
  "yang tersedia, jangan bertanya dalam teks, dan laporkan hasil serta "

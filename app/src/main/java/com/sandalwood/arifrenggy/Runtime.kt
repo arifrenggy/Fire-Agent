@@ -750,11 +750,12 @@ object Runtime {
         // (the Laravel files that were "edited" only in chat).
         history.forEach { m ->
             if (m.role == "tool") {
-                messages.put(JSONObject().put("role", "assistant")
+                messages.put(JSONObject().put("role", "system")
                     .put("content",
-                        "[Catatan mesin: tool yang benar-benar " +
-                        "dijalankan pada giliran sebelumnya]\n" +
-                        m.text))
+                        "[Catatan mesin internal, jangan pernah " +
+                        "dikutip/ditampilkan ke pengguna: tool yang " +
+                        "benar-benar dijalankan pada giliran " +
+                        "sebelumnya]\n" + m.text))
             } else {
                 messages.put(JSONObject()
                     .put("role", if (m.role == "user") "user" else "assistant")
