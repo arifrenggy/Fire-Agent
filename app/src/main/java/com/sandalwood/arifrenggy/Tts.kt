@@ -59,10 +59,15 @@ object Tts {
         val tts = engine(context) ?: return
         synchronized(lock) {
             if (!ready) return
-            // One utterance per call; the Android TTS queue handles
-            // longer replies if the caller passes them in chunks.
-            val chunk = clean.substring(0, minOf(clean.length, 3500))
-            tts.speak(chunk, TextToSpeech.QUEUE_FLUSH, null, "fire-agent")
+            // Speak in chunks so a long answer is not cut off; the
+            // first utterance flushes any leftover speech.
+            val chunks = clean.chunked(3500)
+            chunks.forEachIndexed { index, chunk ->
+                tts.speak(chunk,
+                    if (index == 0) TextToSpeech.QUEUE_FLUSH
+                    else TextToSpeech.QUEUE_ADD,
+                    null, "fire-agent")
+            }
         }
     }
 
