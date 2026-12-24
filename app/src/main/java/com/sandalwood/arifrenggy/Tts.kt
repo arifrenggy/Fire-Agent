@@ -37,12 +37,13 @@ object Tts {
                     synchronized(lock) {
                         ready = status == TextToSpeech.SUCCESS
                         if (!ready) return
-                        val result = tts.setLanguage(Locale("ind", "ID"))
+                        val me = speaker ?: return
+                        val result = me.setLanguage(Locale("ind", "ID"))
                         if (result == TextToSpeech.LANGUAGE_NOT_AVAILABLE ||
                             result == TextToSpeech.LANGUAGE_NOT_SUPPORTED) {
-                            tts.language = Locale.getDefault()
+                            me.language = Locale.getDefault()
                         }
-                        tts.speechRate = 1.0f
+                        me.speechRate = 1.0f
                     }
                 }
             })
