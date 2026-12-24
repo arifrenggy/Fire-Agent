@@ -932,32 +932,6 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         val count = (current?.messages?.size ?: 0) + timeline.size
         if (count > 0) listState.animateScrollToItem(count - 1)
     }
-    fun send() {
-        val session = current ?: return
-        val text = input.trim()
-        val pending = attachments
-        if (text.isEmpty() && pending.isEmpty()) return
-        val invalid = Uploads.validationError(
-            pending.size, pending.map { it.size })
-        if (invalid != null) { attachmentError = invalid; return }
-        if (working || copyingAttachments ||
-                ChatRunState.backgroundWorking) {
-            val next = MessageQueue.enqueue(queued, text to pending)
-            if (next == null) {
-                attachmentError = "Antrean penuh " +
-                    "(${MessageQueue.MAX_QUEUED} pesan). Tunggu atau " +
-                    "batalkan antrean dulu."
-                return
-            }
-            queued = next; queuedSessionId = session.id
-            if (input.trim() == text) input = ""
-            if (attachments == pending) attachments = emptyList()
-            attachmentError = ""
-            return
-        }
-        startRun(session, text, pending)
-    }
-
     fun startRun(session: ChatSession, text: String,
                  pending: List<PendingAttachment>) {
         val background = store.backgroundMode
@@ -1156,6 +1130,32 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             }
         }
     }
+    fun send() {
+        val session = current ?: return
+        val text = input.trim()
+        val pending = attachments
+        if (text.isEmpty() && pending.isEmpty()) return
+        val invalid = Uploads.validationError(
+            pending.size, pending.map { it.size })
+        if (invalid != null) { attachmentError = invalid; return }
+        if (working || copyingAttachments ||
+                ChatRunState.backgroundWorking) {
+            val next = MessageQueue.enqueue(queued, text to pending)
+            if (next == null) {
+                attachmentError = "Antrean penuh " +
+                    "(${MessageQueue.MAX_QUEUED} pesan). Tunggu atau " +
+                    "batalkan antrean dulu."
+                return
+            }
+            queued = next; queuedSessionId = session.id
+            if (input.trim() == text) input = ""
+            if (attachments == pending) attachments = emptyList()
+            attachmentError = ""
+            return
+        }
+        startRun(session, text, pending)
+    }
+
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         CircleButton("☰", "Menu", onMenu)
