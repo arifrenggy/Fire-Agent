@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.11")
+        self.assertEqual(engine.VERSION, "0.5.12")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -858,3 +858,26 @@ class AutoSettingsTest(unittest.TestCase):
     def test_usage_unknown_provider_honest(self):
         from fire_engine import providers
         self.assertIsNone(providers.fetch_provider_usage("gemini", "k"))
+
+
+class AutoFailoverTest(unittest.TestCase):
+    def test_failover_statuses(self):
+        import engine as eng
+        from fire_engine.providers import GatewayError
+        for status in (400, 401, 402, 403, 404, 429):
+            calls = []
+            def transport(route, messages, emit, tools=None,
+                          tool_choice=None):
+                calls.append(route["model"])
+                if route["model"] == "m1":
+                    raise GatewayError("gagal", status)
+                return "ok", []
+            notes = []
+            text, _ = eng.gateway_chat(
+                [{"provider": "groq", "model": "m1", "key": "k"},
+                 {"provider": "groq", "model": "m2", "key": "k"}],
+                [], notes.append, transport=transport)
+            self.assertEqual(text, "ok")
+            self.assertEqual(calls, ["m1", "m2"])
+            self.assertTrue(any(
+                n.get("text") == "Model aktif: m2" for n in notes))

@@ -1335,7 +1335,11 @@ class Store(c: Context) {
     /** Routes sent to the engine per chat; keys live in memory only there. */
     fun routes(): JSONArray {
         val arr = JSONArray()
-        if (model.isNotBlank())
+        if (autoModel)
+            arr.put(JSONObject().put("provider", provider)
+                .put("model", "auto").put("key", apiKey(provider))
+                .put("chosenModel", model))
+        else if (model.isNotBlank())
             arr.put(JSONObject().put("provider", provider).put("model", model)
                 .put("key", apiKey(provider)))
         if (fallbackProvider.isNotBlank() && fallbackModel.isNotBlank() &&

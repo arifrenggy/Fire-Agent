@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.11"
+VERSION = "0.5.12"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2350,7 +2350,7 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
             return transport(route, messages, tracking_emit)
         except GatewayError as e:
             last = e
-            retryable = e.status in (0, 400, 408, 413, 429) or e.status >= 500
+            retryable = e.status in (0, 400, 401, 402, 403, 404, 408, 413, 429) or e.status >= 500
             if e.status == 413 and not emitted:
                 # Request too large for the model limit: retry once
                 # on the same route with compressed messages and
@@ -2381,6 +2381,8 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
             emit({"type": "note", "text":
                   f"{PROVIDERS[route['provider']]['label']} gagal ({e}). "
                   f"Pindah ke cadangan {PROVIDERS[nxt['provider']]['label']} · {nxt['model']}."})
+            emit({"type": "note", "text":
+                  "Model aktif: %s" % nxt["model"]})
     raise last or GatewayError("Tidak ada rute provider.")
 
 
@@ -3221,13 +3223,25 @@ def expand_auto_routes(routes, emit, auto_model=False):
         picked = [o for o in options if o["capabilities"]["chat"]
                   and o["capabilities"]["tools"]][:6]
         if not picked:
-            expanded.append(route)
+            # Model list failed: fall back to the chosen model
+            # honestly instead of sending a bare "auto" route.
+            chosen = route.get("chosenModel") or ""
+            if chosen:
+                emit({"type": "note", "text":
+                      "Daftar model gagal diambil; memakai model "
+                      "pilihan %s." % chosen})
+                emit({"type": "note", "text":
+                      "Model aktif: %s" % chosen})
+                expanded.append({"provider": route["provider"],
+                                 "model": chosen,
+                                 "key": route.get("key", "")})
+            else:
+                emit({"type": "note", "text":
+                      "Daftar model gagal diambil dan belum ada "
+                      "model pilihan; pilih model manual dulu."})
             continue
         emit({"type": "note", "text":
-              "Mode Otomatis: mulai dengan %s · %s, ganti otomatis "
-              "bila limit atau gagal." % (
-                  PROVIDERS[route["provider"]]["label"],
-                  picked[0]["id"])})
+              "Model aktif: %s" % picked[0]["id"]})
         for option in picked:
             expanded.append({"provider": route["provider"],
                              "model": option["id"],
