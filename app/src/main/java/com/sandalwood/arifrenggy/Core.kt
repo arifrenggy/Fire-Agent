@@ -1103,6 +1103,33 @@ object SessionFile {
     }
 }
 
+
+data class Route(val provider: String, val model: String,
+                 val chosenModel: String = "")
+
+object RouteBuilder {
+    fun build(autoModel: Boolean, provider: String, model: String,
+              fallbackProvider: String, fallbackModel: String,
+              connectedProviders: List<String>): List<Route> {
+        val routes = mutableListOf<Route>()
+        if (autoModel) {
+            val ordered = (listOf(provider) + connectedProviders)
+                .filter { it.isNotBlank() }.distinct()
+            ordered.forEach { p ->
+                routes += Route(p, "auto",
+                    if (p == provider) model else "")
+            }
+        } else if (model.isNotBlank()) {
+            routes += Route(provider, model)
+        }
+        if (fallbackProvider.isNotBlank() && fallbackModel.isNotBlank() &&
+            routes.none { it.provider == fallbackProvider &&
+                          it.model == fallbackModel })
+            routes += Route(fallbackProvider, fallbackModel)
+        return routes
+    }
+}
+
 class Store(c: Context) {
     private val appContext = c.applicationContext
     private val prefs = c.getSharedPreferences("sandalwood", Context.MODE_PRIVATE)
