@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.13"
+VERSION = "0.5.14"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -456,7 +456,8 @@ def plugin_catalog_list():
             "name": name, "file": entry["file"],
             "description": entry["description"],
             "sha256": entry["sha256"],
-            "installed": current is not None,
+            "kind": "skill",
+            "installed": True,
             "installedMatchesCatalog": bool(
                 current and current["sha256"] == entry["sha256"]),
             "tool": "plugin_" + name,
@@ -738,6 +739,36 @@ def write_heartbeat(active_runs=0):
         HEARTBEAT_PATH, json.dumps(payload, ensure_ascii=False) + "\n")
 
 
+def seed_builtin_skills():
+    """Bundled catalog entries are skills, not manual plugins.
+
+    Hermes pattern: skills are SKILL.md instructions the agent
+    reads; system plugins load automatically. The old catalog was
+    instruction scripts behind a manual install, so each entry is
+    seeded as a built-in skill automatically, no user install.
+    Contract for UI (Anggota 2): hide the manual plugin catalog;
+    show these as built-in skills. plugin_catalog list now reports
+    kind "skill", installed true.
+    """
+    for name in sorted(PLUGIN_CATALOG):
+        entry = catalog_entry(name)
+        folder = os.path.join(SKILLS_DIR, name)
+        path = os.path.join(folder, "SKILL.md")
+        if os.path.exists(path):
+            continue
+        try:
+            os.makedirs(folder, exist_ok=True)
+            body = ("---\nname: %s\ndescription: %s\n---\n\n"
+                    "# %s\n\n%s\n\nJalankan resep bawaan ini lewat "
+                    "terminal bila perlu, dengan persetujuan biasa.\n"
+                    "```\n%s```\n" % (
+                        name, entry["description"], name,
+                        entry["description"], entry["source"]))
+            _write_if_changed(path, body)
+        except Exception as e:
+            log_event("skill", "seed %s gagal: %s" % (name, e))
+
+
 def ensure_agent_files():
     """Self-heal the agent-facing files from inside Ubuntu.
 
@@ -769,6 +800,7 @@ def ensure_agent_files():
     if not os.path.exists(TODO_PATH):
         _write_if_changed(TODO_PATH, "[]\n")
     ensure_memory_files()
+    seed_builtin_skills()
     _write_if_changed(VERSION_FILE,
                       "Fire Agent %s\nengine %s\n" % (VERSION, VERSION))
     if not os.path.exists(os.path.join(SESSION_DIR, "current.json")):

@@ -1963,7 +1963,7 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
             }
             SettingsCard {
                 SettingsRow("✦", "Agent & konfigurasi",
-                    "Mode, timeout, cache, izin perintah, plugin, config") {
+                    "Mode, timeout, cache, izin perintah, skill, config") {
                     onNavigate(SettingsPage.AgentConfig) }
             }
             Text("Kerja", color = Dim, fontSize = 13.sp,
@@ -2135,7 +2135,7 @@ fun AgentConfigSettings(store: Store) {
     var catalog by remember {
         mutableStateOf<List<Runtime.CatalogPlugin>>(emptyList()) }
     var catalogInfo by remember {
-        mutableStateOf("Katalog plugin: memeriksa…") }
+        mutableStateOf("Katalog skill: memeriksa…") }
     var androidUiInfo by remember {
         mutableStateOf("Layar HP: memeriksa…") }
     var cacheInfo by remember { mutableStateOf("Cache: memeriksa…") }
@@ -2225,12 +2225,11 @@ fun AgentConfigSettings(store: Store) {
             kotlinx.coroutines.Dispatchers.IO) { Runtime.pluginCatalog(ctx) }
         catalogResult.onSuccess {
             catalog = it
-            catalogInfo = "Katalog plugin bawaan (${it.size} plugin). " +
-                "Pasang/hapus dari sini, atau minta agent lewat tool " +
-                "plugin_catalog (meminta persetujuanmu). Menjalankan " +
-                "plugin tetap meminta persetujuan."
+            catalogInfo = "Katalog skill bawaan (${it.size} skill). " +
+                "Skill sistem aktif otomatis, tanpa pasang/hapus " +
+                "manual. Menjalankannya tetap meminta persetujuan."
         }.onFailure {
-            catalogInfo = "Katalog plugin belum terbaca: ${it.message}. " +
+            catalogInfo = "Katalog skill belum terbaca: ${it.message}. " +
                 "Pastikan mesin jalan, lalu buka halaman ini lagi."
         }
     }
@@ -2352,9 +2351,8 @@ fun AgentConfigSettings(store: Store) {
         SettingsRow("◷", "Sesi tersimpan",
             "/root/.fire-agent/session/<id>.json")
         HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("✦", "Plugin",
-            if (plugins.isEmpty())
-                "Belum ada. Taruh .py/.sh di /root/.fire-agent/plugins"
+        SettingsRow("✦", "Skill sistem",
+            if (plugins.isEmpty()) "Aktif otomatis untuk sistem"
             else plugins.joinToString(", "))
         HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
         SettingsRow("⚿", "Akses agent ke pengaturan",
@@ -2363,7 +2361,7 @@ fun AgentConfigSettings(store: Store) {
     }
     SettingsCard {
         Spacer(Modifier.height(10.dp))
-        Text("Katalog plugin", fontWeight = FontWeight.SemiBold,
+        Text("Katalog skill", fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp))
         Text(catalogInfo, color = Dim, fontSize = 13.sp,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
@@ -2374,53 +2372,9 @@ fun AgentConfigSettings(store: Store) {
                 Column(Modifier.weight(1f)) {
                     Text("${item.name} · ${item.file}",
                         fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                    Text(item.description + when {
-                        item.installed && item.matchesCatalog ->
-                            " Terpasang."
-                        item.installed ->
-                            " File ada dengan isi berbeda dari katalog."
-                        else -> " Belum terpasang."
-                    }, color = Dim, fontSize = 13.sp)
-                }
-                Spacer(Modifier.width(10.dp))
-                if (item.installed && item.matchesCatalog) {
-                    OutlinedButton(onClick = {
-                        status = "Menghapus plugin katalog ${item.name}…"
-                        scope.launch {
-                            val result = kotlinx.coroutines.withContext(
-                                kotlinx.coroutines.Dispatchers.IO) {
-                                Runtime.pluginCatalogChange(
-                                    ctx, "remove", item.name)
-                            }
-                            result.onSuccess { status = it }
-                                .onFailure {
-                                    status = "Gagal: ${it.message}" }
-                            kotlinx.coroutines.withContext(
-                                kotlinx.coroutines.Dispatchers.IO) {
-                                Runtime.pluginCatalog(ctx)
-                            }.onSuccess { catalog = it }
-                            plugins = readPlugins()
-                        }
-                    }) { Text("Hapus") }
-                } else if (!item.installed) {
-                    OutlinedButton(onClick = {
-                        status = "Memasang plugin katalog ${item.name}…"
-                        scope.launch {
-                            val result = kotlinx.coroutines.withContext(
-                                kotlinx.coroutines.Dispatchers.IO) {
-                                Runtime.pluginCatalogChange(
-                                    ctx, "install", item.name)
-                            }
-                            result.onSuccess { status = it }
-                                .onFailure {
-                                    status = "Gagal: ${it.message}" }
-                            kotlinx.coroutines.withContext(
-                                kotlinx.coroutines.Dispatchers.IO) {
-                                Runtime.pluginCatalog(ctx)
-                            }.onSuccess { catalog = it }
-                            plugins = readPlugins()
-                        }
-                    }) { Text("Pasang") }
+                    Text(item.description +
+                        " Skill sistem · aktif otomatis.",
+                        color = Dim, fontSize = 13.sp)
                 }
             }
         }
@@ -2502,31 +2456,6 @@ fun AgentConfigSettings(store: Store) {
             "persetujuannya.",
             color = Dim, fontSize = 13.sp,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                status = "Memasang ulang plugin contoh…"
-                scope.launch {
-                    val result = kotlinx.coroutines.withContext(
-                        kotlinx.coroutines.Dispatchers.IO) {
-                        runCatching {
-                            val home = File(Engine.rootfs(ctx),
-                                "root/.fire-agent")
-                            Engine.installExamplePlugins(home, force = true)
-                        }
-                    }
-                    result.onSuccess {
-                        plugins = it
-                        status = "Plugin contoh terpasang: " +
-                            it.joinToString(", ") +
-                            ". Minta agent menjalankan plugin_halo."
-                    }.onFailure {
-                        status = "Plugin contoh gagal dipasang: ${it.message}"
-                    }
-                }
-            }) { Text("Pasang contoh plugin") }
-
-        }
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = {

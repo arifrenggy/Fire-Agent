@@ -904,7 +904,7 @@ class EngineTest(unittest.TestCase):
             [c["name"] for c in catalog],
             ["file_ringkas", "halo", "hitung", "json_rapi", "teks",
              "waktu"])
-        self.assertFalse(any(c["installed"] for c in catalog))
+        self.assertTrue(all(c["installed"] and c["kind"] == "skill" for c in catalog))
         # Agent install needs the approval card; rejection writes nothing.
         run = engine.Run()
         events = []
@@ -1987,7 +1987,7 @@ class SkillImportTest(unittest.TestCase):
         self.assertEqual(len(meta["sha256"]), 64)
         listing = json.loads(engine.run_tool(
             "skill", {"action": "list"}, self.run, lambda e: None))
-        self.assertEqual(listing[0]["source"], self.base + "/skill.md")
+        self.assertEqual([x for x in listing if x["name"] == "kopi-resep"][0]["source"], self.base + "/skill.md")
 
     def test_duplicate_and_bad_frontmatter(self):
         engine.run_tool("skill", {"action": "import",
