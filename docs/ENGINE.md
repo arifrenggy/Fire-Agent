@@ -7,14 +7,14 @@ bridge token, runs, tool dispatch, HTTP handler) plus the
 (redaction, YAML config, approval crypto, permissions, providers, plugin
 catalog data, UI validation, verification classification, context
 compression, tool schemas, tool-call parsing, memory review, scheduling,
-stream parsing, web fetch/extract). Modules never read engine globals; `engine.py` re-exports
+stream parsing, web fetch/extract, MCP client). Modules never read engine globals; `engine.py` re-exports
 their public names, so behavior and the agent-facing API are unchanged.
 The app installs the whole package next to `engine.py` in
 `/root/sandalwood/fire_engine/` and replaces it wholesale on update so
 stale modules cannot linger. It replaces the v0.1.0 pair of separate
 Hermes and 9Router processes and the 9Router web dashboard.
 
-Tests: `python3 -m unittest discover -s engine` (124 tests: engine
+Tests: `python3 -m unittest discover -s engine` (127 tests: engine
 behavior, per-module units, and HTTP end-to-end journeys with a scripted
 provider and real tools/approvals).
 
@@ -49,6 +49,15 @@ reads HTML (headings, paragraphs, lists, resolved links) and PDFs
 read-only, bounded by a 2 MB/20 s budget, never cached, and need no
 approval because they only fetch public pages. When every search source
 is blocked or challenged, the tool says so instead of inventing results.
+
+## MCP (0.5.1)
+
+`fire_engine/mcp.py` speaks MCP 2024-11-05 over stdio or HTTP JSON-RPC,
+without OAuth. Pengaturan > Agent & konfigurasi accepts up to five servers
+as JSON; their tools are exposed as `mcp__<server>__<tool>` and run through
+the normal tool loop. Servers are cached per settings and stay alive for
+the engine process. No auth headers, resources, or prompts; the agent
+cannot add or change servers, only the user in Pengaturan.
 
 ## Hermes TUI pathway to Android button
 

@@ -1,7 +1,9 @@
 import http.client
 import importlib.util
 import json
+import os
 import pathlib
+import sys
 import tempfile
 import threading
 import unittest
@@ -1737,6 +1739,81 @@ class WebToolsTest(unittest.TestCase):
                             for e in events))
         self.assertTrue(any(e.get("type") == "tool_result"
                             and e.get("ok") for e in events))
+
+
+MCP_STDIO_SERVER = """
+import json
+import sys
+
+
+def send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
+
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "serverInfo": {"name": "test", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": [
+            {"name": "echo", "description": "Echo text",
+             "inputSchema": {"type": "object",
+                             "properties": {"text": {"type": "string"}},
+                             "required": ["text"]}}]}})
+    elif method == "tools/call":
+        text = (message.get("params", {}).get("arguments") or {}).get(
+            "text", "")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "content": [{"type": "text", "text": "echo:" + str(text)}]}})
+"""
+
+
+class McpToolsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        script = os.path.join(self.tmp.name, "mcp_server.py")
+        with open(script, "w") as f:
+            f.write(MCP_STDIO_SERVER)
+        self.settings = {"mcpServers": json.dumps([{
+            "name": "test",
+            "command": sys.executable,
+            "args": [script],
+            "timeout": 10,
+        }])}
+
+    def test_schemas_and_call(self):
+        schemas = engine.mcp_tool_schemas(self.settings)
+        names = [t["function"]["name"] for t in schemas]
+        self.assertIn("mcp__test__echo", names)
+        self.assertEqual(
+            engine.mcp_call("mcp__test__echo", {"text": "hi"}, self.settings),
+            "echo:hi")
+
+    def test_build_tools_and_run_tool(self):
+        names = [t["function"]["name"]
+                 for t in engine.build_tools({}, self.settings)]
+        self.assertIn("mcp__test__echo", names)
+        run = engine.Run(settings=self.settings)
+        events = []
+        result = engine.run_tool("mcp__test__echo", {"text": "ok"},
+                                run, events.append)
+        self.assertEqual(result, "echo:ok")
+        self.assertTrue(any(e.get("type") == "tool_call"
+                            and e.get("name") == "mcp__test__echo"
+                            for e in events))
+
+    def test_bad_spec_yields_no_tools(self):
+        self.assertEqual(engine.mcp_tool_schemas({"mcpServers": "[1,2]"}), [])
+        self.assertEqual(engine.mcp_tool_schemas({"mcpServers": "[]"}), [])
 
 
 if __name__ == "__main__":

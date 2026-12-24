@@ -58,6 +58,7 @@ from fire_engine.tool_calls import (  # noqa: E402
 from fire_engine.tools_schema import TOOLS  # noqa: E402
 from fire_engine.vision import (  # noqa: E402
     image_attachment_paths, prepare_messages)
+from fire_engine.mcp import mcp_call, mcp_tool_schemas  # noqa: E402
 from fire_engine.web import web_extract, web_search  # noqa: E402
 from fire_engine.ui_validation import (  # noqa: E402
     ANDROID_UI_ACTIONS, ANDROID_UI_GLOBALS, _ui_coord,
@@ -68,7 +69,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -1880,6 +1881,7 @@ def build_tools(config, settings=None):
         if name == "android_ui" and settings.get("androidUiEnabled") is not True:
             continue
         tools.append(tool)
+    tools.extend(mcp_tool_schemas(settings or {}))
     return tools + plugin_tools(config)
 
 
@@ -2431,6 +2433,9 @@ def _run_tool_inner(name, args, run, emit):
         return run_android_ui(args, run, emit)
     if name.startswith("plugin_"):
         return run_plugin(name[len("plugin_"):], args, run, emit)
+    if name.startswith("mcp__"):
+        emit({"type": "tool", "text": "MCP " + name[:160]})
+        return mcp_call(name, args, run.settings)
     if name == "web_search":
         emit({"type": "tool",
               "text": "Cari: " + str(args.get("query", ""))[:120]})

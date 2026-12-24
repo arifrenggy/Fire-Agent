@@ -534,6 +534,52 @@ object AgentSettings {
         "allowCommands", "denyCommands", "pluginAllowHashes",
         "allowedDomains")
 
+    /** Validate the MCP server JSON the user pastes. Returns compact JSON. */
+    fun validateMcp(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed == "[]") return "[]"
+        val arr = try {
+            JSONArray(trimmed)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("MCP harus JSON array")
+        }
+        require(arr.length() <= 5) { "MCP maksimal 5 server" }
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i)
+                ?: throw IllegalArgumentException("MCP server ke-${i + 1} harus object")
+            val name = item.optString("name").trim().ifEmpty { "server${i + 1}" }
+            require(name.length <= 64) { "Nama server MCP maksimal 64 karakter" }
+            val clean = JSONObject().put("name", name)
+            val url = item.optString("url").trim()
+            val command = item.optString("command").trim()
+            require(url.isNotEmpty() xor command.isNotEmpty()) {
+                "Server $name butuh url atau command" }
+            if (url.isNotEmpty()) {
+                require(url.startsWith("http://") || url.startsWith("https://")) {
+                    "URL server $name harus http/https" }
+                require(url.length <= 500) { "URL server $name terlalu panjang" }
+                clean.put("url", url)
+            } else {
+                require(command.length <= 200) { "Command server $name terlalu panjang" }
+                val args = item.optJSONArray("args") ?: JSONArray()
+                require(args.length() <= 20) { "args server $name maksimal 20" }
+                val argList = JSONArray()
+                for (j in 0 until args.length()) {
+                    val a = args.optString(j)
+                    require(a.length <= 200) { "Argumen server $name terlalu panjang" }
+                    argList.put(a)
+                }
+                clean.put("command", command).put("args", argList)
+            }
+            val timeout = item.optInt("timeout", 20)
+            require(timeout in 5..300) { "timeout server $name harus 5-300 detik" }
+            clean.put("timeout", timeout)
+            out.put(clean)
+        }
+        return out.toString()
+    }
+
     /** Validate and normalize one agent-requested change. Returns the
      *  normalized string form, or throws with a user-readable reason. */
     fun validate(key: String, raw: String): String {
@@ -993,6 +1039,11 @@ class Store(c: Context) {
     var allowedDomains: String
         get() = prefs.getString("allowedDomains", "") ?: ""
         set(v) = prefs.edit().putString("allowedDomains", v).apply()
+
+    var mcpServers: String
+        get() = prefs.getString("mcpServers", "[]") ?: "[]"
+        set(v) = prefs.edit().putString("mcpServers", v).apply()
+
     /** Permanent "Selalu" grants from the approval card, one
      *  actionKey per line. Only the user's signed card decision
      *  creates these; the agent cannot write this setting. */
@@ -1088,6 +1139,7 @@ class Store(c: Context) {
             .put("denyCommands", linesJson(denyCommands))
             .put("pluginAllowHashes", linesJson(pluginAllowHashes))
             .put("allowedDomains", linesJson(allowedDomains))
+            .put("mcpServers", mcpServers)
             .put("permissionGrants", linesJson(permissionGrants))
             .put("phoneStatus", runCatching {
                 PhoneStatus.snapshot(appContext)

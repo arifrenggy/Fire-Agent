@@ -1887,6 +1887,7 @@ fun AgentConfigSettings(store: Store) {
     var deny by remember { mutableStateOf(store.denyCommands) }
     var pluginHashes by remember { mutableStateOf(store.pluginAllowHashes) }
     var domains by remember { mutableStateOf(store.allowedDomains) }
+    var mcpJson by remember { mutableStateOf(store.mcpServers) }
     var phoneInfo by remember { mutableStateOf("Status HP: memeriksa…") }
     var scheduleInfo by remember { mutableStateOf("Jadwal: memeriksa…") }
     var memoryInfo by remember { mutableStateOf("Memory: memeriksa…") }
@@ -2075,6 +2076,22 @@ fun AgentConfigSettings(store: Store) {
         field("Domain yang diizinkan permanen", domains,
             { domains = it }, singleLine = false,
             hint = "contoh: github.com")()
+        Spacer(Modifier.height(10.dp))
+    }
+    SettingsCard {
+        Spacer(Modifier.height(10.dp))
+        Text("Server MCP", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp))
+        Text("Model Context Protocol: agent memanggil tool dari server " +
+            "luar. JSON array, maksimal 5 server. Stdio: " +
+            "{\"name\":\"x\",\"command\":\"npx\",\"args\":[\"-y\",\"server\"]}. " +
+            "HTTP: {\"name\":\"y\",\"url\":\"https://...\"}. " +
+            "Tanpa auth/OAuth; jangan taruh token di command.",
+            color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        field("Server MCP (JSON)", mcpJson, { mcpJson = it },
+            singleLine = false,
+            hint = "[] atau [{\"name\":\"x\",\"url\":\"https://...\"}]")()
         Spacer(Modifier.height(10.dp))
     }
     SettingsCard {
@@ -2376,6 +2393,7 @@ fun AgentConfigSettings(store: Store) {
                 AgentSettings.validate("pluginAllowHashes", pluginHashes)
             store.allowedDomains =
                 AgentSettings.validate("allowedDomains", domains)
+            store.mcpServers = AgentSettings.validateMcp(mcpJson)
             // Report the real sync result instead of claiming the
             // config was written when the write may have failed.
             thread {
