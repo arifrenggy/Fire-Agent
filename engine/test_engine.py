@@ -288,6 +288,38 @@ class EngineTest(unittest.TestCase):
             server.shutdown(); server.server_close()
             engine.agent_loop = original
 
+    def test_models_endpoint_returns_free_first_options(self):
+        # The app's picker needs id/free flags, not just ids. This also
+        # pins that /models uses list_model_options, not the old list_models.
+        engine.TOKEN = "token-uji"
+        original = engine.list_model_options
+        engine.list_model_options = lambda provider, key: [
+            {"id": "paid", "name": "paid", "free": False, "chat": True},
+            {"id": "free", "name": "free", "free": True, "chat": True},
+        ]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("POST", "/models",
+                         body=json.dumps({"provider": "openrouter",
+                                          "key": "k"}),
+                         headers={"Content-Type": "application/json",
+                                  "X-Sandalwood-Token": "token-uji"})
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            conn.close()
+            self.assertEqual(response.status, 200)
+            self.assertEqual([m["id"] for m in payload["models"]],
+                             ["paid", "free"])
+            self.assertFalse(payload["models"][0]["free"])
+            self.assertTrue(payload["models"][1]["free"])
+        finally:
+            engine.list_model_options = original
+            server.shutdown(); server.server_close()
+
     def test_approve_without_signature_is_refused(self):
         # The audit bypass: a caller inside Ubuntu holding the bridge
         # token approves its own dangerous command. Token alone must
@@ -670,7 +702,7 @@ class EngineTest(unittest.TestCase):
                 out = engine.run_tool(
                     "terminal", {"command": "env | grep -c FIRE_AGENT_"},
                     run, lambda e: None)
-                self.assertGreaterEqual(int(out.strip()), 14)
+                self.assertGreaterEqual(int(out.splitlines()[0]), 14)
                 out = engine.run_tool(
                     "terminal",
                     {"command": "printf '%s %s %s' \"$FIRE_AGENT_MODE\" "
@@ -1594,6 +1626,34 @@ class EngineTest(unittest.TestCase):
         self.assertIn("menghapus", seen["description"])
         self.assertIn(target, seen["description"])
         self.assertTrue(_os.path.isfile(target))
+
+
+    def test_stage2_exit_code_and_stdin(self):
+        run = engine.Run()
+        out, code = engine.run_subprocess_result(
+            ["/bin/sh", "-lc", "echo halo; exit 3"], run)
+        self.assertEqual(code, 3)
+        self.assertIn("[kode keluar: 3]", out)
+        out, code = engine.run_subprocess_result(
+            ["/bin/sh", "-lc", "cat; echo selesai"], run)
+        self.assertEqual(code, 0)
+
+    def test_stage2_cache_state_and_long(self):
+        config = {"cache": {"enabled": True, "ttl_seconds": 300,
+                            "max_entries": 10}}
+        routes = [{"provider": "groq", "model": "m"}]
+        msgs = [{"role": "user", "content": "jam berapa sekarang?"}]
+        engine.cache_store(routes, msgs, "jam 9", config)
+        self.assertIsNone(engine.cache_lookup(routes, msgs, config))
+        msgs2 = [{"role": "user", "content": "apa itu fotosintesis?"}]
+        engine.cache_store(routes, msgs2, "x" * 20001, config)
+        self.assertIsNone(engine.cache_lookup(routes, msgs2, config))
+
+    def test_stage2_context_huge_short(self):
+        from fire_engine.context import compress_messages
+        msgs = [{"role": "user", "content": "x" * 200000}]
+        out = compress_messages(msgs)
+        self.assertLess(len(out[-1]["content"]), 20000)
 
 
 class _FakeResponse:

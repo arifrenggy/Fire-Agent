@@ -360,10 +360,10 @@ fun App() {
                         vertical = if (page == Page.Chat) 132.dp else 24.dp),
                 error = approvalError,
                 sending = approvalSending,
-                onDecide = { decision ->
+                onDecide = { decision, reason ->
                     approvalSending = true; approvalError = ""
                     thread {
-                        val result = Runtime.approve(ctx, id, ap.id, decision)
+                        val result = Runtime.approve(ctx, id, ap.id, decision, reason)
                         scope.launch {
                             approvalSending = false
                             if (result.isSuccess) {
@@ -392,8 +392,10 @@ fun App() {
 @Composable
 fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
                   error: String = "", sending: Boolean = false,
-                  onDecide: (ApprovalDecision) -> Unit) {
+                  onDecide: (ApprovalDecision, String) -> Unit) {
     var detail by remember(command) { mutableStateOf(false) }
+    var tellOpen by remember(command) { mutableStateOf(false) }
+    var tellReason by remember(command) { mutableStateOf("") }
     Card(modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = DangerBg),
         elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)) {
@@ -425,19 +427,41 @@ fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
                     Text(if (detail) "Tutup detail" else "Detail")
                 }
                 Spacer(Modifier.weight(1f))
-                OutlinedButton(onClick = { onDecide(ApprovalDecision.REJECT) },
+                OutlinedButton(onClick = { onDecide(ApprovalDecision.REJECT, "") },
                     enabled = !sending) { Text("Tolak") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { tellOpen = !tellOpen },
+                    enabled = !sending) {
+                    Text(if (tellOpen) "Tutup alasan"
+                         else "Tolak + beri alasan")
+                }
+            }
+            if (tellOpen) {
+                OutlinedTextField(tellReason, { tellReason = it },
+                    label = { Text("Alasan penolakan untuk agent") },
+                    placeholder = { Text("Mis. jangan hapus, pindahkan saja") },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = {
+                        onDecide(ApprovalDecision.TELL, tellReason.trim())
+                    },
+                    enabled = !sending && tellReason.isNotBlank()) {
+                    Text("Kirim penolakan + alasan")
+                }
             }
             Spacer(Modifier.height(8.dp))
             // Izin 3 tingkat (keputusan Arif): sekali saja, selalu
             // untuk tindakan yang sama, total hanya sesi chat ini.
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onDecide(ApprovalDecision.ONCE) },
+                Button(onClick = { onDecide(ApprovalDecision.ONCE, "") },
                     enabled = !sending) { Text("Sekali saja") }
-                OutlinedButton(onClick = { onDecide(ApprovalDecision.ALWAYS) },
+                OutlinedButton(onClick = { onDecide(ApprovalDecision.ALWAYS, "") },
                     enabled = !sending) { Text("Selalu") }
                 OutlinedButton(
-                    onClick = { onDecide(ApprovalDecision.SESSION_TOTAL) },
+                    onClick = { onDecide(ApprovalDecision.SESSION_TOTAL, "") },
                     enabled = !sending) { Text("Total sesi ini") }
             }
             Text("Selalu = tindakan yang sama diingat. Total sesi ini = " +
@@ -878,6 +902,12 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     var approval by ChatRunState::approval
     var requestId by ChatRunState::requestId
     var attachments by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
+    // Antrean pesan (pola queue Hermes): teks + lampiran menunggu
+    // run selesai, terkirim berurutan, bisa dibatalkan.
+    var queued by remember {
+        mutableStateOf<List<Pair<String, List<PendingAttachment>>>>(emptyList())
+    }
+    var queuedSessionId by remember { mutableStateOf<String?>(null) }
     var attachmentError by remember { mutableStateOf("") }
     var copyingAttachments by remember { mutableStateOf(false) }
     val attachLauncher = rememberLauncherForActivityResult(
@@ -893,6 +923,9 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     val current = sessions.firstOrNull { it.id == currentId }
     LaunchedEffect(currentId) {
         attachments = emptyList(); attachmentError = ""
+        if (queuedSessionId != null && queuedSessionId != currentId) {
+            queued = emptyList(); queuedSessionId = null
+        }
     }
     val listState = rememberLazyListState()
     LaunchedEffect(current?.messages?.size, streaming, timeline.size) {
@@ -903,11 +936,30 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         val session = current ?: return
         val text = input.trim()
         val pending = attachments
-        if ((text.isEmpty() && pending.isEmpty()) || working ||
-                copyingAttachments || ChatRunState.backgroundWorking) return
+        if (text.isEmpty() && pending.isEmpty()) return
         val invalid = Uploads.validationError(
             pending.size, pending.map { it.size })
         if (invalid != null) { attachmentError = invalid; return }
+        if (working || copyingAttachments ||
+                ChatRunState.backgroundWorking) {
+            val next = MessageQueue.enqueue(queued, text to pending)
+            if (next == null) {
+                attachmentError = "Antrean penuh " +
+                    "(${MessageQueue.MAX_QUEUED} pesan). Tunggu atau " +
+                    "batalkan antrean dulu."
+                return
+            }
+            queued = next; queuedSessionId = session.id
+            if (input.trim() == text) input = ""
+            if (attachments == pending) attachments = emptyList()
+            attachmentError = ""
+            return
+        }
+        startRun(session, text, pending)
+    }
+
+    fun startRun(session: ChatSession, text: String,
+                 pending: List<PendingAttachment>) {
         val background = store.backgroundMode
         Tts.stop(ctx)
         notes = emptyList(); toolCalls = emptyList(); streaming = ""
@@ -942,7 +994,9 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             }
             val sentText = Uploads.messageWithAttachmentMeta(
                 text, copied.getOrThrow())
-            input = ""; attachments = emptyList(); attachmentError = ""
+            if (input.trim() == text) input = ""
+            if (attachments == pending) attachments = emptyList()
+            attachmentError = ""
             // Persist by session id against a fresh read, so this run can
             // never overwrite sessions created while it is working.
             val history = store.appendMessage(
@@ -1089,6 +1143,16 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 onSessionsChanged()
                 // Persisted segments now live in the session itself.
                 toolCalls = emptyList(); timeline = emptyList()
+                // Antrean berikutnya terkirim berurutan di sesi sama.
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    val step = MessageQueue.next(queued)
+                    if (step != null && queuedSessionId == session.id &&
+                            current?.id == session.id) {
+                        queued = step.second
+                        if (queued.isEmpty()) queuedSessionId = null
+                        startRun(session, step.first.first, step.first.second)
+                    }
+                }
             }
         }
     }
@@ -1386,15 +1450,43 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 Text("Berhenti") }
         }
     }
+    if (queued.isNotEmpty()) {
+        Column(Modifier.fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Antrean pesan (${queued.size}) — terkirim berurutan " +
+                "setelah agent selesai", color = Dim, fontSize = 12.sp)
+            queued.forEachIndexed { index, item ->
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                    .background(Bubble)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("${index + 1}. " + item.first.ifBlank {
+                            "(${item.second.size} lampiran)" } +
+                        if (item.second.isNotEmpty() && item.first.isNotBlank())
+                            " · ${item.second.size} lampiran" else "",
+                        fontSize = 13.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        queued = MessageQueue.cancel(queued, index)
+                        if (queued.isEmpty()) queuedSessionId = null
+                    }) { Text("Batalkan") }
+                }
+            }
+        }
+    }
     Row(Modifier.fillMaxWidth().padding(14.dp),
         verticalAlignment = Alignment.CenterVertically) {
         CircleButton("＋", "Lampirkan file") {
-            if (!working && !copyingAttachments)
+            if (!copyingAttachments)
                 attachLauncher.launch(arrayOf("*/*"))
         }
         Spacer(Modifier.width(10.dp))
         OutlinedTextField(input, { input = it },
-            placeholder = { Text("Kirim pesan") },
+            placeholder = { Text(if (working ||
+                ChatRunState.backgroundWorking)
+                "Antre pesan berikutnya" else "Kirim pesan") },
             shape = RoundedCornerShape(30.dp),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = Line, unfocusedBorderColor = Line,
@@ -1404,6 +1496,17 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
         if (working) {
             CircleButton("■", "Berhenti") {
                 thread { Runtime.stop(ctx, requestId) }
+            }
+            if (input.isNotBlank() || attachments.isNotEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.size(52.dp).clip(CircleShape)
+                    .background(Ink)
+                    .clickable(enabled = current != null &&
+                        !copyingAttachments) { send() }
+                    .semantics { contentDescription = "Antrekan pesan" },
+                    contentAlignment = Alignment.Center) {
+                    Text("↑", fontSize = 22.sp, color = Color.White)
+                }
             }
         } else {
             Box(Modifier.size(52.dp).clip(CircleShape)
@@ -1421,6 +1524,16 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
 /** Model picker above the chat composer. Only connected providers are
  *  listed, then their models; the saved choice is used by the next
  *  message. Fallback is a separate section in the same picker. */
+private fun modelLabel(option: ModelOption): String =
+    if (option.free) "${option.id} · free"
+    else "${option.id} · bisa berbayar, tidak terverifikasi"
+
+@Composable
+private fun ModelOptionRow(option: ModelOption, selected: Boolean,
+                          onClick: () -> Unit) {
+    SettingsRow(if (selected) "●" else "○", modelLabel(option)) { onClick() }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
@@ -1431,7 +1544,7 @@ fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
     var fallbackMode by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf<String?>(null) }
     var modelsByProvider by remember {
-        mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+        mutableStateOf<Map<String, List<ModelOption>>>(emptyMap()) }
     var loadingProvider by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
@@ -1536,10 +1649,16 @@ fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
                                         color = Dim)
                                 }
                             }
-                            val models = modelsByProvider[provider.id]
-                                .orEmpty()
-                                .filter { query.isBlank() ||
-                                    it.contains(query, true) }
+                            val models = (modelsByProvider[provider.id]
+                                .orEmpty())
+                                .filter { model ->
+                                    query.isBlank() ||
+                                        model.id.contains(query, true) ||
+                                        modelLabel(model).contains(query, true)
+                                }
+                                .sortedWith(compareBy(
+                                    { if (it.free) 0 else 1 },
+                                    { it.id.lowercase() }))
                             if (modelsByProvider.containsKey(provider.id) &&
                                     models.isEmpty() &&
                                     loadingProvider != provider.id)
@@ -1547,24 +1666,60 @@ fun ModelPickerSheet(store: Store, onDismiss: () -> Unit,
                                     color = Dim,
                                     modifier = Modifier.padding(
                                         horizontal = 20.dp, vertical = 8.dp))
-                            models.take(60).forEach { model ->
-                                HorizontalDivider(color = Line,
-                                    modifier = Modifier.padding(start = 58.dp))
-                                SettingsRow(
-                                    if (isCurrent && model == currentModel)
-                                        "●" else "○", model) {
-                                    choose(provider, model)
+                            val freeModels = models.filter { it.free }
+                            val paidModels = models.filter { !it.free }
+                            if (freeModels.isNotEmpty()) {
+                                Text("Gratis", fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Dim,
+                                    modifier = Modifier.padding(
+                                        start = 58.dp, top = 6.dp, bottom = 2.dp))
+                                freeModels.forEach { model ->
+                                    HorizontalDivider(color = Line,
+                                        modifier = Modifier.padding(
+                                            start = 58.dp))
+                                    ModelOptionRow(
+                                        option = model,
+                                        selected = isCurrent &&
+                                            model.id == currentModel) {
+                                        choose(provider, model.id)
+                                    }
                                 }
                             }
-                            if (models.size > 60)
-                                Text("Menampilkan 60 pertama dari " +
-                                    "${models.size} model. Pakai pencarian " +
-                                    "untuk mempersempit.", color = Dim,
-                                    fontSize = 13.sp,
+                            if (paidModels.isNotEmpty()) {
+                                HorizontalDivider(color = Line,
+                                    modifier = Modifier.padding(start = 58.dp))
+                                Text("Bisa berbayar", fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Dim,
                                     modifier = Modifier.padding(
-                                        horizontal = 20.dp, vertical = 8.dp))
+                                        start = 58.dp, top = 6.dp, bottom = 2.dp))
+                                paidModels.forEach { model ->
+                                    HorizontalDivider(color = Line,
+                                        modifier = Modifier.padding(
+                                            start = 58.dp))
+                                    ModelOptionRow(
+                                        option = model,
+                                        selected = isCurrent &&
+                                            model.id == currentModel) {
+                                        choose(provider, model.id)
+                                    }
+                                }
+                            }
+                            Text("Semua model ditampilkan; gratis di atas, " +
+                                "berbayar di bawah, alfabet dalam tiap " +
+                                "kelompok.", color = Dim, fontSize = 12.sp,
+                                modifier = Modifier.padding(
+                                    start = 20.dp, top = 6.dp,
+                                    bottom = 4.dp))
                             Column(Modifier.padding(horizontal = 16.dp,
                                 vertical = 8.dp)) {
+                                Text("Model manual tetap bisa dipakai; " +
+                                    "labelnya bisa berbayar, tidak " +
+                                    "terverifikasi.", color = Dim,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(
+                                        horizontal = 16.dp, vertical = 4.dp))
                                 OutlinedTextField(manualModel,
                                     { manualModel = it },
                                     label = { Text(

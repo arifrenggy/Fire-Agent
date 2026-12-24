@@ -3,12 +3,11 @@
 Timeout defaults are supplied by the engine facade so config reloads
 and test monkeypatching of engine.http_json keep working.
 
-Free-model rule: the model picker must never show a paid model.
-Providers whose catalog mixes paid and free models are filtered
-here, in the engine, so every client sees the same free list:
-OpenRouter by zero pricing / :free suffix, Gemini by Flash/Gemma
-free-tier families, NVIDIA by a Free Endpoint allowlist, and GLM /
-Cohere by static free/trial chat lists.
+Model-picker rule: show every model from a connected provider. Free
+models sort first, paid/unknown models below. Gemini non-chat models
+are excluded. OpenRouter uses zero pricing / :free suffix, Gemini by
+Flash/Gemma free-tier families, NVIDIA by a Free Endpoint allowlist,
+and GLM / Cohere by static free/trial chat lists.
 """
 import json
 import urllib.error
@@ -42,6 +41,11 @@ NVIDIA_FREE_MODELS = [
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
     "nvidia/nemotron-3.5-bolt-e4b",
 ]
+# Groq and OpenCode do not expose a reliable free marker in every
+# response. Use :free / zero pricing when present; extend these lists
+# only with a verified free catalog. All models are still returned.
+GROQ_FREE_MODELS: list[str] = []
+OPENCODE_FREE_MODELS: list[str] = []
 
 # Display order follows 9Router's API-key provider table and is
 # locked by tests, mirrored by the Provider enum in Core.kt.
@@ -99,19 +103,26 @@ def _is_zero_price(value):
         return False
 
 
-def _openrouter_free(model):
-    if model.get("id", "").endswith(":free"):
-        return True
+def _free_from_pricing(model):
     pricing = model.get("pricing") or {}
     return (_is_zero_price(pricing.get("prompt"))
             and _is_zero_price(pricing.get("completion")))
 
 
+def _openrouter_free(model):
+    if model.get("id", "").endswith(":free"):
+        return True
+    return _free_from_pricing(model)
+
+
+def _gemini_chat(model_id):
+    name = model_id.removeprefix("models/").lower()
+    return not any(word in name for word in
+                   ("tts", "image", "embedding", "veo", "imagen"))
+
+
 def _gemini_free(model_id):
     name = model_id.removeprefix("models/").lower()
-    if any(word in name for word in
-           ("tts", "image", "embedding", "veo", "imagen", "-pro")):
-        return False
     return "flash" in name or name.startswith("gemma")
 
 
@@ -121,33 +132,83 @@ def _fetch_models(info, key):
     return [m for m in data.get("data", []) if m.get("id")]
 
 
-def list_models(provider, key):
+def _option(model_id, free, chat=True):
+    return {"id": model_id, "name": model_id,
+            "free": bool(free), "chat": bool(chat)}
+
+
+def _dedupe(options):
+    seen = set()
+    result = []
+    for option in options:
+        model_id = option["id"]
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            result.append(option)
+    return result
+
+
+def _sorted_options(options):
+    # Free group first, then paid/unknown; alphabetical inside each group.
+    return sorted(options, key=lambda o: (0 if o["free"] else 1,
+                                         o["id"].lower()))
+
+
+def list_model_options(provider, key):
+    """Return every pickable model with its free/chat flags.
+
+    Static free lists and NVIDIA's allowlist are included even when the
+    provider's /models response is unavailable or partial (other than a
+    401/403, which is a real key/connection failure). Fetched models
+    outside those lists are kept below as paid/unknown.
+    """
     info = PROVIDERS.get(provider)
     if not info or not info["base"]:
         raise GatewayError("Provider ini tidak memakai API key gateway.")
     static = info.get("static_models")
-    if static:
-        # The static list is the free filter. Still probe /models so
-        # a bad key is reported as a connection failure instead of
-        # a false "connected"; an unverified /models shape (404 and
-        # friends) falls back to the static list.
+    allow = info.get("allowlist")
+    if static or allow:
         try:
-            fetched = {m["id"] for m in _fetch_models(info, key)}
+            fetched = _fetch_models(info, key)
         except GatewayError as e:
             if e.status in (401, 403):
                 raise
-            return sorted(static)
-        known = [m for m in static if m in fetched]
-        return sorted(known or static)
+            fetched = []
+        known = list(static or []) + list(allow or [])
+        known_set = set(known)
+        options = [_option(model_id, True) for model_id in known]
+        options += [_option(m["id"], False) for m in fetched
+                    if m["id"] not in known_set]
+        return _sorted_options(_dedupe(options))
+
     models = _fetch_models(info, key)
     if provider == "openrouter":
-        ids = [m["id"] for m in models if _openrouter_free(m)]
-    elif provider == "gemini":
-        ids = [m["id"].removeprefix("models/") for m in models
-               if _gemini_free(m["id"])]
-    elif info.get("allowlist"):
-        fetched = {m["id"] for m in models}
-        ids = [m for m in info["allowlist"] if m in fetched]
+        return _sorted_options(_dedupe([
+            _option(m["id"], _openrouter_free(m)) for m in models
+        ]))
+    if provider == "gemini":
+        options = []
+        for m in models:
+            model_id = m["id"].removeprefix("models/")
+            if not _gemini_chat(model_id):
+                continue
+            options.append(_option(model_id, _gemini_free(model_id)))
+        return _sorted_options(_dedupe(options))
+
+    if provider == "groq":
+        known = set(GROQ_FREE_MODELS)
+    elif provider == "opencode":
+        known = set(OPENCODE_FREE_MODELS)
     else:
-        ids = [m["id"] for m in models]
-    return sorted(set(ids))
+        known = set()
+    return _sorted_options(_dedupe([
+        _option(m["id"], (m["id"].endswith(":free")
+                         or _free_from_pricing(m)
+                         or m["id"] in known))
+        for m in models
+    ]))
+
+
+def list_models(provider, key):
+    """Return all pickable model ids, free first, paid/unknown below."""
+    return [option["id"] for option in list_model_options(provider, key)]

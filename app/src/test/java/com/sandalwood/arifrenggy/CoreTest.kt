@@ -745,4 +745,33 @@ class CoreTest {
         assertTrue(always.contains("always"))
         assertFalse(once == always)
     }
+
+    @Test fun messageQueueOrderCancelAndLimit() {
+        var q = emptyList<String>()
+        q = MessageQueue.enqueue(q, "satu")!!
+        q = MessageQueue.enqueue(q, "dua")!!
+        q = MessageQueue.enqueue(q, "tiga")!!
+        assertEquals(listOf("satu", "dua", "tiga"), q)
+        q = MessageQueue.cancel(q, 1)
+        assertEquals(listOf("satu", "tiga"), q)
+        assertEquals(q, MessageQueue.cancel(q, 9))
+        val step = MessageQueue.next(q)!!
+        assertEquals("satu", step.first)
+        assertEquals(listOf("tiga"), step.second)
+        assertEquals(null, MessageQueue.next(emptyList<String>()))
+        var full = emptyList<Int>()
+        repeat(MessageQueue.MAX_QUEUED) {
+            full = MessageQueue.enqueue(full, it)!!
+        }
+        assertEquals(null, MessageQueue.enqueue(full, 99))
+    }
+
+    @Test fun approvalTellIsRejectionWithReason() {
+        assertEquals("tell", ApprovalDecision.TELL.wire)
+        assertFalse(ApprovalDecision.TELL.approved)
+        assertEquals(ApprovalDecision.TELL,
+            ApprovalDecision.fromWire("tell"))
+        assertTrue(ApprovalDecision.ONCE.approved)
+        assertFalse(ApprovalDecision.REJECT.approved)
+    }
 }

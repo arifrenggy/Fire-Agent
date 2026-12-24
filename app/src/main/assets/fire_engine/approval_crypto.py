@@ -93,8 +93,14 @@ def approval_message_v2(request_id, approval_id, approved, scope,
         scope or "once", content_hash or "", int(expires_at or 0))
 
 
-def approval_decision_message(request_id, approval_id, decision):
+def approval_decision_message(request_id, approval_id, decision,
+                              reason=""):
     """UI contract (Anggota 2): decision is reject|once|always|
-    session_total, signed so scope cannot be raised afterwards."""
-    return "fire-approve-v2\n%s\n%s\n%s" % (
+    session_total|tell, signed so scope cannot be raised
+    afterwards. Tell appends newline + trimmed reason."""
+    message = "fire-approve-v2\n%s\n%s\n%s" % (
         request_id, approval_id, decision)
+    reason = str(reason or "").strip()
+    if reason:
+        message += "\n" + reason
+    return message

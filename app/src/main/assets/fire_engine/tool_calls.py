@@ -5,6 +5,7 @@ policy and signed approval gates; text form gains no extra power.
 """
 import json
 import re
+import shlex
 import uuid
 
 
@@ -78,8 +79,25 @@ def normalize_tool_call(name, args):
         if canonical not in normalized:
             normalized[canonical] = value
     if name == "terminal" and isinstance(normalized.get("command"), list):
-        normalized["command"] = " ".join(
+        normalized["command"] = shlex.join(
             str(part) for part in normalized["command"])
+    # Type validation: string fields must be strings, booleans are
+    # coerced explicitly so "false" is never truthy (audit A33).
+    for key in ("command", "path", "content", "old_text", "new_text",
+                "query", "text", "url", "name", "title", "prompt"):
+        if key in normalized and normalized[key] is not None and \
+                not isinstance(normalized[key], str):
+            return name, normalized, (
+                "Argumen tool '%s' wajib teks; panggil ulang dengan "
+                "tipe yang benar." % key)
+    for key in ("replace_all",):
+        if key in normalized:
+            value = normalized[key]
+            if isinstance(value, str):
+                normalized[key] = value.strip().lower() in (
+                    "true", "1", "ya", "yes")
+            else:
+                normalized[key] = bool(value)
     for required in TOOL_REQUIRED.get(name, ()):
         value = normalized.get(required)
         if value is None or (isinstance(value, str) and not value.strip()

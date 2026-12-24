@@ -24,9 +24,10 @@ done.
   key, stored encrypted with Android Keystore; that page only connects
   accounts and shows connected status. The primary and backup models
   are picked from the small model picker above the chat composer, which
-  lists only connected providers and their free models: paid models
-  are filtered out in the engine, and trial providers (Cohere,
-  NVIDIA NIM) are labelled as trial in the app. The choice is
+  lists all models from connected providers: free models first, paid
+  or unverified models below, each labelled free or "bisa berbayar,
+  tidak terverifikasi". Trial providers (Cohere, NVIDIA NIM) keep
+  their trial limits and labels. The choice is
   saved and used by the next message, and a backup route can take over
   when the first provider hits its limit.
 - **File attachments in Chat.** The attachment button picks up to 10

@@ -231,6 +231,56 @@ class E2ETest(unittest.TestCase):
         else:
             self.fail("persetujuan masih pending sesudah keputusan sah")
 
+    def test_approval_tell_with_reason(self):
+        private_scalar = 0x1234567890ABCDEF1234567890ABCDEF12345678
+        public = engine._ec_mul(private_scalar, engine._G)
+        original_pubkey = engine.APPROVAL_PUBKEY
+        engine.APPROVAL_PUBKEY = b64url(
+            public[0].to_bytes(32, "big") + public[1].to_bytes(32, "big"))
+        self.addCleanup(setattr, engine, "APPROVAL_PUBKEY", original_pubkey)
+        status, started = self.post_json("/approval-test", {})
+        self.assertEqual(status, 200)
+        request_id = started["requestId"]
+        pending = []
+        for _ in range(50):
+            _, body = self.post_json("/approvals", {})
+            pending = [p for p in body["pending"]
+                       if p["requestId"] == request_id]
+            if pending:
+                break
+            time.sleep(0.1)
+        approval_id = pending[0]["id"]
+        # Tell without reason is refused, card stays.
+        status, _ = self.post_json("/approve", {
+            "requestId": request_id, "approvalId": approval_id,
+            "approved": False, "decision": "tell", "reason": "  ",
+            "signature": sign_approval(
+                private_scalar, engine.approval_decision_message(
+                    request_id, approval_id, "tell"))})
+        self.assertEqual(status, 400)
+        # Wrong signature (reason not signed) is refused.
+        status, _ = self.post_json("/approve", {
+            "requestId": request_id, "approvalId": approval_id,
+            "approved": False, "decision": "tell",
+            "reason": "jangan hapus file itu",
+            "signature": sign_approval(
+                private_scalar, engine.approval_decision_message(
+                    request_id, approval_id, "tell"))})
+        self.assertEqual(status, 403)
+        # Correct tell: reason signed, accepted as rejection.
+        message = engine.approval_decision_message(
+            request_id, approval_id, "tell", "jangan hapus file itu")
+        status, body = self.post_json("/approve", {
+            "requestId": request_id, "approvalId": approval_id,
+            "approved": False, "decision": "tell",
+            "reason": "jangan hapus file itu",
+            "signature": sign_approval(private_scalar, message)})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        run = engine.RUNS.get(request_id)
+        self.assertEqual(run._last_approval_reason,
+                         "jangan hapus file itu")
+
     def test_plugin_catalog_and_tool_test_endpoints(self):
         status, body = self.post_json(
             "/plugin-catalog", {"action": "list"})

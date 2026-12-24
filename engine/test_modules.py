@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.4")
+        self.assertEqual(engine.VERSION, "0.5.5")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -336,13 +336,43 @@ class ProvidersTest(unittest.TestCase):
                       {"id": "mahal", "pricing": paid}, {}]}
         ).encode())
         try:
-            # Paid OpenRouter models never reach the picker.
+            # All OpenRouter models are shown; :free/zero price first,
+            # paid/unknown below. Here a:free is free by suffix, b is
+            # free by zero pricing, and mahal is paid.
             self.assertEqual(
-                providers.list_models("openrouter", "k"), ["a:free", "b"])
+                providers.list_models("openrouter", "k"),
+                ["a:free", "b", "mahal"])
+            options = providers.list_model_options("openrouter", "k")
+            self.assertEqual([o["id"] for o in options],
+                             ["a:free", "b", "mahal"])
+            self.assertTrue(options[0]["free"])
+            self.assertTrue(options[1]["free"])
+            self.assertFalse(options[2]["free"])
         finally:
             providers.http_json = original
         with self.assertRaises(providers.GatewayError):
             providers.list_models("antigravity", "")
+
+    def test_groq_and_opencode_show_all_models(self):
+        self._fake_models({"data": [{"id": "b"}, {"id": "a:free"}]})
+        self.assertEqual(providers.list_models("groq", "k"),
+                         ["a:free", "b"])
+        self.assertEqual(providers.list_models("opencode", "k"),
+                         ["a:free", "b"])
+
+    def test_glm_static_free_with_paid_extras(self):
+        self._fake_models({"data": [
+            {"id": "glm-4.7-flash"},
+            {"id": "glm-4.5-flash"},
+            {"id": "glm-4.6v-flash"},
+            {"id": "glm-4.6"},
+        ]})
+        options = providers.list_model_options("glm", "k")
+        self.assertEqual([o["id"] for o in options],
+                         ["glm-4.5-flash", "glm-4.6v-flash",
+                          "glm-4.7-flash", "glm-4.6"])
+        self.assertTrue(all(o["free"] for o in options[:3]))
+        self.assertFalse(options[3]["free"])
 
     def _fake_models(self, payload):
         class FakeResponse(io.BytesIO):
@@ -357,7 +387,7 @@ class ProvidersTest(unittest.TestCase):
             json.dumps(payload).encode())
         self.addCleanup(setattr, providers, "http_json", original)
 
-    def test_gemini_only_free_flash_and_gemma(self):
+    def test_gemini_free_first_paid_chat_and_no_non_chat(self):
         self._fake_models({"data": [
             {"id": "models/gemini-2.5-flash"},
             {"id": "models/gemini-2.5-flash-lite"},
@@ -369,16 +399,26 @@ class ProvidersTest(unittest.TestCase):
         ]})
         self.assertEqual(providers.list_models("gemini", "k"), [
             "gemini-2.5-flash", "gemini-2.5-flash-lite",
-            "gemma-3-4b-it"])
+            "gemma-3-4b-it", "gemini-2.5-pro"])
+        options = providers.list_model_options("gemini", "k")
+        self.assertEqual([o["id"] for o in options[:3]],
+                         ["gemini-2.5-flash", "gemini-2.5-flash-lite",
+                          "gemma-3-4b-it"])
+        self.assertFalse(options[3]["free"])
+        self.assertTrue(all(o["chat"] for o in options))
 
-    def test_nvidia_only_free_endpoint_allowlist(self):
+    def test_nvidia_free_allowlist_first_paid_extras(self):
         self._fake_models({"data": [
             {"id": "openai/gpt-oss-20b"},
             {"id": "z-ai/glm-5.3-flash"},
             {"id": "model-berbayar/tanpa-tanda-free"},
         ]})
-        self.assertEqual(providers.list_models("nvidia", "k"), [
-            "openai/gpt-oss-20b", "z-ai/glm-5.3-flash"])
+        self.assertEqual(providers.list_models("nvidia", "k"),
+                         sorted(providers.NVIDIA_FREE_MODELS, key=str.lower)
+                         + ["model-berbayar/tanpa-tanda-free"])
+        options = providers.list_model_options("nvidia", "k")
+        self.assertTrue(all(o["free"] for o in options[:-1]))
+        self.assertFalse(options[-1]["free"])
 
     def test_glm_and_cohere_static_free_lists(self):
         # /models shape unverified: a 404 probe falls back to the
@@ -671,3 +711,20 @@ class Stage1StrictPolicyTest(unittest.TestCase):
             self.assertNotIn("rahasia", out)
             self.assertNotIn("pass@", out)
             self.assertIn("disembunyikan", out, sample)
+
+
+
+class Stage2ToolCallTest(unittest.TestCase):
+    def test_command_list_quoting_and_types(self):
+        from fire_engine.tool_calls import normalize_tool_call
+        _, args, err = normalize_tool_call(
+            "terminal", {"command": ["echo", "a b; rm -rf /"]})
+        self.assertEqual(err, "")
+        self.assertIn("'a b; rm -rf /'", args["command"])
+        _, _, err = normalize_tool_call(
+            "read_file", {"path": 123})
+        self.assertIn("wajib teks", err)
+        _, args, _ = normalize_tool_call(
+            "edit_file", {"path": "a", "old_text": "x",
+                          "new_text": "y", "replace_all": "false"})
+        self.assertFalse(args["replace_all"])

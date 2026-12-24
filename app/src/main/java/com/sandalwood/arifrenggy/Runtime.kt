@@ -22,6 +22,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 data class InstallStep(val label: String, var state: String = "menunggu")
+data class ModelOption(val id: String, val free: Boolean)
 data class InstallState(
     val running: Boolean = false,
     val steps: List<InstallStep> = defaultSteps(),
@@ -491,14 +492,24 @@ object Runtime {
         return JSONObject(text)
     }
 
-    fun fetchModels(c: Context, provider: String, key: String): Result<List<String>> =
+    fun fetchModels(c: Context, provider: String, key: String): Result<List<ModelOption>> =
         runCatching {
             if (!startEngine(c) {}) error("Mesin belum jalan")
             val r = post(c, "/models",
                 JSONObject().put("provider", provider).put("key", key))
             if (r.has("error")) error(r.getString("error"))
             val arr = r.getJSONArray("models")
-            List(arr.length()) { arr.getString(it) }
+            List(arr.length()) { i ->
+                val item = arr.get(i)
+                if (item is JSONObject) {
+                    val o = item as JSONObject
+                    ModelOption(o.getString("id"), o.optBoolean("free", false))
+                } else {
+                    // Older engine builds return plain ids; show them as
+                    // paid/unknown until the app and engine versions match.
+                    ModelOption(item.toString(), false)
+                }
+            }
         }
 
     fun approve(c: Context, requestId: String, approvalId: String,
@@ -510,12 +521,16 @@ object Runtime {
      *  kirim tidak boleh hilang diam-diam. Ditandatangani kunci
      *  Keystore; lingkup izin ikut ditandatangani (v2). */
     fun approve(c: Context, requestId: String, approvalId: String,
-                decision: ApprovalDecision): Result<Unit> = runCatching {
-        val r = post(c, "/approve", JSONObject().put("requestId", requestId)
+                decision: ApprovalDecision,
+                reason: String = ""): Result<Unit> = runCatching {
+        val body = JSONObject().put("requestId", requestId)
             .put("approvalId", approvalId).put("approved", decision.approved)
             .put("decision", decision.wire)
-            .put("signature",
-                ApprovalKey.sign(requestId, approvalId, decision)))
+        if (decision == ApprovalDecision.TELL)
+            body.put("reason", reason.trim())
+        body.put("signature", ApprovalKey.sign(
+            requestId, approvalId, decision, reason))
+        val r = post(c, "/approve", body)
         if (r.has("error")) error(r.getString("error"))
         Unit
     }

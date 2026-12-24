@@ -14,7 +14,7 @@ The app installs the whole package next to `engine.py` in
 stale modules cannot linger. It replaces the v0.1.0 pair of separate
 Hermes and 9Router processes and the 9Router web dashboard.
 
-Tests: `python3 -m unittest discover -s engine` (131 tests: engine
+Tests: `python3 -m unittest discover -s engine` (134 tests: engine
 behavior, per-module units, and HTTP end-to-end journeys with a scripted
 provider and real tools/approvals).
 
@@ -98,7 +98,7 @@ dependency or audio file; Markdown/link syntax is stripped first.
 | Stop current run | Stop button in the composer |
 | New session | New chat button and drawer |
 | Session list / resume | Drawer saved chats with search |
-| Model picker | Small picker above the chat composer; only connected providers, then their models; primary and fallback sections |
+| Model picker | Small picker above the chat composer; only connected providers, then all their models (free first, paid/unknown below with labels); primary and fallback sections |
 | Provider setup | Pengaturan > Provider, native form; account connection and connected status only |
 | Approve / deny command | Compact approval pop-up at the bottom of the screen (above the composer in Chat, also in Terminal/Settings); summary, Detail for the full command, Reject / once / always (same action) / total (this session only); notification Approve (once) and Reject buttons |
 | Terminal tool output | Collapsible tool cards in chat (collapsed by default; Command/Output copy is a redacted summary capped at 300/600 characters), full PTY in the Terminal opened from the chat three-dot menu |

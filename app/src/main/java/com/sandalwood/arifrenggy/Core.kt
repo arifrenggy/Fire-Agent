@@ -107,17 +107,17 @@ object Sessions {
 }
 
 enum class Provider(val id: String, val label: String, val needsKey: Boolean, val hint: String) {
-    OpenRouter("openrouter", "OpenRouter", true, "API key dari openrouter.ai/keys. Hanya model gratis yang tampil di model picker."),
+    OpenRouter("openrouter", "OpenRouter", true, "API key dari openrouter.ai/keys. Semua model ditampilkan; gratis di atas, berbayar di bawah."),
     Glm("glm", "GLM (Z AI)", true,
-        "API key dari z.ai. Hanya model Flash gratis yang tampil: glm-4.7-flash, glm-4.5-flash, glm-4.6v-flash."),
+        "API key dari z.ai. Model Flash gratis di atas; model lain di bawah."),
     Gemini("gemini", "Gemini", true,
-        "API key dari Google AI Studio, tanpa billing untuk tingkat gratis. Hanya model Flash dan Gemma gratis yang tampil."),
-    Groq("groq", "Groq", true, "API key dari console.groq.com"),
+        "API key dari Google AI Studio, tanpa billing untuk tingkat gratis. Semua model chat; Flash/Gemma gratis di atas, Pro/bayar di bawah."),
+    Groq("groq", "Groq", true, "API key dari console.groq.com. Semua model ditampilkan; gratis yang diketahui di atas."),
     Cohere("cohere", "Cohere", true,
-        "Trial key Cohere: gratis terbatas dan hanya untuk non-komersial, bukan produksi."),
+        "Trial key Cohere: gratis terbatas dan hanya untuk non-komersial, bukan produksi. Model trial gratis di atas; model lain di bawah."),
     Nvidia("nvidia", "NVIDIA NIM", true,
-        "API key dari build.nvidia.com, perlu verifikasi nomor HP. Trial: hanya model Free Endpoint yang tampil."),
-    OpenCode("opencode", "OpenCode", true, "API key OpenCode Zen dari opencode.ai/auth"),
+        "API key dari build.nvidia.com, perlu verifikasi nomor HP. Free Endpoint di atas; model lain di bawah."),
+    OpenCode("opencode", "OpenCode", true, "API key OpenCode Zen dari opencode.ai/auth. Semua model ditampilkan; gratis yang diketahui di atas."),
     Antigravity("antigravity", "Antigravity", false,
         "Login akun Google lewat Terminal dengan perintah agy. Gateway belum bisa memakai tokennya, jadi model chat memakai provider lain dulu."),
 }
@@ -379,18 +379,36 @@ object Dangerous {
 /** Keputusan persetujuan pengguna (keputusan Arif 2026-12-23).
  *  Kontrak ke engine (usulan anggota 2, diselaraskan koordinator):
  *  POST /approve {requestId, approvalId, approved, decision, signature}
- *  decision salah satu "reject" | "once" | "always" | "session_total";
- *  approved = decision != "reject". Tanda tangan mencakup decision
+ *  decision salah satu "reject" | "tell" | "once" | "always" |
+ *  "session_total"; approved hanya untuk once/always/session_total.
+ *  "tell" = ditolak sambil memberi alasan (field "reason", pola
+ *  approval tell Hermes) yang diteruskan engine ke agent.
+ *  Tanda tangan mencakup decision
  *  (lihat ApprovalKey.message) agar lingkup izin tidak bisa diubah
  *  di tengah jalan. */
 enum class ApprovalDecision(val wire: String) {
-    REJECT("reject"), ONCE("once"), ALWAYS("always"),
+    REJECT("reject"), TELL("tell"), ONCE("once"), ALWAYS("always"),
     SESSION_TOTAL("session_total");
-    val approved: Boolean get() = this != REJECT
+    val approved: Boolean get() =
+        this == ONCE || this == ALWAYS || this == SESSION_TOTAL
     companion object {
         fun fromWire(wire: String): ApprovalDecision =
             entries.firstOrNull { it.wire == wire } ?: REJECT
     }
+}
+
+/** Antrean pesan composer (pola queue Hermes): saat agent bekerja,
+ *  pesan berikutnya antre dan terkirim berurutan; tiap antrean bisa
+ *  dibatalkan sebelum terkirim. Logika murni agar bisa diuji. */
+object MessageQueue {
+    const val MAX_QUEUED = 10
+    fun <T> enqueue(queue: List<T>, item: T): List<T>? =
+        if (queue.size >= MAX_QUEUED) null else queue + item
+    fun <T> cancel(queue: List<T>, index: Int): List<T> =
+        if (index in queue.indices)
+            queue.filterIndexed { i, _ -> i != index } else queue
+    fun <T> next(queue: List<T>): Pair<T, List<T>>? =
+        queue.firstOrNull()?.let { it to queue.drop(1) }
 }
 
 enum class ApiKeyStatus { MISSING, OK, UNREADABLE }
@@ -489,6 +507,13 @@ object ApprovalKey {
     fun sign(requestId: String, approvalId: String,
              decision: ApprovalDecision): String =
         signMessage(message(requestId, approvalId, decision))
+
+    /** Tell binds the reason into the signature too, so the words
+     *  the agent receives are the words the user typed. */
+    fun sign(requestId: String, approvalId: String,
+             decision: ApprovalDecision, reason: String): String =
+        signMessage(message(requestId, approvalId, decision) +
+            if (reason.isBlank()) "" else "\n" + reason.trim())
 
     private fun signMessage(msg: String): String {
         val signer = Signature.getInstance("SHA256withECDSA")

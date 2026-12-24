@@ -49,7 +49,8 @@ from fire_engine.permissions import (  # noqa: E402
     network_domain_allowed, normalize_setting, sanitize_settings)
 from fire_engine.plugin_catalog import (  # noqa: E402
     PLUGIN_CATALOG, _catalog_source, catalog_entry)
-from fire_engine.providers import PROVIDERS, GatewayError, list_models  # noqa: E402
+from fire_engine.providers import (  # noqa: E402
+    PROVIDERS, GatewayError, list_model_options, list_models)
 from fire_engine.providers import http_json as _http_json_impl  # noqa: E402
 from fire_engine.redaction import _SECRET_PATTERNS, redact_log  # noqa: E402
 from fire_engine.scheduling import (_parse_run_at, cron_next,
@@ -73,7 +74,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.4"
+VERSION = "0.5.5"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -174,7 +175,7 @@ DEFAULT_CONFIG = {
     "timeouts": {"tool_seconds": 180, "approval_seconds": 600,
                  "provider_seconds": 120},
     "agent": {"max_steps": 24},
-    "cache": {"enabled": True, "ttl_seconds": 3600, "max_entries": 100},
+    "cache": {"enabled": True, "ttl_seconds": 300, "max_entries": 100},
     "plugins": {"enabled": True},
     "memory": {"auto_review": True},
 }
@@ -561,11 +562,27 @@ def _cache_key(routes, messages):
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+_CACHE_STATE_RE = re.compile(
+    r"\b(jam berapa|tanggal berapa|hari apa|sekarang jam|"
+    r"baterai|battery|isi file|status|terbaru|hari ini|"
+    r"what time|current|latest|today)\b", re.I)
+
+
+def _cache_blocked(messages):
+    for message in reversed(messages or []):
+        if message.get("role") == "user":
+            return bool(_CACHE_STATE_RE.search(
+                str(message.get("content") or "")))
+    return False
+
+
 def cache_lookup(routes, messages, config):
     cache = config.get("cache", {})
     if not cache.get("enabled") or cache.get("ttl_seconds", 0) <= 0:
         return None
     if any(m.get("role") == "tool" for m in messages):
+        return None
+    if _cache_blocked(messages):
         return None
     key = _cache_key(routes, messages)
     with _CACHE_LOCK:
@@ -587,6 +604,8 @@ def cache_store(routes, messages, text, config):
     if not cache.get("enabled") or not text or cache.get("max_entries", 0) <= 0:
         return
     if any(m.get("role") == "tool" for m in messages):
+        return
+    if _cache_blocked(messages) or len(text) > 20000:
         return
     key = _cache_key(routes, messages)
     with _CACHE_LOCK:
@@ -644,7 +663,10 @@ def save_session(run, request, status, final_text=""):
             "routes": [{"provider": r.get("provider"), "model": r.get("model")}
                        for r in request.get("routes") or []],
             "messages": _redact_value(sanitize_settings(
-                request.get("messages") or [])),
+                list(request.get("messages") or []) + (
+                    [{"role": "assistant",
+                      "content": redact_log(final_text or "")[:20000]}]
+                    if final_text else []))),
             "finalText": redact_log(final_text or "")[:20000],
             "events": [redact_log(e)[:500] for e in run.events[-50:]],
         }
@@ -670,6 +692,16 @@ def load_session(session_id):
             return json.load(f)
     except Exception:
         return None
+
+
+def _atomic_write_text(path, text):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp." + uuid.uuid4().hex[:8]
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _write_if_changed(path, text):
@@ -845,7 +877,7 @@ def sync_config_mirror(settings, config):
 # chat (bounded), so a restart does not erase where work stood. The
 # file lives in the protected .fire-agent folder; only this tool
 # writes it, and secrets are redacted before storage.
-_MEMORY_LOCK = threading.Lock()
+_MEMORY_LOCK = threading.RLock()
 _SCHEDULE_LOCK = threading.Lock()
 
 
@@ -903,7 +935,7 @@ def save_memory(memory):
     memory["updatedAt"] = int(time.time())
     with _MEMORY_LOCK:
         os.makedirs(os.path.dirname(MEMORY_PATH) or ".", exist_ok=True)
-        tmp = MEMORY_PATH + ".tmp"
+        tmp = MEMORY_PATH + ".tmp." + uuid.uuid4().hex[:8]
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(memory, f, ensure_ascii=False, indent=2)
         os.replace(tmp, MEMORY_PATH)
@@ -927,6 +959,13 @@ def memory_context():
 
 def run_memory(args):
     action = str(args.get("action", "get")).lower()
+    if action in ("set_task", "add_note", "clear"):
+        with _MEMORY_LOCK:
+            return _run_memory_locked(args, action)
+    return _run_memory_locked(args, action)
+
+
+def _run_memory_locked(args, action):
     memory = load_memory()
     if action == "get":
         return json.dumps(memory, ensure_ascii=False, indent=2)
@@ -981,15 +1020,22 @@ def load_schedules():
             data = json.load(f)
         if isinstance(data, list):
             return [s for s in data if isinstance(s, dict)]
+    except FileNotFoundError:
+        return []
     except Exception:
-        pass
+        # Corrupt schedules must not be silently overwritten by the
+        # next save: quarantine a copy first (audit A14).
+        try:
+            os.replace(SCHEDULES_PATH, SCHEDULES_PATH + ".bak")
+        except Exception:
+            pass
     return []
 
 
 def save_schedules(schedules):
     with _SCHEDULE_LOCK:
         os.makedirs(os.path.dirname(SCHEDULES_PATH) or ".", exist_ok=True)
-        tmp = SCHEDULES_PATH + ".tmp"
+        tmp = SCHEDULES_PATH + ".tmp." + uuid.uuid4().hex[:8]
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(schedules, f, ensure_ascii=False, indent=2)
         os.replace(tmp, SCHEDULES_PATH)
@@ -1366,9 +1412,12 @@ def run_process(args, run, emit):
             return "Proses tidak ditemukan di registry: " + key
         if action == "log":
             try:
-                with open(entry.get("logPath", ""), encoding="utf-8",
-                          errors="replace") as f:
-                    return f.read()[-8000:] or "(log kosong)"
+                path = entry.get("logPath", "")
+                size = os.path.getsize(path)
+                with open(path, "rb") as f:
+                    f.seek(max(0, size - 8000))
+                    return f.read().decode(
+                        "utf-8", "replace") or "(log kosong)"
             except Exception as e:
                 return "Log tidak terbaca: %s" % e
         result = _stop_process_entry(entry)
@@ -1413,6 +1462,11 @@ def run_process(args, run, emit):
         os.makedirs(run.workspace, exist_ok=True)
         entry_id = uuid.uuid4().hex[:12]
         log_path = os.path.join(PROCESS_LOG_DIR, name + ".log")
+        try:
+            if os.path.getsize(log_path) > 1048576:
+                os.replace(log_path, log_path + ".1")
+        except Exception:
+            pass
         try:
             log_file = open(log_path, "ab")
             proc = subprocess.Popen(
@@ -1889,7 +1943,9 @@ def run_checkpoint(args, run, emit):
     try:
         if meta.get("existed") is True:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            shutil.copyfile(os.path.join(folder, "file"), path)
+            _restore_tmp = path + ".tmp." + uuid.uuid4().hex[:8]
+            shutil.copyfile(os.path.join(folder, "file"), _restore_tmp)
+            os.replace(_restore_tmp, path)
         elif meta.get("existed") is False:
             if os.path.isfile(path):
                 os.remove(path)
@@ -2090,13 +2146,14 @@ class Run:
             return False, True
         return slot[1], False
 
-    def decide(self, approval_id, approved, scope="once"):
+    def decide(self, approval_id, approved, scope="once", reason=""):
         slot = self.approvals.get(approval_id)
         if slot:
             slot[1] = bool(approved)
             slot[2] = scope if scope in (
                 "once", "always", "session_total") else "once"
             self._last_approval_scope = slot[2]
+            self._last_approval_reason = str(reason or "").strip()[:2000]
             # Leave the pending registry at once, so an app poll in
             # the gap before wait_approval wakes cannot resurrect a
             # dialog the user just answered.
@@ -2312,7 +2369,12 @@ def ask_approval(run, emit, description, log_description=None,
               "text": "Waktu persetujuan habis; tidak dijalankan."})
         return ("Waktu persetujuan habis; tidak dijalankan. "
                 "Tanyakan pengguna lagi bila ini masih perlu.")
+    reason = getattr(run, "_last_approval_reason", "")
     log_approval("ditolak atau dihentikan")
+    if reason:
+        return ("Pengguna menolak dengan alasan: %s. Jangan jalankan "
+                "tindakan itu; sesuaikan rencana dengan alasan "
+                "pengguna dan jelaskan pilihan lain." % reason)
     return "Pengguna menolak. Jangan jalankan; jelaskan pilihan lain."
 
 
@@ -2380,9 +2442,12 @@ def run_subprocess_result(argv, run, input_text=None, env_extra=None):
     timeout = run.config["timeouts"]["tool_seconds"]
     try:
         os.makedirs(run.workspace, exist_ok=True)
+        if run.stopped.is_set():
+            return "Dihentikan pengguna.", None
         proc = subprocess.Popen(
             argv, cwd=run.workspace, env=build_tool_env(run, env_extra),
-            stdin=subprocess.PIPE if input_text is not None else None,
+            stdin=(subprocess.PIPE if input_text is not None
+                   else subprocess.DEVNULL),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, start_new_session=True)
         run.process = proc
@@ -2393,13 +2458,22 @@ def run_subprocess_result(argv, run, input_text=None, env_extra=None):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except Exception:
                 proc.kill()
-            proc.communicate()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                for stream in (proc.stdout, proc.stdin):
+                    try:
+                        if stream:
+                            stream.close()
+                    except Exception:
+                        pass
             return ("Perintah melewati batas %d detik dan dihentikan."
                     % timeout, None)
         if run.stopped.is_set():
             return "Dihentikan pengguna.", proc.returncode
-        return (((out or "").strip()
-                 or f"(selesai, kode keluar {proc.returncode})")[-8000:],
+        body = ((out or "").strip())[-7800:]
+        return ((body + "\n" if body else "")
+                + "[kode keluar: %s]" % proc.returncode,
                 proc.returncode)
     except Exception as e:
         return f"Gagal menjalankan: {e}", None
@@ -2658,8 +2732,7 @@ def _run_tool_inner(name, args, run, emit):
         make_checkpoint(run, resolved)
         try:
             os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
-            with open(resolved, "w", encoding="utf-8") as f:
-                f.write(content)
+            _atomic_write_text(resolved, content)
             record_edit(run, resolved)
             return ("Tertulis: " + resolved + ". Verifikasi wajib: baca "
                     "ulang file ini dan jalankan uji/build/curl yang "
@@ -2698,10 +2771,9 @@ def _run_tool_inner(name, args, run, emit):
                     "diubah." % (count, resolved))
         make_checkpoint(run, resolved)
         try:
-            with open(resolved, "w", encoding="utf-8") as f:
-                f.write(content.replace(
-                    old_text, new_text,
-                    -1 if args.get("replace_all") else 1))
+            _atomic_write_text(resolved, content.replace(
+                old_text, new_text,
+                -1 if args.get("replace_all") else 1))
         except Exception as e:
             return f"Gagal mengedit: {e}"
         record_edit(run, resolved)
@@ -2859,9 +2931,13 @@ def run_tool(name, args, run, emit):
     emit({"type": "tool_call", "id": call_id, "name": name,
           "summary": summary})
     started = time.time()
-    result = arg_error or _run_tool_inner(name, args, run, emit)
+    try:
+        result = arg_error or _run_tool_inner(name, args, run, emit)
+    except Exception as e:
+        result = "Gagal menjalankan tool %s: %s" % (name, e)
     text = str(result or "")
-    failed = text.startswith((
+    _exit = re.search(r"\[kode keluar: (-?\d+)\]\s*$", text)
+    failed = bool(_exit and _exit.group(1) != "0") or text.startswith((
         "Gagal", "Pengguna menolak", "Waktu persetujuan habis",
         "Tool tidak dikenal", "Perintah ini ada di daftar larangan",
         "Jalur terlindungi", "Argumen wajib", "Argumen tool",
@@ -3418,7 +3494,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/models":
             try:
-                self.send_json({"models": list_models(
+                self.send_json({"models": list_model_options(
                     request.get("provider", ""), request.get("key", ""))})
             except GatewayError as e:
                 self.send_json({"error": str(e)}, 502)
@@ -3434,11 +3510,16 @@ class Handler(BaseHTTPRequestHandler):
             # session_total, signed over fire-approve-v2 message.
             decision = request.get("decision")
             if decision not in ("reject", "once", "always",
-                                "session_total"):
+                                "session_total", "tell"):
                 # Older body shape fallback, scope once only.
                 decision = ("once" if request.get("approved")
                             else "reject")
-            approved = decision != "reject"
+            reason = str(request.get("reason") or "").strip()
+            if decision == "tell" and not reason:
+                self.send_json({"ok": False,
+                                "error": "tell wajib berisi alasan"}, 400)
+                return
+            approved = decision not in ("reject", "tell")
             scope = decision if approved else "once"
             with _PENDING_LOCK:
                 pending = dict(PENDING_APPROVALS.get(approval_id) or {})
@@ -3452,13 +3533,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             signed = verify_approval_signature(
                 approval_decision_message(
-                    request_id, approval_id, decision),
+                    request_id, approval_id, decision,
+                    reason if decision == "tell" else ""),
                 request.get("signature", ""))
             if not signed:
                 self.send_json({"ok": False, "error": "tanda tangan tidak valid"}, 403)
                 return
             run = RUNS.get(request_id)
-            ok = bool(run and run.decide(approval_id, approved, scope))
+            ok = bool(run and run.decide(
+                approval_id, approved, scope,
+                reason if decision == "tell" else ""))
             self.send_json({"ok": ok})
             return
         if self.path == "/approvals":

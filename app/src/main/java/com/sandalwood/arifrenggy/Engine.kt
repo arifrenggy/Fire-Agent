@@ -20,7 +20,7 @@ object Engine {
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
     const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
     const val BASE_PACKAGES = "fish nano curl wget ca-certificates git unzip zip procps iproute2 gnupg python3"
-    const val ENGINE_VERSION = "0.5.4"
+    const val ENGINE_VERSION = "0.5.5"
     @Volatile var installCancelled = false
 
     /** fire_engine package modules installed next to engine.py (0.4.3
@@ -391,6 +391,17 @@ object Engine {
           disimpan bertahap selama run berjalan, jadi teks dan
           kartu yang sudah tampil tidak hilang kalau aplikasi mati
           di tengah jalan.
+        - Model picker semua model 0.5.5: picker kini menampilkan
+          semua model provider terhubung. Gratis di atas,
+          berbayar/tidak terverifikasi di bawah, dengan label
+          "free" atau "bisa berbayar, tidak terverifikasi". OpenRouter
+          memakai harga nol atau :free; Gemini memakai Flash/Gemma
+          gratis dan model chat berbayar, sedangkan non-chat
+          (tts/image/embedding/veo/imagen) tetap tidak muncul.
+          GLM/Cohere memakai list static free/trial dan sisanya di
+          bawah; NVIDIA memakai allowlist Free Endpoint dan sisanya
+          di bawah; Groq/OpenCode menampilkan semua model dengan
+          gratis yang diketahui di atas. Versi 0.5.5 / versionCode 37.
         - Provider, model picker, upload, approval pop-up 0.4.6:
           Pengaturan > Provider hanya menyambungkan akun dan
           menampilkan status terhubung. Model utama dan model
