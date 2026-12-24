@@ -112,8 +112,9 @@ done.
   The agent reads real battery, RAM, storage, and network status
   (`phone_status` tool, `/root/.fire-agent/phone_status.json`; data
   quota is not exposed by Android and is reported unknown), sends
-  Android notifications with the `notify` tool, creates recurring
-  schedules (interval or daily time, after your approval) that run in
+  Android notifications with the `notify` tool, creates schedules
+  (interval, daily time, five-field cron, or one-shot, with up to
+  three retries, after your approval) that run in
   a new session and report by notification, and keeps cross-session
   working memory (`memory` tool) injected into every chat.
   Notifications never stack stale: one fixed id per kind, approval
@@ -132,6 +133,27 @@ done.
   apps — every action except status asks your approval card first,
   and password fields are never read or typed into.
 
+- **Web search and page reading.** The `web_search` tool queries
+  public SearXNG endpoints and DuckDuckGo and returns numbered
+  titles, URLs, and snippets; `web_extract` reads a public page or
+  PDF as clean text. Both are read-only, bounded in size and time,
+  and never cached. When every search source is blocked, the tool
+  says so instead of inventing results.
+- **MCP servers you add yourself.** Pengaturan > Agent & konfigurasi
+  accepts up to five MCP servers as JSON (stdio or HTTP, no OAuth).
+  Their tools appear to the agent as `mcp__<server>__<tool>` and run
+  through the same tool loop and approval rules. Only you can add or
+  change servers; the agent cannot.
+- **Subagent delegation.** `delegate_task` hands a side job to an
+  isolated subagent with a fresh context, a subset of tools, and its
+  own step limit. It cannot delegate again, and its commands still
+  stop at your approval card.
+- **Skills from a URL, voice answers.** A `SKILL.md` can be imported
+  from a public https link (GitHub links included) after your
+  approval card; the source URL and hash are stored with it, and
+  private or loopback addresses are refused. With the "Bacakan
+  jawaban" switch on, Android text-to-speech reads the final answer
+  aloud with the device voice; nothing is sent anywhere.
 - **Visible tool calls.** Every tool the agent really calls shows
   as a card in chat (name, argument summary, running/done/failed
   status, short result), interleaved with the agent's text in the
