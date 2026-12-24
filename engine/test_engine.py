@@ -2,6 +2,7 @@ import http.client
 import importlib.util
 import json
 import os
+os.environ["FIRE_AGENT_ALLOW_PRIVATE_WEB"] = "1"
 import pathlib
 import sys
 import tempfile
@@ -1876,8 +1877,17 @@ class McpToolsTest(unittest.TestCase):
         self.assertIn("mcp__test__echo", names)
         run = engine.Run(settings=self.settings)
         events = []
-        result = engine.run_tool("mcp__test__echo", {"text": "ok"},
-                                run, events.append)
+        seen = {}
+        original = engine.ask_approval
+        engine.ask_approval = (
+            lambda run, emit, description, **kw:
+            seen.setdefault("description", description) and None)
+        try:
+            result = engine.run_tool("mcp__test__echo", {"text": "ok"},
+                                    run, events.append)
+        finally:
+            engine.ask_approval = original
+        self.assertEqual(seen["description"], "MCP: mcp__test__echo")
         self.assertEqual(result, "echo:ok")
         self.assertTrue(any(e.get("type") == "tool_call"
                             and e.get("name") == "mcp__test__echo"

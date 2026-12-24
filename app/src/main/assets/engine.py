@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.21"
+VERSION = "0.5.22"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2761,6 +2761,9 @@ def _run_tool_inner(name, args, run, emit):
         return run_plugin(name[len("plugin_"):], args, run, emit)
     if name.startswith("mcp__"):
         emit({"type": "tool", "text": "MCP " + name[:160]})
+        refusal = ask_approval(run, emit, "MCP: " + name)
+        if refusal:
+            return refusal
         return mcp_call(name, args, run.settings)
     if name == "delegate_task":
         emit({"type": "tool",

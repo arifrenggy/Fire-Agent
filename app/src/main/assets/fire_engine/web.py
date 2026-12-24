@@ -467,6 +467,19 @@ def web_extract(url, max_chars=MAX_TEXT_CHARS, timeout=DEFAULT_TIMEOUT):
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         return "URL harus mulai dengan http:// atau https://."
+    import ipaddress, os, urllib.parse
+    if os.environ.get("FIRE_AGENT_ALLOW_PRIVATE_WEB") == "1":
+        pass
+    else:
+        host = urllib.parse.urlparse(url).hostname or ""
+        if host in ("localhost",) or host.endswith(".local"):
+            return "Alamat privat diblokir: " + host
+        try:
+            if ipaddress.ip_address(host).is_private or \
+                    ipaddress.ip_address(host).is_loopback:
+                return "Alamat privat diblokir: " + host
+        except ValueError:
+            pass
     try:
         content_type, charset, data = _fetch(url, timeout)
     except _FetchError as exc:

@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.21")
+        self.assertEqual(engine.VERSION, "0.5.22")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -1055,3 +1055,15 @@ class VerifyFirstTest(unittest.TestCase):
             "SystemPrompt.kt").read_text()
         self.assertIn("verify current state first", text)
         self.assertIn("already installed", text)
+
+
+class McpWebGuardTest(unittest.TestCase):
+    def test_web_extract_blocks_private(self):
+        import os
+        from fire_engine.web import web_extract
+        saved = os.environ.pop("FIRE_AGENT_ALLOW_PRIVATE_WEB", None)
+        try:
+            self.assertIn("privat", web_extract("http://127.0.0.1/x"))
+        finally:
+            if saved is not None:
+                os.environ["FIRE_AGENT_ALLOW_PRIVATE_WEB"] = saved

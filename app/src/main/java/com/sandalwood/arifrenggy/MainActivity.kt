@@ -1976,9 +1976,6 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
                     color = Dim, fontSize = 13.sp)
             }
             SettingsCard {
-                SettingsRow("◉", "Nama", "Fire Agent")
-                HorizontalDivider(color = Line,
-                    modifier = Modifier.padding(start = 58.dp))
                 SettingsRow("⚿", "Provider",
                     "Sambungkan akun · model dipilih di atas kolom chat") {
                     onNavigate(SettingsPage.ProviderModel) }
@@ -2071,15 +2068,6 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
                             engineReady -> HeartbeatState.status
                             else -> "Belum lengkap"
                         })
-                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-                    SettingsRow("♥", "Heartbeat",
-                        "Diperiksa tiap 10 detik; restart otomatis bila crash" +
-                        if (HeartbeatState.restarts > 0)
-                            " · ${HeartbeatState.restarts} kali restart sesi ini" else "")
-                    HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-                    SettingsRow("▣", "Ubuntu",
-                        if (Engine.installed(ctx)) "Terpasang, terpisah dari RailHost"
-                        else "Belum terpasang")
                     HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
                     SettingsRow("↻", "Pasang / periksa ulang mesin",
                         "Popup install berjalan otomatis") { onReinstall() }
@@ -2369,30 +2357,6 @@ fun AgentConfigSettings(store: Store) {
         Spacer(Modifier.height(10.dp))
     }
     SettingsCard {
-        SettingsRow("▦", "Status HP", phoneInfo)
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("◷", "Jadwal berulang", scheduleInfo)
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("✎", "Memory lintas sesi", memoryInfo)
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("⚙", "Proses, skill, todo", hermesInfo)
-    }
-    SettingsCard {
-        SettingsRow("▤", "Config agent",
-            "/root/.fire-agent/config.yaml dan config.json")
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("◷", "Sesi tersimpan",
-            "/root/.fire-agent/session/<id>.json")
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("✦", "Skill sistem",
-            if (plugins.isEmpty()) "Aktif otomatis untuk sistem"
-            else plugins.joinToString(", "))
-        HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-        SettingsRow("⚿", "Akses agent ke pengaturan",
-            "Agent membaca semua pengaturan dan mengubahnya hanya " +
-                "sesudah kartu persetujuanmu. API key tidak pernah dibuka.")
-    }
-    SettingsCard {
         Spacer(Modifier.height(10.dp))
         Text("Katalog skill", fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp))
@@ -2466,92 +2430,6 @@ fun AgentConfigSettings(store: Store) {
 
         }
         Spacer(Modifier.height(10.dp))
-    }
-    SettingsCard {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Mode pengembang", fontWeight = FontWeight.SemiBold)
-                Text("Menampilkan section Uji fitur", color = Dim, fontSize = 13.sp)
-            }
-            Switch(checked = devMode, onCheckedChange = { devMode = it })
-        }
-    }
-    if (devMode) SettingsCard {
-        Spacer(Modifier.height(10.dp))
-        Text("Uji fitur", fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 20.dp))
-        Text("Skill sistem aktif otomatis dan tetap meminta " +
-            "persetujuanmu sebelum jalan. Ubah pengaturan: " +
-            "salin perintah uji, tempel di Chat, lalu setujui kartu " +
-            "persetujuannya.",
-            color = Dim, fontSize = 13.sp,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                status = "Mengambil screenshot uji…"
-                scope.launch {
-                    val result = kotlinx.coroutines.withContext(
-                        kotlinx.coroutines.Dispatchers.IO) {
-                        AndroidUiBridge.execute(
-                            ctx, "screenshot", JSONObject())
-                    }
-                    status = result
-                    androidUiInfo = if (
-                        AndroidUiBridge.enabledInSettings(ctx))
-                        "Layanan aksesibilitas Fire Agent UI menyala."
-                    else "Layanan aksesibilitas Fire Agent UI belum menyala."
-                }
-            }) { Text("Uji screenshot") }
-        }
-        OutlinedButton(onClick = {
-            val perintah = "Uji tiga fitur ini satu per satu dan " +
-                "laporkan buktinya: (1) jalankan skill sistem halo " +
-                "dengan input {\"nama\":\"Arif\"}; (2) jalankan skill " +
-                "sistem waktu; (3) lewat tool app_settings ubah " +
-                "cacheTtlSeconds menjadi 3600, lalu baca lagi " +
-                "pengaturannya untuk membuktikan nilainya."
-            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
-                as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText(
-                "Perintah uji Fire Agent", perintah))
-            status = "Perintah uji tersalin. Tempel di Chat dan " +
-                "setujui kartu persetujuannya."
-        }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
-            Text("Salin perintah uji untuk agent")
-        }
-        OutlinedButton(onClick = {
-            status = "Meminta mesin membuat persetujuan uji…"
-            scope.launch {
-                val result = kotlinx.coroutines.withContext(
-                    kotlinx.coroutines.Dispatchers.IO) {
-                    Runtime.testApproval(ctx)
-                }
-                status = if (result.isSuccess)
-                    "Persetujuan uji dibuat. Dialog persetujuan harus " +
-                        "muncul di tengah layar; pilih Setujui atau Tolak."
-                else "Uji persetujuan gagal: " +
-                    "${result.exceptionOrNull()?.message}"
-            }
-        }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
-            Text("Uji kartu persetujuan")
-        }
-        OutlinedButton(onClick = {
-            status = "Menguji tool file & terminal di mesin…"
-            scope.launch {
-                val result = kotlinx.coroutines.withContext(
-                    kotlinx.coroutines.Dispatchers.IO) {
-                    Runtime.testTools(ctx)
-                }
-                status = result.getOrElse {
-                    "Uji tool gagal: ${it.message}"
-                }
-            }
-        }, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
-            Text("Uji tool file & terminal")
-        }
-        Spacer(Modifier.height(6.dp))
     }
     if (status.isNotBlank())
         Text(status, color = Dim,
