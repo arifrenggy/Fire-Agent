@@ -3357,6 +3357,8 @@ def clean_user_answer(text):
             continue
         if re.match(r"^[\u2713x]\s+app_settings\b", stripped):
             continue
+        if "konfigurasi sistem" in stripped.lower():
+            continue
         lines.append(line)
     text = "\n".join(lines)
     # Remove balanced JSON objects that are clearly settings dumps.

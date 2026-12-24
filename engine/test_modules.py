@@ -1033,3 +1033,15 @@ class PluginRemovedTest(unittest.TestCase):
     def test_no_plugin_catalog(self):
         import engine as eng
         self.assertTrue(all(c["kind"] == "skill" for c in eng.plugin_catalog_list()))
+
+
+class SystemLeakTest(unittest.TestCase):
+    def test_no_system_config_leak(self):
+        import engine as eng, pathlib
+        prompt = pathlib.Path(
+            "app/src/main/java/com/sandalwood/arifrenggy/"
+            "SystemPrompt.kt").read_text()
+        self.assertNotIn("Arif", prompt.split("\n", 1)[1])
+        out = eng.clean_user_answer(
+            "Sesuai konfigurasi sistem yang kamu berikan, ini.")
+        self.assertNotIn("konfigurasi sistem", out.lower())
