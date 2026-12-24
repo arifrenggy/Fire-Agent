@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.3")
+        self.assertEqual(engine.VERSION, "0.5.4")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file

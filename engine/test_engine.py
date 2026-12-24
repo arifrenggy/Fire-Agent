@@ -1856,6 +1856,84 @@ class ScheduleCronTest(unittest.TestCase):
                                 run, lambda e: None)
 
 
+class SkillImportTest(unittest.TestCase):
+    SKILL_MD = ("---\nname: kopi-resep\n"
+                "description: Resep kopi saji untuk satu gelas\n---\n\n"
+                "Panaskan 200 ml air, tambah 1 sdt kopi, aduk, "
+                "tunggu 3 menit.\n")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), cls.Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = "http://127.0.0.1:%d" % cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/skill.md":
+                body = SkillImportTest.SKILL_MD.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.original = engine.SKILLS_DIR
+        engine.SKILLS_DIR = os.path.join(tmp.name, "skills")
+        self.addCleanup(setattr, engine, "SKILLS_DIR", self.original)
+        os.environ["FIRE_AGENT_ALLOW_LOCAL_FETCH"] = "1"
+        self.addCleanup(os.environ.pop,
+                        "FIRE_AGENT_ALLOW_LOCAL_FETCH", None)
+        self.run = engine.Run()
+
+    def approve(self, event):
+        if event["type"] == "approval":
+            self.run.decide(event["id"], True)
+
+    def test_import_records_source_and_hash(self):
+        result = json.loads(engine.run_tool(
+            "skill", {"action": "import", "url": self.base + "/skill.md"},
+            self.run, self.approve))
+        self.assertEqual(result["imported"], "kopi-resep")
+        self.assertTrue(os.path.isfile(result["path"]))
+        meta = json.loads(open(engine._skill_meta_path("kopi-resep"),
+                              encoding="utf-8").read())
+        self.assertEqual(meta["source"], self.base + "/skill.md")
+        self.assertEqual(len(meta["sha256"]), 64)
+        listing = json.loads(engine.run_tool(
+            "skill", {"action": "list"}, self.run, lambda e: None))
+        self.assertEqual(listing[0]["source"], self.base + "/skill.md")
+
+    def test_duplicate_and_bad_frontmatter(self):
+        engine.run_tool("skill", {"action": "import",
+                                 "url": self.base + "/skill.md"},
+                        self.run, self.approve)
+        self.assertIn("sudah ada", engine.run_tool(
+            "skill", {"action": "import", "url": self.base + "/skill.md"},
+            self.run, self.approve))
+        self.assertEqual(engine._normalize_skill_url(
+            "https://github.com/o/r/blob/main/SKILL.md"),
+            "https://raw.githubusercontent.com/o/r/main/SKILL.md")
+        self.assertFalse(engine._skill_url_allowed("http://10.0.0.1/x"))
+        self.assertFalse(engine._skill_url_allowed("https://127.0.0.1/x"))
+        self.assertTrue(engine._skill_url_allowed(
+            "https://raw.githubusercontent.com/o/r/main/SKILL.md"))
+
+
 class DelegateTest(unittest.TestCase):
     def test_delegate_runs_tools_in_isolation(self):
         with tempfile.TemporaryDirectory() as folder:

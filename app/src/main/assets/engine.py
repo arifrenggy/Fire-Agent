@@ -10,6 +10,7 @@ loop shape of Hermes (MIT, Nous Research). No second gateway process and
 no web dashboard. Standard library only, so install stays small.
 """
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -22,6 +23,8 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 # Engine modules (0.4.3 split): pure/parameterized units live in the
 # fire_engine package installed next to this file; engine.py keeps the
@@ -70,7 +73,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.3"
+VERSION = "0.5.4"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -1554,7 +1557,9 @@ def list_skills():
         skills.append({
             "name": slug, "description": description, "path": path,
             "lastUsedAt": last_used, "ageDays": age_days,
-            "stale": age_days >= 14})
+            "stale": age_days >= 14,
+            "source": meta.get("source"),
+            "sha256": meta.get("sha256")})
     return skills
 
 
@@ -1569,8 +1574,109 @@ def skills_index_context():
             + "\n".join(lines))[:3500]
 
 
-def run_skill(args):
+def _normalize_skill_url(url):
+    """GitHub blob URL -> raw URL; anything else returned unchanged."""
+    url = str(url or "").strip()
+    if "/blob/" not in url:
+        return url
+    prefix, rest = url.split("/blob/", 1)
+    parts = prefix.rstrip("/").split("/")
+    if (len(parts) >= 5 and parts[2] == "github.com"
+            and parts[0] in ("https:", "http:")):
+        # https://github.com/owner/repo -> raw.githubusercontent.com
+        return "https://raw.githubusercontent.com/%s/%s/%s" % (
+            parts[3], parts[4], rest)
+    return prefix + "/raw/" + rest
+
+
+def _skill_url_allowed(url):
+    """Public https URLs, or loopback http only when explicitly testing."""
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme not in ("https", "http"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if parsed.scheme == "http":
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return os.environ.get("FIRE_AGENT_ALLOW_LOCAL_FETCH") == "1"
+        return False
+    if host == "metadata.google.internal":
+        return False
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast)
+    except ValueError:
+        return True
+
+
+def _fetch_skill_text(url, limit=200000, timeout=20):
+    request = Request(url, headers={
+        "User-Agent": "Fire-Agent/0.5",
+        "Accept": "text/markdown, text/plain, */*"})
+    with urlopen(request, timeout=timeout) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def run_skill(args, run=None, emit=lambda e: None):
     action = str(args.get("action", "list")).lower()
+    if action == "import":
+        url = _normalize_skill_url(args.get("url"))
+        if not _skill_url_allowed(url):
+            return ("Impor skill butuh URL https (GitHub raw, atau situs "
+                    "publik). Lokal/domain pribadi tidak diizinkan.")
+        name = _skill_slug(args.get("name") or "")
+        try:
+            text = _fetch_skill_text(url)
+        except Exception as exc:
+            return "Gagal membuka URL: %s" % redact_log(str(exc))[:200]
+        if text is None:
+            return "Skill terlalu besar (maksimal 200 KB)."
+        match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", text, re.S)
+        if not match:
+            return ("Bukan SKILL.md: butuh frontmatter "
+                    "--- name/description ---.")
+        meta = {}
+        for line in match.group(1).splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                meta[key.strip()] = value.strip().strip("\"'")
+        slug = name or _skill_slug(meta.get("name"))
+        description = meta.get("description", "")
+        if not slug:
+            return "SKILL.md perlu name."
+        if not description:
+            return "SKILL.md perlu description."
+        body = match.group(2).strip()
+        if not body:
+            return "SKILL.md kosong."
+        folder = os.path.join(SKILLS_DIR, slug)
+        if os.path.exists(folder):
+            return ("Skill sudah ada: %s. Pilih name lain atau arsipkan "
+                    "dulu." % slug)
+        refusal = ask_approval(
+            run, emit, "Impor skill dari %s sebagai %s: %s\n\n%s"
+            % (url, slug, description[:200], body[:400]))
+        if refusal:
+            return refusal
+        with _SKILL_LOCK:
+            os.makedirs(folder, exist_ok=True)
+            body_md = ("---\nname: %s\ndescription: %s\n---\n\n%s\n"
+                       % (slug, description, body))
+            _write_if_changed(os.path.join(folder, "SKILL.md"), body_md)
+            _save_skill_meta(slug, {
+                "createdAt": int(time.time()),
+                "lastUsedAt": 0,
+                "source": url,
+                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+        return json.dumps({
+            "imported": slug,
+            "path": os.path.join(folder, "SKILL.md"),
+            "source": url}, ensure_ascii=False)
     if action == "list":
         return json.dumps(list_skills(), ensure_ascii=False, indent=2)
     if action == "curator":
@@ -2438,7 +2544,7 @@ def _run_tool_inner(name, args, run, emit):
         return run_phone_status()
     if name == "skill":
         emit({"type": "tool", "text": "Skill " + str(args.get("action", "list"))})
-        return run_skill(args)
+        return run_skill(args, run, emit)
     if name == "todo":
         emit({"type": "tool", "text": "Todo " + str(args.get("action", "list"))})
         return run_todo(args)

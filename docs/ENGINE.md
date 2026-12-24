@@ -14,7 +14,7 @@ The app installs the whole package next to `engine.py` in
 stale modules cannot linger. It replaces the v0.1.0 pair of separate
 Hermes and 9Router processes and the 9Router web dashboard.
 
-Tests: `python3 -m unittest discover -s engine` (129 tests: engine
+Tests: `python3 -m unittest discover -s engine` (131 tests: engine
 behavior, per-module units, and HTTP end-to-end journeys with a scripted
 provider and real tools/approvals).
 
@@ -74,6 +74,21 @@ scheduler claims a run by advancing nextRunAt first; a one-shot is
 disabled at claim and retried or left disabled after the result. Kotlin
 mirrors cron next-run in ScheduleLogic, so a cron schedule keeps its
 cadence without an engine call.
+
+## Skills from a URL (0.5.4)
+
+`skill action=import` fetches a SKILL.md from a public https URL (GitHub
+blob links are rewritten to raw), validates frontmatter name/description,
+asks for an approval card, and stores the skill with its source URL and
+SHA-256. Only public hosts are allowed; loopback/private targets are
+refused. Local imports exist only for tests via an env flag.
+
+## Voice answers (0.5.4)
+
+Android TextToSpeech reads the final answer when the "Bacakan jawaban"
+switch is on (default off). It uses the device voice, sends no audio or
+text anywhere, and stops when the next message starts. No extra
+dependency or audio file; Markdown/link syntax is stripped first.
 
 ## Hermes TUI pathway to Android button
 

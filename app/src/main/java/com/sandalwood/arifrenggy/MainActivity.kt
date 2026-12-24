@@ -909,6 +909,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
             pending.size, pending.map { it.size })
         if (invalid != null) { attachmentError = invalid; return }
         val background = store.backgroundMode
+        Tts.stop(ctx)
         notes = emptyList(); toolCalls = emptyList(); streaming = ""
         timeline = emptyList()
         copyingAttachments = pending.isNotEmpty()
@@ -1062,6 +1063,10 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 if (RunOutcome.shouldAppendFinal(wroteText, failed))
                     store.appendMessage(session.id,
                         ChatMessage("agent", finalText))
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (Tts.isEnabled(ctx)) Tts.speak(ctx, finalText)
+                    else Tts.stop(ctx)
+                }
                 AgentService.notifyDone(ctx,
                     if (failed && answer.isNotBlank())
                         answer.toString() + "\n" + finalText
@@ -1882,6 +1887,7 @@ fun AgentConfigSettings(store: Store) {
     var maxSteps by remember { mutableStateOf(store.maxSteps.toString()) }
     var cache by remember { mutableStateOf(store.cacheEnabled) }
     var autoMemory by remember { mutableStateOf(store.autoMemory) }
+    var ttsEnabled by remember { mutableStateOf(Tts.isEnabled(ctx)) }
     var cacheTtl by remember { mutableStateOf(store.cacheTtlSeconds.toString()) }
     var allow by remember { mutableStateOf(store.allowCommands) }
     var deny by remember { mutableStateOf(store.denyCommands) }
@@ -2035,6 +2041,20 @@ fun AgentConfigSettings(store: Store) {
                     color = Dim, fontSize = 13.sp)
             }
             Switch(autoMemory, { autoMemory = it })
+        }
+        SettingsCard {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Bacakan jawaban", fontSize = 16.sp)
+                    Text("Agent menyebut jawaban terakhir dengan suara bawaan " +
+                        "Android (Indonesia kalau tersedia, kalau tidak suara " +
+                        "sistem). Tidak ada audio atau teks yang dikirim ke " +
+                        "luar. Matikan kalau tidak perlu.",
+                        color = Dim, fontSize = 13.sp)
+                }
+                Switch(ttsEnabled, { ttsEnabled = it; Tts.setEnabled(ctx, it) })
+            }
         }
     }
     SettingsCard {

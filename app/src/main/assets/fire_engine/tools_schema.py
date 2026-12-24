@@ -254,16 +254,21 @@ TOOLS = [
                         "a proven route. action=list shows skills and "
                         "staleness, read loads one (do this before "
                         "using its recipe), write saves name+"
-                        "description+content, archive removes it from "
-                        "the index, curator archives skills unused "
-                        "for 30 days and reports stale ones."),
+                        "description+content, import fetches a SKILL.md "
+                        "from a public https/raw GitHub URL after your "
+                        "approval and records its source/hash, archive "
+                        "removes it from the index, curator archives "
+                        "skills unused for 30 days and reports stale "
+                        "ones."),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string",
-                       "enum": ["list", "read", "write", "archive",
-                                "curator"]},
+                       "enum": ["list", "read", "write", "import",
+                                "archive", "curator"]},
             "name": {"type": "string"},
             "description": {"type": "string"},
-            "content": {"type": "string"}},
+            "content": {"type": "string"},
+            "url": {"type": "string",
+                    "description": "URL untuk import (raw GitHub atau https publik)."}},
             "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "todo",
