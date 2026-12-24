@@ -820,4 +820,19 @@ class CoreTest {
         assertEquals(listOf("groq" to "llama-x", "gemini" to "flash"),
             routes.map { it.provider to it.model })
     }
+
+    @Test fun exportMarkdownIsComplete() {
+        val session = ChatSession("1", "Uji", mutableListOf(
+            ChatMessage("user", "halo  ", 1700000000000L),
+            ChatMessage("tool", "hasil tool", 1700000060000L),
+            ChatMessage("agent", "jawaban", 1700000120000L)))
+        val out = Sessions.exportMarkdown(session,
+            listOf("jawaban", "segmen live belum tersimpan"))
+        assertTrue(out.contains("3 pesan"))
+        assertTrue(out.contains("halo  "))
+        assertTrue(out.contains("hasil tool"))
+        assertTrue(out.contains("jawaban"))
+        assertTrue(out.contains("segmen live belum tersimpan"))
+        assertEquals(1, out.split("jawaban").size - 1)
+    }
 }

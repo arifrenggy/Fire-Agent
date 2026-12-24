@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.20")
+        self.assertEqual(engine.VERSION, "0.5.21")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -1018,3 +1018,12 @@ class LeakTest(unittest.TestCase):
         self.assertNotIn("providers", leak)
         self.assertNotIn("Catatan mesin", leak)
         self.assertIn("Berikut model", leak)
+
+
+class IdentityLocationTest(unittest.TestCase):
+    def test_prompt_knows_agents_location(self):
+        import pathlib
+        text = pathlib.Path(
+            "app/src/main/java/com/sandalwood/arifrenggy/"
+            "SystemPrompt.kt").read_text()
+        self.assertIn("/root/.fire-agent/AGENTS.md", text)

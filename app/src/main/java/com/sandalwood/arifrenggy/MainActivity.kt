@@ -1209,15 +1209,40 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 DropdownMenuItem(text = { Text("Obrolan baru") },
                     onClick = { menuOpen = false; onNewChat() })
                 DropdownMenuItem(text = { Text("Ekspor obrolan") },
-                    enabled = current?.messages?.isNotEmpty() == true,
+                    enabled = current != null,
                     onClick = {
                         menuOpen = false
-                        current?.let { session ->
+                        current?.let { open ->
+                            // Ekspor lengkap: sesi segar dari disk
+                            // plus segmen live yang belum tersimpan,
+                            // sebagai file .md supaya aplikasi tujuan
+                            // tidak memotong teks panjang.
+                            val fresh = store.loadSessions()
+                                .firstOrNull { it.id == open.id } ?: open
+                            val live = timeline.map { item ->
+                                item.tool?.let { call ->
+                                    "Tool ${call.name}: " +
+                                        "${call.summary}\n${call.output}"
+                                } ?: item.text
+                            } + listOf(streaming) + notes
+                            val markdown = Sessions.exportMarkdown(
+                                fresh, live)
+                            val dir = File(ctx.cacheDir, "ekspor")
+                                .apply { mkdirs() }
+                            val safe = fresh.title.ifBlank { "obrolan" }
+                                .replace(Regex("[^A-Za-z0-9 _-]"), "")
+                                .trim().ifBlank { "obrolan" }
+                            val file = File(dir, "$safe.md")
+                            file.writeText(markdown)
+                            val uri = androidx.core.content.FileProvider
+                                .getUriForFile(ctx,
+                                    ctx.packageName + ".files", file)
                             val send = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/markdown"
-                                putExtra(Intent.EXTRA_SUBJECT, session.title)
-                                putExtra(Intent.EXTRA_TEXT,
-                                    Sessions.exportMarkdown(session))
+                                putExtra(Intent.EXTRA_SUBJECT, fresh.title)
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                putExtra(Intent.EXTRA_TEXT, markdown)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             ctx.startActivity(Intent.createChooser(
                                 send, "Ekspor obrolan"))

@@ -64,20 +64,39 @@ object Sessions {
             (if (end < flat.length) "…" else "")
     }
 
-    /** Whole conversation as Markdown for the Android share sheet. */
-    fun exportMarkdown(session: ChatSession): String = buildString {
-        append("# ").append(session.title.ifBlank { "Obrolan Fire Agent" })
-            .append("\n\nDiekspor dari Fire Agent.\n")
-        for (m in session.messages) {
-            append("\n## ")
-                .append(when (m.role) {
-                    "user" -> "Kamu"
-                    "tool" -> "Tool calls"
-                    else -> "Fire Agent"
-                })
-                .append("\n\n").append(m.text.trim()).append("\n")
+    /** Whole conversation as Markdown, complete: every saved
+     *  message in order with its timestamp, plus live segments
+     *  (streaming text, tool cards, notes) not yet persisted, so
+     *  exporting mid-run cannot silently drop the tail. Nothing
+     *  is trimmed or truncated. */
+    fun exportMarkdown(session: ChatSession,
+                       liveSegments: List<String> = emptyList()): String =
+        buildString {
+            append("# ")
+                .append(session.title.ifBlank { "Obrolan Fire Agent" })
+                .append("\n\nDiekspor dari Fire Agent · ")
+                .append(session.messages.size).append(" pesan.\n")
+            val fmt = java.text.SimpleDateFormat(
+                "yyyy-MM-dd HH:mm", java.util.Locale.US)
+            for (m in session.messages) {
+                append("\n## ")
+                    .append(when (m.role) {
+                        "user" -> "Kamu"
+                        "tool" -> "Tool calls"
+                        else -> "Fire Agent"
+                    })
+                if (m.time > 0) append(" · ")
+                    .append(fmt.format(java.util.Date(m.time)))
+                append("\n\n").append(m.text).append("\n")
+            }
+            val saved = session.messages.map { it.text }.toSet()
+            val extra = liveSegments.filter {
+                it.isNotBlank() && it !in saved }
+            if (extra.isNotEmpty()) {
+                append("\n## Sedang berjalan (belum tersimpan)\n")
+                extra.forEach { append("\n").append(it).append("\n") }
+            }
         }
-    }
 
     /** Insert a message, or replace the earlier copy of the same
      *  timeline segment (same non-blank id) in place, keeping its
