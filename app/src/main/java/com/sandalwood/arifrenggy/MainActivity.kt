@@ -721,10 +721,6 @@ fun ToolCallsCard(text: String) {
     }
 }
 
-/** One live tool call while the agent works: same collapsible row. */
-@Composable
-
-
 /** A file picked in chat, not yet copied into Ubuntu. Image
  *  attachments carry mime and pixel dimensions for the engine. */
 data class PendingAttachment(val uri: Uri, val name: String, val size: Long,
