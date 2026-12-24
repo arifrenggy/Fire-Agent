@@ -43,7 +43,7 @@ class FacadeTest(unittest.TestCase):
         self.assertIs(engine.normalize_tool_call,
                       tool_calls.normalize_tool_call)
         self.assertIs(engine.compress_messages, context.compress_messages)
-        self.assertEqual(engine.VERSION, "0.5.17")
+        self.assertEqual(engine.VERSION, "0.5.18")
 
     def test_kotlin_module_list_matches_asset_files(self):
         # installEngine copies exactly ENGINE_MODULES; a module file
@@ -917,5 +917,36 @@ class AutoLockTest(unittest.TestCase):
                 [{"provider": "groq", "model": "auto", "key": "k"}],
                 lambda e: None)
             self.assertEqual(routes[0]["model"], "m2-vl")
+        finally:
+            eng.list_model_options = original
+
+
+class StickyReviewTest(unittest.TestCase):
+    def test_text_lock_skipped_for_tools_and_relock(self):
+        import engine as eng
+        from fire_engine import providers
+        from fire_engine.providers import GatewayError
+        original = eng.list_model_options
+        eng.list_model_options = lambda p, k: [
+            providers._option("qwen3.8-27b", True, provider=p),
+            providers._option("tool-vl", True, provider=p)]
+        try:
+            eng._save_auto_lock("groq", "qwen3.8-27b")
+            routes = eng.expand_auto_routes(
+                [{"provider": "groq", "model": "auto", "key": "k"}],
+                lambda e: None, needs_tools=True)
+            self.assertEqual(routes[0]["model"], "tool-vl")
+            notes = []
+            def transport(route, messages, emit, tools=None,
+                          tool_choice=None):
+                if route["model"] == "tool-vl":
+                    raise GatewayError("limit", 429)
+                return "ok", []
+            routes.append({"provider": "groq", "model": "qwen3.8-27b", "key": "k"})
+            for r in routes: r["auto"] = True
+            text, _ = eng.gateway_chat(routes, [], notes.append,
+                                       transport=transport)
+            self.assertEqual(text, "ok")
+            self.assertEqual(eng._auto_lock()["model"], "qwen3.8-27b")
         finally:
             eng.list_model_options = original

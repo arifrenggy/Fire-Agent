@@ -76,7 +76,7 @@ from fire_engine.verification import (  # noqa: E402
 from fire_engine.yaml_config import (  # noqa: E402
     _clamp_int, _deep_merge, _yaml_scalar, parse_simple_yaml)
 
-VERSION = "0.5.17"
+VERSION = "0.5.18"
 PORT = 20129
 # The bridge token arrives on stdin from the Android app, never through
 # the environment: the agent's own terminal runs in this same Ubuntu and
@@ -2383,9 +2383,11 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
             else:
                 result = transport(route, messages, tracking_emit)
             if route.get("auto"):
+                old = _auto_lock()
                 _save_auto_lock(route["provider"], route["model"])
-                emit({"type": "note", "text":
-                      "Model terkunci: %s" % route["model"]})
+                if old.get("model") != route["model"]:
+                    emit({"type": "note", "text":
+                          "Model terkunci: %s" % route["model"]})
             return result
         except GatewayError as e:
             last = e
@@ -2403,9 +2405,13 @@ def gateway_chat(routes, messages, emit, transport=stream_completion,
                     else:
                         result = transport(route, smaller, tracking_emit)
                     if route.get("auto"):
-                        _save_auto_lock(route["provider"], route["model"])
-                        emit({"type": "note", "text":
-                              "Model terkunci: %s" % route["model"]})
+                        old = _auto_lock()
+                        _save_auto_lock(route["provider"],
+                                        route["model"])
+                        if old.get("model") != route["model"]:
+                            emit({"type": "note", "text":
+                                  "Model terkunci: %s"
+                                  % route["model"]})
                     return result
                 except GatewayError as e2:
                     if e2.status == 413:
