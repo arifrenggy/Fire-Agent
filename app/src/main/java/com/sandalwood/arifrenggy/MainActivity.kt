@@ -72,7 +72,7 @@ val Bg = Color(0xFFF7F7F5)
 val CardWhite = Color(0xFFFFFFFF)
 val Bubble = Color(0xFFECECEA)
 val Ink = Color(0xFF171717)
-val Dim = Color(0xFF6E6E6A)
+val Dim = Color(0xFF555550) // kontras >=4,5:1 di Bubble/Bg/CardWhite
 val Line = Color(0xFFE3E3DF)
 val Accent = Color(0xFF8A5A2B)
 val DangerBg = Color(0xFFFFF3E2)
@@ -101,8 +101,7 @@ enum class Page(val label: String, val glyph: String) {
 enum class SettingsPage(val label: String) {
     Home("Pengaturan"), ProviderModel("Provider"),
     AgentConfig("Agent & konfigurasi"),
-    Files("File workspace"), AgentLog("Log agent"),
-    ApprovalLog("Log persetujuan"),
+    Files("File workspace"), Logs("Log"),
     Engine("Mesin"), Permissions("Izin"), About("Tentang")
 }
 
@@ -245,7 +244,13 @@ fun App() {
                             }
                         }
                     Spacer(Modifier.height(20.dp))
-                    Text("OBROLAN TERSIMPAN", color = Dim, fontSize = 12.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("OBROLAN TERSIMPAN", color = Dim, fontSize = 12.sp,
+                            modifier = Modifier.weight(1f))
+                        TextButton(onClick = {
+                            newChat(); scope.launch { drawer.close() }
+                        }) { Text("＋ Obrolan baru") }
+                    }
                     Spacer(Modifier.height(8.dp))
                     val shown = sessions.filter { Sessions.matches(it, search) }
                     if (shown.isEmpty())
@@ -263,27 +268,7 @@ fun App() {
                             }
                         }
                     }
-                    val currentSession = sessions.firstOrNull { it.id == currentId }
-                    TextButton(onClick = {
-                        currentSession?.let { session ->
-                            val send = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/markdown"
-                                putExtra(Intent.EXTRA_SUBJECT, session.title)
-                                putExtra(Intent.EXTRA_TEXT,
-                                    Sessions.exportMarkdown(session))
-                            }
-                            ctx.startActivity(Intent.createChooser(
-                                send, "Ekspor obrolan"))
-                        }
-                    }, enabled = currentSession?.messages?.isNotEmpty() == true) {
-                        Text("Ekspor obrolan ini (Markdown)")
-                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircleButton("⚙", "Pengaturan") {
-                            page = Page.Settings; settingsPage = SettingsPage.Home
-                            scope.launch { drawer.close() }
-                        }
-                        Spacer(Modifier.width(10.dp))
                         OutlinedTextField(search, { search = it },
                             placeholder = { Text("Cari judul atau isi pesan") }, singleLine = true,
                             shape = RoundedCornerShape(28.dp),
@@ -291,10 +276,6 @@ fun App() {
                                 focusedBorderColor = Line, unfocusedBorderColor = Line,
                                 focusedContainerColor = Bubble, unfocusedContainerColor = Bubble),
                             modifier = Modifier.weight(1f))
-                        Spacer(Modifier.width(10.dp))
-                        CircleButton("✎", "Obrolan baru") {
-                            newChat(); scope.launch { drawer.close() }
-                        }
                     }
                 }
             }
@@ -353,11 +334,16 @@ fun App() {
         var approvalError by remember { mutableStateOf("") }
         var approvalSending by remember { mutableStateOf(false) }
         ChatRunState.approval?.let { (id, ap) ->
+            val screenHeightDp =
+                androidx.compose.ui.platform.LocalConfiguration.current
+                    .screenHeightDp
             ApprovalPopup(
+                approvalId = ap.id,
                 command = ap.command,
                 modifier = Modifier.align(Alignment.BottomCenter)
                     .padding(horizontal = 14.dp,
-                        vertical = if (page == Page.Chat) 132.dp else 24.dp),
+                        vertical = if (page == Page.Chat)
+                            minOf(132, screenHeightDp / 4).dp else 24.dp),
                 error = approvalError,
                 sending = approvalSending,
                 onDecide = { decision, reason ->
@@ -390,12 +376,13 @@ fun App() {
  *  Detail for the full command or app_settings change. The signed
  *  decision path, queue, and timeout are unchanged. */
 @Composable
-fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
+fun ApprovalPopup(approvalId: String, command: String,
+                  modifier: Modifier = Modifier,
                   error: String = "", sending: Boolean = false,
                   onDecide: (ApprovalDecision, String) -> Unit) {
-    var detail by remember(command) { mutableStateOf(false) }
-    var tellOpen by remember(command) { mutableStateOf(false) }
-    var tellReason by remember(command) { mutableStateOf("") }
+    var detail by remember(approvalId) { mutableStateOf(false) }
+    var tellOpen by remember(approvalId) { mutableStateOf(false) }
+    var tellReason by remember(approvalId) { mutableStateOf("") }
     Card(modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = DangerBg),
         elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)) {
@@ -422,19 +409,17 @@ fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
                 Text(error, color = Color(0xFFB3261E), fontSize = 13.sp)
             }
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = { detail = !detail }) {
                     Text(if (detail) "Tutup detail" else "Detail")
                 }
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(onClick = { onDecide(ApprovalDecision.REJECT, "") },
                     enabled = !sending) { Text("Tolak") }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { tellOpen = !tellOpen },
                     enabled = !sending) {
-                    Text(if (tellOpen) "Tutup alasan"
-                         else "Tolak + beri alasan")
+                    Text(if (tellOpen) "Tutup alasan" else "+ alasan")
                 }
             }
             if (tellOpen) {
@@ -464,8 +449,7 @@ fun ApprovalPopup(command: String, modifier: Modifier = Modifier,
                     onClick = { onDecide(ApprovalDecision.SESSION_TOTAL, "") },
                     enabled = !sending) { Text("Total sesi ini") }
             }
-            Text("Selalu = tindakan yang sama diingat. Total sesi ini = " +
-                "semua tindakan tanpa kartu, hanya sesi chat ini.",
+            Text("Selalu: tindakan sama diingat. Total: sesi ini saja.",
                 color = Dim, fontSize = 12.sp,
                 modifier = Modifier.padding(top = 6.dp))
         }
@@ -739,7 +723,6 @@ fun ToolCallsCard(text: String) {
 
 /** One live tool call while the agent works: same collapsible row. */
 @Composable
-fun LiveToolCallCard(call: Runtime.ToolCall) = CollapsibleToolCallCard(call)
 
 
 /** A file picked in chat, not yet copied into Ubuntu. Image
@@ -1220,18 +1203,12 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
     if (current == null) {
         Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("Contoh tampilan", color = Dim, fontSize = 12.sp)
-            Row(Modifier.fillMaxWidth(), Arrangement.End) {
-                Box(Modifier.fillMaxWidth(0.82f).clip(RoundedCornerShape(24.dp))
-                    .background(Bubble).padding(horizontal = 18.dp, vertical = 13.dp)) {
-                    Text("Buatkan catatan hasil kerja hari ini.", fontSize = 16.sp)
-                }
-            }
-            Text("Siap. Saya kerjakan di Ubuntu dan kabari saat selesai.",
-                fontSize = 16.sp, lineHeight = 24.sp)
-            Text(if (engineReady) "Ketuk tombol obrolan baru untuk mulai."
+            Text("Belum ada obrolan", fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold)
+            Text(if (engineReady)
+                    "Ketuk ＋ Obrolan baru di menu ☰ untuk mulai."
                  else "Mesin sedang disiapkan lewat popup install.",
-                color = Dim, fontSize = 13.sp)
+                color = Dim, fontSize = 14.sp, lineHeight = 20.sp)
         }
     } else {
         LazyColumn(state = listState,
@@ -1297,7 +1274,7 @@ fun ColumnScope.ChatScreen(store: Store, sessions: List<ChatSession>, currentId:
                 items(timeline, key = { it.id }) { segment ->
                     val tool = segment.tool
                     if (tool != null) {
-                        if (store.showToolCalls) LiveToolCallCard(tool)
+                        if (store.showToolCalls) CollapsibleToolCallCard(tool)
                     } else if (segment.text.isNotBlank()) {
                         MarkdownText(segment.text)
                     }
@@ -1882,11 +1859,6 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
                     })
             }
             SettingsCard {
-                SettingsRow("⚿", "Provider",
-                    "Koneksi akun dan status terhubung") {
-                    onNavigate(SettingsPage.ProviderModel) }
-            }
-            SettingsCard {
                 SettingsRow("✦", "Agent & konfigurasi",
                     "Mode, timeout, cache, izin perintah, plugin, config") {
                     onNavigate(SettingsPage.AgentConfig) }
@@ -1898,13 +1870,9 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
                     "Lihat file hasil kerja agent di /root/workspace") {
                     onNavigate(SettingsPage.Files) }
                 HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-                SettingsRow("≣", "Log agent",
-                    "Catatan mesin di /root/.fire-agent/agent.log") {
-                    onNavigate(SettingsPage.AgentLog) }
-                HorizontalDivider(color = Line, modifier = Modifier.padding(start = 58.dp))
-                SettingsRow("✓", "Log persetujuan",
-                    "Diminta, disetujui, ditolak, waktu habis") {
-                    onNavigate(SettingsPage.ApprovalLog) }
+                SettingsRow("≣", "Log",
+                    "Log agent dan log persetujuan") {
+                    onNavigate(SettingsPage.Logs) }
             }
             Text("Agent", color = Dim, fontSize = 13.sp,
                 modifier = Modifier.padding(start = 24.dp, top = 10.dp))
@@ -1933,12 +1901,18 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
     if (page == SettingsPage.Files) {
         Box(Modifier.weight(1f)) { WorkspaceExplorer() }; return
     }
-    if (page == SettingsPage.AgentLog) {
-        Box(Modifier.weight(1f)) { AgentLogScreen() }; return
-    }
-    if (page == SettingsPage.ApprovalLog) {
+    if (page == SettingsPage.Logs) {
+        var logTab by remember { mutableStateOf(0) }
+        Row(Modifier.padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = logTab == 0, onClick = { logTab = 0 },
+                label = { Text("Log agent") })
+            FilterChip(selected = logTab == 1, onClick = { logTab = 1 },
+                label = { Text("Log persetujuan") })
+        }
         Box(Modifier.weight(1f)) {
-            AgentLogScreen("approvals.log", "Log persetujuan",
+            if (logTab == 0) AgentLogScreen()
+            else AgentLogScreen("approvals.log", "Log persetujuan",
                 "Setiap kartu persetujuan dicatat di sini: diminta, " +
                     "disetujui, ditolak, atau waktu habis. Secret disembunyikan.")
         }
@@ -1949,8 +1923,7 @@ fun ColumnScope.SettingsScreen(store: Store, page: SettingsPage, engineReady: Bo
         when (page) {
             SettingsPage.ProviderModel -> ProviderSettings(store)
             SettingsPage.AgentConfig -> AgentConfigSettings(store)
-            SettingsPage.Files, SettingsPage.AgentLog,
-            SettingsPage.ApprovalLog -> Unit
+            SettingsPage.Files, SettingsPage.Logs -> Unit
             SettingsPage.Engine -> {
                 SettingsCard {
                     SettingsRow(if (HeartbeatState.healthy) "●" else "○", "Status mesin",
@@ -2054,6 +2027,7 @@ fun AgentConfigSettings(store: Store) {
     var memoryInfo by remember { mutableStateOf("Memory: memeriksa…") }
     var hermesInfo by remember { mutableStateOf("Proses/skill/todo: memeriksa…") }
     var status by remember { mutableStateOf("") }
+    var devMode by remember { mutableStateOf(false) }
     var plugins by remember { mutableStateOf<List<String>>(emptyList()) }
     var catalog by remember {
         mutableStateOf<List<Runtime.CatalogPlugin>>(emptyList()) }
@@ -2361,6 +2335,47 @@ fun AgentConfigSettings(store: Store) {
     }
     SettingsCard {
         Spacer(Modifier.height(10.dp))
+        Text("Mode latar & cache", fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                val next = !background
+                background = next
+                store.backgroundMode = next
+                status = if (next)
+                    "Mode latar belakang nyala untuk tes. Kirim tugas " +
+                        "di Chat, lalu pindah halaman."
+                else "Mode latar belakang mati; kembali ke mode chat."
+                thread { Runtime.reloadConfig(ctx) }
+            }) { Text(if (background) "Matikan mode latar" else "Tes mode latar") }
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val result = kotlinx.coroutines.withContext(
+                        kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            val file = File(Engine.rootfs(ctx),
+                                "root/.fire-agent/cache.json")
+                            file.parentFile?.mkdirs()
+                            file.writeText("{}\n")
+                            readCacheInfo()
+                        }
+                    }
+                    result.onSuccess {
+                        cacheInfo = it
+                        status = "Cache jawaban dibersihkan."
+                    }.onFailure {
+                        status = "Cache gagal dibersihkan: ${it.message}"
+                    }
+                }
+            }) { Text("Bersihkan cache") }
+        }
+        Text(cacheInfo, color = Dim, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        Spacer(Modifier.height(6.dp))
+    }
+    SettingsCard {
+        Spacer(Modifier.height(10.dp))
         Text("Layar HP (screenshot & otomasi UI)",
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp))
@@ -2378,25 +2393,21 @@ fun AgentConfigSettings(store: Store) {
                     "> Fire Agent UI, lalu nyalakan. Kembali ke sini " +
                     "untuk melihat statusnya."
             }) { Text("Buka Aksesibilitas") }
-            OutlinedButton(onClick = {
-                status = "Mengambil screenshot uji…"
-                scope.launch {
-                    val result = kotlinx.coroutines.withContext(
-                        kotlinx.coroutines.Dispatchers.IO) {
-                        AndroidUiBridge.execute(
-                            ctx, "screenshot", JSONObject())
-                    }
-                    status = result
-                    androidUiInfo = if (
-                        AndroidUiBridge.enabledInSettings(ctx))
-                        "Layanan aksesibilitas Fire Agent UI menyala."
-                    else "Layanan aksesibilitas Fire Agent UI belum menyala."
-                }
-            }) { Text("Uji screenshot") }
+
         }
         Spacer(Modifier.height(10.dp))
     }
     SettingsCard {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Mode pengembang", fontWeight = FontWeight.SemiBold)
+                Text("Menampilkan section Uji fitur", color = Dim, fontSize = 13.sp)
+            }
+            Switch(checked = devMode, onCheckedChange = { devMode = it })
+        }
+    }
+    if (devMode) SettingsCard {
         Spacer(Modifier.height(10.dp))
         Text("Uji fitur", fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp))
@@ -2431,16 +2442,25 @@ fun AgentConfigSettings(store: Store) {
                     }
                 }
             }) { Text("Pasang contoh plugin") }
+
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = {
-                val next = !background
-                background = next
-                store.backgroundMode = next
-                status = if (next)
-                    "Mode latar belakang nyala untuk tes. Kirim tugas " +
-                        "di Chat, lalu pindah halaman."
-                else "Mode latar belakang mati; kembali ke mode chat."
-                thread { Runtime.reloadConfig(ctx) }
-            }) { Text(if (background) "Matikan mode latar" else "Tes mode latar") }
+                status = "Mengambil screenshot uji…"
+                scope.launch {
+                    val result = kotlinx.coroutines.withContext(
+                        kotlinx.coroutines.Dispatchers.IO) {
+                        AndroidUiBridge.execute(
+                            ctx, "screenshot", JSONObject())
+                    }
+                    status = result
+                    androidUiInfo = if (
+                        AndroidUiBridge.enabledInSettings(ctx))
+                        "Layanan aksesibilitas Fire Agent UI menyala."
+                    else "Layanan aksesibilitas Fire Agent UI belum menyala."
+                }
+            }) { Text("Uji screenshot") }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2469,29 +2489,8 @@ fun AgentConfigSettings(store: Store) {
                     }
                 }
             }) { Text("Muat ulang plugin") }
-            OutlinedButton(onClick = {
-                scope.launch {
-                    val result = kotlinx.coroutines.withContext(
-                        kotlinx.coroutines.Dispatchers.IO) {
-                        runCatching {
-                            val file = File(Engine.rootfs(ctx),
-                                "root/.fire-agent/cache.json")
-                            file.parentFile?.mkdirs()
-                            file.writeText("{}\n")
-                            readCacheInfo()
-                        }
-                    }
-                    result.onSuccess {
-                        cacheInfo = it
-                        status = "Cache jawaban dibersihkan."
-                    }.onFailure {
-                        status = "Cache gagal dibersihkan: ${it.message}"
-                    }
-                }
-            }) { Text("Bersihkan cache") }
+
         }
-        Text(cacheInfo, color = Dim, fontSize = 13.sp,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
         OutlinedButton(onClick = {
             val perintah = "Uji tiga fitur ini satu per satu dan " +
                 "laporkan buktinya: (1) jalankan tool plugin_halo " +
@@ -2642,6 +2641,7 @@ fun ProviderSettings(store: Store) {
     Text("Sambungkan akun provider di sini. Model utama dan model " +
         "cadangan dipilih dari pemilih model di atas kolom chat.",
         color = Dim, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+    key(refresh) {
     SettingsCard {
         Provider.entries.forEachIndexed { i, p ->
             if (i > 0) HorizontalDivider(color = Line,
@@ -2660,8 +2660,7 @@ fun ProviderSettings(store: Store) {
             }
         }
     }
-    // Read refresh so the connected labels above recompose after saving.
-    if (refresh < 0) Text("")
+    }
     Text(provider.hint, color = Dim,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     if (provider.needsKey) {
@@ -2680,10 +2679,7 @@ fun ProviderSettings(store: Store) {
                 }
                 checkConnection(provider.id)
             }) { Text("Simpan & sambungkan") }
-            Spacer(Modifier.width(10.dp))
-            OutlinedButton(onClick = { checkConnection(provider.id) }) {
-                Text("Periksa koneksi")
-            }
+            // Koneksi diperiksa otomatis saat provider dipilih/disimpan.
             if (store.apiKeyStatus(provider.id) != ApiKeyStatus.MISSING) {
                 Spacer(Modifier.width(10.dp))
                 OutlinedButton(onClick = { confirmDisconnect = true }) {
